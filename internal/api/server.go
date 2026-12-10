@@ -654,24 +654,28 @@ func (s *Server) handleGetProvider(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name     string `json:"name"`
-		BaseURL  string `json:"base_url"`
-		Model    string `json:"model"`
-		APIKey   string `json:"api_key"`
-		ClearKey bool   `json:"clear_key"`
+		Name            string `json:"name"`
+		Protocol        string `json:"protocol"`
+		BaseURL         string `json:"base_url"`
+		Model           string `json:"model"`
+		ReasoningEffort string `json:"reasoning_effort"`
+		APIKey          string `json:"api_key"`
+		ClearKey        bool   `json:"clear_key"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	pc, err := s.runtime.UpdateProviderConfig(r.Context(), domain.ProviderConfig{
-		Name:    req.Name,
-		BaseURL: req.BaseURL,
-		Model:   req.Model,
-		APIKey:  req.APIKey,
+		Name:            req.Name,
+		Protocol:        req.Protocol,
+		BaseURL:         req.BaseURL,
+		Model:           req.Model,
+		ReasoningEffort: req.ReasoningEffort,
+		APIKey:          req.APIKey,
 	}, req.ClearKey)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeMappedError(w, err, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"provider": pc})

@@ -284,6 +284,35 @@ CREATE INDEX IF NOT EXISTS idx_completion_evidence_task_fp
 	ON completion_evidence(task_id, criterion_fingerprint, created_at);
 `,
 	},
+	{
+		version: 7,
+		name:    "provider_origin_credentials_and_acceptance_rules",
+		sql: `
+CREATE TABLE IF NOT EXISTS provider_credentials (
+	provider_name TEXT NOT NULL,
+	origin TEXT NOT NULL,
+	api_key TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (provider_name, origin)
+);
+
+CREATE TABLE IF NOT EXISTS task_acceptance_rules (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	rule_index INTEGER NOT NULL,
+	fingerprint TEXT NOT NULL,
+	raw_text TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	target_path TEXT NOT NULL DEFAULT '',
+	expected_value TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_acceptance_rules_task_fp
+	ON task_acceptance_rules(task_id, fingerprint);
+CREATE INDEX IF NOT EXISTS idx_task_acceptance_rules_task
+	ON task_acceptance_rules(task_id, rule_index);
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {

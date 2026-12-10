@@ -26,6 +26,15 @@ type Config struct {
 	DefaultModel              string
 	DefaultAPIKey             string
 	DefaultProvider           string
+	DefaultProtocol           string
+	DefaultReasoningEffort    string
+	EnvProviderSet            bool
+	EnvBaseURLSet             bool
+	EnvModelSet               bool
+	EnvAPIKeySet              bool
+	EnvProtocolSet            bool
+	EnvReasoningEffortSet     bool
+	AllowSharedGlobalMemory   bool
 	ToolReviewMode            string
 	ReviewAPIKey              string
 	ReviewModel               string
@@ -127,6 +136,15 @@ func Load() Config {
 		DefaultBaseURL:            envOr("NEW_AGENT_BASE_URL", "https://api.openai.com/v1"),
 		DefaultModel:              envOr("NEW_AGENT_MODEL", "gpt-6-luna"),
 		DefaultAPIKey:             os.Getenv("NEW_AGENT_API_KEY"),
+		DefaultProtocol:           strings.TrimSpace(os.Getenv("NEW_AGENT_PROVIDER_PROTOCOL")),
+		DefaultReasoningEffort:    strings.TrimSpace(os.Getenv("NEW_AGENT_REASONING_EFFORT")),
+		EnvProviderSet:            strings.TrimSpace(os.Getenv("NEW_AGENT_PROVIDER")) != "",
+		EnvBaseURLSet:             strings.TrimSpace(os.Getenv("NEW_AGENT_BASE_URL")) != "",
+		EnvModelSet:               strings.TrimSpace(os.Getenv("NEW_AGENT_MODEL")) != "",
+		EnvAPIKeySet:              strings.TrimSpace(os.Getenv("NEW_AGENT_API_KEY")) != "",
+		EnvProtocolSet:            strings.TrimSpace(os.Getenv("NEW_AGENT_PROVIDER_PROTOCOL")) != "",
+		EnvReasoningEffortSet:     strings.TrimSpace(os.Getenv("NEW_AGENT_REASONING_EFFORT")) != "",
+		AllowSharedGlobalMemory:   envBool("NEW_AGENT_ALLOW_SHARED_GLOBAL_MEMORY", false),
 		ToolReviewMode:            envOr("NEW_AGENT_TOOL_REVIEW_MODE", "review"),
 		ReviewAPIKey:              reviewAPIKey,
 		ReviewModel:               envOr("NEW_AGENT_REVIEW_MODEL", "gpt-6-luna"),
@@ -152,4 +170,16 @@ func envInt(k string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func envBool(k string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(k)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }

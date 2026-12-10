@@ -311,3 +311,27 @@ func TestDecodeNonStreamJSON_ReadErrorIsRetryable(t *testing.T) {
 	_, err := decodeNonStreamJSON(failingReader{err: errors.New("broken pipe: secret-body-err")})
 	assertRetryableProviderError(t, err, "secret-body-err")
 }
+
+func TestValidateCompletionResponseBoundsToolCallArguments(t *testing.T) {
+	largeArg := `"` + strings.Repeat("a", maxToolArgumentsBytes) + `"`
+	err := validateCompletionResponse(CompletionResponse{
+		FinishReason: "tool_calls",
+		ToolCalls:    []ToolCall{{ID: "call_large", Name: "file_write", Arguments: largeArg}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "arguments exceeded maximum size") {
+		t.Fatalf("expected oversized tool arguments to be rejected, got %v", err)
+	}
+
+	underIndividualCap := `"` + strings.Repeat("b", 180<<10) + `"`
+	batchErr := validateCompletionResponse(CompletionResponse{
+		FinishReason: "tool_calls",
+		ToolCalls: []ToolCall{
+			{ID: "call_1", Name: "file_write", Arguments: underIndividualCap},
+			{ID: "call_2", Name: "file_write", Arguments: underIndividualCap},
+			{ID: "call_3", Name: "file_write", Arguments: underIndividualCap},
+		},
+	})
+	if batchErr == nil || !strings.Contains(batchErr.Error(), "tool call batch exceeded maximum size") {
+		t.Fatalf("expected oversized tool-call batch to be rejected, got %v", batchErr)
+	}
+}

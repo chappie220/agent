@@ -422,7 +422,7 @@ func TestCompletionEvidenceLedgerValidation(t *testing.T) {
 	task1, _, err := st.CreateTask(ctx, CreateTaskInput{
 		SessionID:          "ev-sess",
 		Goal:               "Deliver two files",
-		AcceptanceCriteria: "- file A exists\n- file B exists",
+		AcceptanceCriteria: "- a.txt exists\n- b.txt exists\n- make it feel nice",
 	})
 	if err != nil {
 		t.Fatalf("create task1: %v", err)
@@ -430,7 +430,7 @@ func TestCompletionEvidenceLedgerValidation(t *testing.T) {
 	task2, _, err := st.CreateTask(ctx, CreateTaskInput{
 		SessionID:          "ev-sess",
 		Goal:               "Other task",
-		AcceptanceCriteria: "other file exists",
+		AcceptanceCriteria: "other.txt exists",
 	})
 	if err != nil {
 		t.Fatalf("create task2: %v", err)
@@ -461,49 +461,56 @@ func TestCompletionEvidenceLedgerValidation(t *testing.T) {
 		{
 			name: "unrelated_criterion",
 			in: RecordCompletionEvidenceInput{
-				TaskID: task1.ID, RunID: "run_1", CriterionText: "file C exists",
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "c.txt exists",
+				ArtifactID: verArt.ID, ArtifactPath: verArt.Path, ArtifactSHA256: verArt.SHA256,
+			},
+		},
+		{
+			name: "unknown_unstructured_criterion",
+			in: RecordCompletionEvidenceInput{
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "make it feel nice",
 				ArtifactID: verArt.ID, ArtifactPath: verArt.Path, ArtifactSHA256: verArt.SHA256,
 			},
 		},
 		{
 			name: "mismatched_fingerprint",
 			in: RecordCompletionEvidenceInput{
-				TaskID: task1.ID, RunID: "run_1", CriterionText: "file A exists", CriterionFingerprint: "deadbeef",
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "a.txt exists", CriterionFingerprint: "deadbeef",
 				ArtifactID: verArt.ID, ArtifactPath: verArt.Path, ArtifactSHA256: verArt.SHA256,
 			},
 		},
 		{
 			name: "unverified_artifact",
 			in: RecordCompletionEvidenceInput{
-				TaskID: task1.ID, RunID: "run_1", CriterionText: "file A exists",
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "a.txt exists",
 				ArtifactID: unverArt.ID, ArtifactPath: unverArt.Path, ArtifactSHA256: unverArt.SHA256,
 			},
 		},
 		{
 			name: "command_log_artifact",
 			in: RecordCompletionEvidenceInput{
-				TaskID: task1.ID, RunID: "run_1", CriterionText: "file A exists",
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "a.txt exists",
 				ArtifactID: cmdLogArt.ID, ArtifactPath: cmdLogArt.Path, ArtifactSHA256: cmdLogArt.SHA256,
 			},
 		},
 		{
 			name: "cross_task_artifact",
 			in: RecordCompletionEvidenceInput{
-				TaskID: task1.ID, RunID: "run_1", CriterionText: "file A exists",
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "a.txt exists",
 				ArtifactID: otherTaskArt.ID, ArtifactPath: otherTaskArt.Path, ArtifactSHA256: otherTaskArt.SHA256,
 			},
 		},
 		{
 			name: "mismatched_sha256",
 			in: RecordCompletionEvidenceInput{
-				TaskID: task1.ID, RunID: "run_1", CriterionText: "file A exists",
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "a.txt exists",
 				ArtifactID: verArt.ID, ArtifactPath: verArt.Path, ArtifactSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
 			},
 		},
 		{
 			name: "mismatched_path",
 			in: RecordCompletionEvidenceInput{
-				TaskID: task1.ID, RunID: "run_1", CriterionText: "file A exists",
+				TaskID: task1.ID, RunID: "run_1", CriterionText: "a.txt exists",
 				ArtifactID: verArt.ID, ArtifactPath: "/wrong/path.txt", ArtifactSHA256: verArt.SHA256,
 			},
 		},
@@ -518,7 +525,7 @@ func TestCompletionEvidenceLedgerValidation(t *testing.T) {
 	rec, err := st.RecordCompletionEvidence(ctx, RecordCompletionEvidenceInput{
 		TaskID:         task1.ID,
 		RunID:          "run_1",
-		CriterionText:  "- file A exists",
+		CriterionText:  "- a.txt exists",
 		ArtifactID:     verArt.ID,
 		ArtifactPath:   verArt.Path,
 		ArtifactSHA256: verArt.SHA256,
@@ -527,7 +534,7 @@ func TestCompletionEvidenceLedgerValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record valid evidence: %v", err)
 	}
-	if rec.CriterionText != "file A exists" || rec.CriterionFingerprint != domain.CriterionFingerprint("file A exists") || rec.ArtifactSHA256 != verArt.SHA256 {
+	if rec.CriterionText != "a.txt exists" || rec.CriterionFingerprint != domain.CriterionFingerprint("a.txt exists") || rec.ArtifactSHA256 != verArt.SHA256 {
 		t.Fatalf("unexpected evidence record: %+v", rec)
 	}
 	list, err := st.ListCompletionEvidence(ctx, task1.ID)

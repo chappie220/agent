@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,9 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
-	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -29,6 +26,7 @@ import (
 
 const (
 	MaxToolOutputBytes    = 32 * 1024
+	MaxToolArgumentBytes  = 256 * 1024
 	maxWorkspaceReadBytes = 10 << 20
 )
 
@@ -94,10 +92,20 @@ func NewRunner(st *store.Store, workspaceDir string, maxHeavy int) (*Runner, err
 	r.Register(&fileReadTool{ws: absWs})
 	r.Register(&fileWriteTool{ws: absWs})
 	r.Register(&fileSearchTool{ws: absWs})
-	r.Register(&execCmdTool{ws: absWs})
-	r.Register(&httpFetchTool{})
+	r.Register(newExecCmdTool(absWs))
+	r.Register(newHTTPFetchTool())
 	r.Register(&verifyFileTool{ws: absWs})
 	return r, nil
+}
+
+// SetExecLimitsForTest adjusts exec_cmd timeout and output/drain limits for deterministic tests.
+func (r *Runner) SetExecLimitsForTest(timeout time.Duration, maxCapture, maxDrain int) {
+	r.mu.RLock()
+	t := r.tools["exec_cmd"]
+	r.mu.RUnlock()
+	if ec, ok := t.(*execCmdTool); ok {
+		ec.setLimits(timeout, maxCapture, maxDrain)
+	}
 }
 
 // ConfigureReview configures the central M4 review gate for exec_cmd and browser_interact.
@@ -176,6 +184,9 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 	r.mu.RUnlock()
 	if !ok {
 		return domain.ToolInvocation{}, ToolResult{}, fmt.Errorf("unknown tool %q", toolName)
+	}
+	if len(argsJSON) > MaxToolArgumentBytes {
+		return domain.ToolInvocation{}, ToolResult{}, fmt.Errorf("tool arguments exceed maximum size (%d bytes > %d-byte limit)", len(argsJSON), MaxToolArgumentBytes)
 	}
 	tc.ActionID = actionID
 	tc.Store = r.store
@@ -268,14 +279,19 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 		res.Output = res.Output[:MaxToolOutputBytes] + "\n...[truncated]"
 	}
 	rawRes, _ := json.Marshal(res)
+	if len(rawRes) > MaxToolOutputBytes*2 {
+		res.Output = truncateBytesWithMarker(res.Output, MaxToolOutputBytes/2, "\n...[truncated]")
+		rawRes, _ = json.Marshal(res)
+	}
 	if execErr != nil {
 		status := domain.InvocationFailed
 		if errors.Is(execErr, context.Canceled) {
 			status = domain.InvocationCancelled
 		}
-		_ = r.store.CompleteInvocation(context.Background(), inv.ID, status, string(rawRes), execErr.Error(), res.ArtifactIDs)
+		errStr := truncateBytesWithMarker(execErr.Error(), maxToolErrorBytes, "...[truncated]")
+		_ = r.store.CompleteInvocation(context.Background(), inv.ID, status, string(rawRes), errStr, res.ArtifactIDs)
 		inv.Status = status
-		inv.Error = execErr.Error()
+		inv.Error = errStr
 		return inv, res, execErr
 	}
 
@@ -571,49 +587,49 @@ func mkdirAllInRoot(root *os.Root, relDir string, perm os.FileMode) error {
 	return nil
 }
 
-func readWorkspaceFile(ws, rawPath string) ([]byte, string, error) {
+func readWorkspaceFile(ws, rawPath string) ([]byte, string, string, error) {
 	relPath, err := resolveWorkspaceRelPath(ws, rawPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	root, err := os.OpenRoot(ws)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	defer root.Close()
 
 	f, err := root.Open(relPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, "", fmt.Errorf("path %q is not a regular file", rawPath)
+		return nil, "", "", fmt.Errorf("path %q is not a regular file", rawPath)
 	}
 	if info.Size() > maxWorkspaceReadBytes {
-		return nil, "", fmt.Errorf("file %q exceeds maximum read size (%d bytes)", rawPath, maxWorkspaceReadBytes)
+		return nil, "", "", fmt.Errorf("file %q exceeds maximum read size (%d bytes)", rawPath, maxWorkspaceReadBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceReadBytes+1))
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if int64(len(data)) > maxWorkspaceReadBytes {
-		return nil, "", fmt.Errorf("file %q exceeds maximum read size (%d bytes)", rawPath, maxWorkspaceReadBytes)
+		return nil, "", "", fmt.Errorf("file %q exceeds maximum read size (%d bytes)", rawPath, maxWorkspaceReadBytes)
 	}
 	absPath, relReal, err := resolveConfinedArtifactPath(ws, relPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	pathInfo, err := root.Stat(relReal)
 	if err != nil || !os.SameFile(info, pathInfo) {
-		return nil, "", fmt.Errorf("path %q changed during read; aborting confined access", rawPath)
+		return nil, "", "", fmt.Errorf("path %q changed during read; aborting confined access", rawPath)
 	}
-	return data, absPath, nil
+	return data, absPath, filepath.ToSlash(relReal), nil
 }
 
 func writeWorkspaceFile(ws, rawPath string, data []byte) (string, error) {
@@ -711,7 +727,7 @@ func (t *fileReadTool) Execute(_ context.Context, _ ToolContext, argsJSON string
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
-	b, _, err := readWorkspaceFile(t.ws, args.Path)
+	b, _, _, err := readWorkspaceFile(t.ws, args.Path)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -838,96 +854,6 @@ func (t *fileSearchTool) Execute(ctx context.Context, _ ToolContext, argsJSON st
 	return ToolResult{Output: strings.Join(matches, "\n")}, nil
 }
 
-type execCmdTool struct{ ws string }
-
-func (t *execCmdTool) IsHeavy() bool { return true }
-func (t *execCmdTool) Definition() provider.ToolDef {
-	return provider.ToolDef{
-		Name:        "exec_cmd",
-		Description: "Run a controlled command inside the workspace with timeout and output limits (not an OS sandbox).",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"command": map[string]any{"type": "string", "description": "Command binary name"},
-				"args":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			},
-			"required": []string{"command"},
-		},
-	}
-}
-func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON string) (ToolResult, error) {
-	var args struct {
-		Command string   `json:"command"`
-		Args    []string `json:"args"`
-	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
-	}
-	if strings.TrimSpace(args.Command) == "" {
-		return ToolResult{}, fmt.Errorf("empty command")
-	}
-	cmd := exec.CommandContext(ctx, args.Command, args.Args...)
-	cmd.Dir = t.ws
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	out := buf.String()
-	var artIDs []string
-	if tc.Store != nil && len(out) > 0 {
-		if art, aerr := tc.Store.SaveArtifactBytes(ctx, tc.TaskID, tc.RunID, "exec.log", "command_log", "text/plain", []byte(out), false); aerr == nil {
-			artIDs = append(artIDs, art.ID)
-		}
-	}
-	if err != nil {
-		return ToolResult{Output: out, ArtifactIDs: artIDs, Heavy: true}, fmt.Errorf("command failed: %w\n%s", err, out)
-	}
-	return ToolResult{Output: out, ArtifactIDs: artIDs, Heavy: true}, nil
-}
-
-type httpFetchTool struct{}
-
-func (t *httpFetchTool) IsHeavy() bool { return false }
-func (t *httpFetchTool) Definition() provider.ToolDef {
-	return provider.ToolDef{
-		Name:        "http_fetch",
-		Description: "Fetch an HTTP/HTTPS URL (GET) and return bounded text content.",
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"url": map[string]any{"type": "string"},
-			},
-			"required": []string{"url"},
-		},
-	}
-}
-func (t *httpFetchTool) Execute(ctx context.Context, _ ToolContext, argsJSON string) (ToolResult, error) {
-	var args struct {
-		URL string `json:"url"`
-	}
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
-	}
-	if !strings.HasPrefix(args.URL, "http://") && !strings.HasPrefix(args.URL, "https://") {
-		return ToolResult{}, fmt.Errorf("only http/https URLs are supported")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, args.URL, nil)
-	if err != nil {
-		return ToolResult{}, err
-	}
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return ToolResult{}, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxToolOutputBytes))
-	if err != nil {
-		return ToolResult{}, err
-	}
-	return ToolResult{Output: fmt.Sprintf("HTTP %d\n%s", resp.StatusCode, string(body))}, nil
-}
-
 type verifyFileTool struct{ ws string }
 
 func (t *verifyFileTool) IsHeavy() bool { return false }
@@ -955,7 +881,7 @@ func (t *verifyFileTool) Execute(ctx context.Context, tc ToolContext, argsJSON s
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
-	b, p, err := readWorkspaceFile(t.ws, args.Path)
+	b, p, relSlash, err := readWorkspaceFile(t.ws, args.Path)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("verification failed: %w", err)
 	}
@@ -970,23 +896,34 @@ func (t *verifyFileTool) Execute(ctx context.Context, tc ToolContext, argsJSON s
 
 	var artIDs []string
 	if tc.Store != nil && tc.TaskID != "" {
-		task, terr := tc.Store.GetTask(ctx, tc.TaskID)
-		if terr != nil {
-			return ToolResult{}, fmt.Errorf("verification failed: load task: %w", terr)
+		rules, rerr := tc.Store.ListAcceptanceRules(ctx, tc.TaskID)
+		if rerr != nil {
+			return ToolResult{}, fmt.Errorf("verification failed: load acceptance rules: %w", rerr)
 		}
-		criteria := domain.ParseAcceptanceCriteria(task.AcceptanceCriteria)
-		if len(criteria) > 0 {
-			matched, ok := domain.MatchAcceptanceCriterion(task.AcceptanceCriteria, args.Criterion)
+		if len(rules) > 0 {
+			matchedRule, ok := domain.MatchAcceptanceRule(rules, args.Criterion)
 			if !ok {
 				if art, aerr := tc.Store.RegisterExistingArtifact(ctx, tc.TaskID, tc.RunID, "", filepath.Base(p), "file", p, digest, int64(len(b)), "text/plain; charset=utf-8", false); aerr == nil {
 					artIDs = append(artIDs, art.ID)
 				}
 				reason := "omitted 'criterion'"
 				if strings.TrimSpace(args.Criterion) != "" {
-					reason = "provided 'criterion' did not exactly match any task acceptance criterion"
+					reason = "provided 'criterion' did not exactly match any server-side acceptance rule"
 				}
 				return ToolResult{
-					Output:      fmt.Sprintf("CHECKED %s (%d bytes, sha256=%s), recorded as ordinary unverified artifact only: %s; re-run verify_file with the exact acceptance criterion text to satisfy it.", args.Path, len(b), digest[:12], reason),
+					Output:      fmt.Sprintf("CHECKED %s (%d bytes, sha256=%s), recorded as ordinary unverified artifact only: %s; re-run verify_file with the exact acceptance criterion text and matching file.", args.Path, len(b), digest[:12], reason),
+					ArtifactIDs: artIDs,
+					Verified:    false,
+				}, nil
+			}
+			// Enforce immutable server-side acceptance rule directly against the actual
+			// workspace-relative path, bytes, and SHA-256. Model tool args are claims only.
+			if ruleErr := domain.EvaluateFileRule(matchedRule, relSlash, b, digest); ruleErr != nil {
+				if art, aerr := tc.Store.RegisterExistingArtifact(ctx, tc.TaskID, tc.RunID, "", filepath.Base(p), "file", p, digest, int64(len(b)), "text/plain; charset=utf-8", false); aerr == nil {
+					artIDs = append(artIDs, art.ID)
+				}
+				return ToolResult{
+					Output:      fmt.Sprintf("REJECTED %s (%d bytes, sha256=%s) for criterion %q: %s", args.Path, len(b), digest[:12], matchedRule.RawText, ruleErr.Error()),
 					ArtifactIDs: artIDs,
 					Verified:    false,
 				}, nil
@@ -999,8 +936,8 @@ func (t *verifyFileTool) Execute(ctx context.Context, tc ToolContext, argsJSON s
 			if _, eerr := tc.Store.RecordCompletionEvidence(ctx, store.RecordCompletionEvidenceInput{
 				TaskID:               tc.TaskID,
 				RunID:                tc.RunID,
-				CriterionFingerprint: matched.Fingerprint,
-				CriterionText:        matched.Text,
+				CriterionFingerprint: matchedRule.Fingerprint,
+				CriterionText:        matchedRule.RawText,
 				ArtifactID:           art.ID,
 				ArtifactPath:         art.Path,
 				ArtifactSHA256:       art.SHA256,
@@ -1009,7 +946,7 @@ func (t *verifyFileTool) Execute(ctx context.Context, tc ToolContext, argsJSON s
 				return ToolResult{}, fmt.Errorf("verification failed: record evidence: %w", eerr)
 			}
 			return ToolResult{
-				Output:      fmt.Sprintf("VERIFIED %s (%d bytes, sha256=%s) — evidence bound to criterion: %s", args.Path, len(b), digest[:12], matched.Text),
+				Output:      fmt.Sprintf("VERIFIED %s (%d bytes, sha256=%s) — evidence bound to server rule [%s]: %s", relSlash, len(b), digest[:12], matchedRule.Kind, matchedRule.RawText),
 				ArtifactIDs: artIDs,
 				Verified:    true,
 			}, nil

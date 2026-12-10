@@ -72,9 +72,12 @@ type Provider interface {
 }
 
 type OpenAICompatible struct {
-	BaseURL string
-	APIKey  string
-	Client  *http.Client
+	BaseURL         string
+	APIKey          string
+	ProviderName    string
+	Protocol        string
+	ReasoningEffort string
+	Client          *http.Client
 }
 
 func NewOpenAICompatible(baseURL, apiKey string) *OpenAICompatible {
@@ -153,6 +156,11 @@ func (p *OpenAICompatible) Complete(ctx context.Context, req CompletionRequest, 
 		tools = append(tools, wt)
 	}
 
+	caps, err := ResolveCapabilities(p.ProviderName, string(ProtocolChatCompletions), p.BaseURL, req.Model, p.ReasoningEffort)
+	if err != nil {
+		return CompletionResponse{}, &ProviderError{StatusCode: 400, Retryable: false, Message: err.Error()}
+	}
+
 	payload := map[string]any{
 		"model":    req.Model,
 		"messages": msgs,
@@ -160,6 +168,11 @@ func (p *OpenAICompatible) Complete(ctx context.Context, req CompletionRequest, 
 	}
 	if len(tools) > 0 {
 		payload["tools"] = tools
+		if caps.SendChatToolNoneEffort {
+			// OpenAI GPT-6 Luna in Chat Completions with function tools requires reasoning_effort="none".
+			// Never sent to non-OpenAI compatible providers.
+			payload["reasoning_effort"] = "none"
+		}
 	}
 	if req.Temperature > 0 {
 		payload["temperature"] = req.Temperature
@@ -215,6 +228,8 @@ const (
 	maxNonStreamResponseBytes = 2 << 20
 	maxSSELineBytes           = 2 << 20
 	maxSSEStreamBytes         = 16 << 20
+	maxToolArgumentsBytes     = 256 << 10
+	maxToolCallBatchBytes     = 512 << 10
 )
 
 func decodeNonStreamJSON(r io.Reader) (CompletionResponse, error) {
@@ -412,6 +427,7 @@ func validateCompletionResponse(out CompletionResponse) error {
 		return &ProviderError{Retryable: true, Message: "incomplete response: finish_reason tool_calls without tool calls"}
 	}
 
+	totalToolCallBytes := 0
 	for _, tc := range out.ToolCalls {
 		if strings.TrimSpace(tc.ID) == "" {
 			return &ProviderError{Retryable: true, Message: "incomplete response: tool call missing id"}
@@ -420,6 +436,13 @@ func validateCompletionResponse(out CompletionResponse) error {
 			return &ProviderError{Retryable: true, Message: "incomplete response: tool call missing name"}
 		}
 		args := strings.TrimSpace(tc.Arguments)
+		if len(args) > maxToolArgumentsBytes {
+			return &ProviderError{Retryable: false, Message: "tool call arguments exceeded maximum size"}
+		}
+		totalToolCallBytes += len(tc.ID) + len(tc.Name) + len(args)
+		if totalToolCallBytes > maxToolCallBatchBytes {
+			return &ProviderError{Retryable: false, Message: "tool call batch exceeded maximum size"}
+		}
 		if args == "" {
 			return &ProviderError{Retryable: true, Message: "incomplete response: tool call missing arguments"}
 		}

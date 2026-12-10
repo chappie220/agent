@@ -268,7 +268,13 @@ class MockHandler(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
             })
         elif len(tool_msgs) == 0:
-            args = json.dumps({"path": f"{task_id}.txt", "content": f"benchmark deliverable for {task_id}\n"})
+            target_file = f"{task_id}.txt"
+            target_text = f"benchmark deliverable for {task_id}"
+            m_rule = re.match(r"^(\S+)\s+contains\s+(.+)$", criterion)
+            if m_rule:
+                target_file = m_rule.group(1).strip()
+                target_text = m_rule.group(2).strip()
+            args = json.dumps({"path": target_file, "content": f"{target_text}\n"})
             send_chunk({
                 "choices": [{
                     "delta": {
@@ -285,7 +291,13 @@ class MockHandler(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 50, "completion_tokens": 18, "total_tokens": 68},
             })
         elif len(tool_msgs) == 1:
-            v_args = {"path": f"{task_id}.txt", "contains": f"benchmark deliverable for {task_id}"}
+            target_file = f"{task_id}.txt"
+            target_text = f"benchmark deliverable for {task_id}"
+            m_rule = re.match(r"^(\S+)\s+contains\s+(.+)$", criterion)
+            if m_rule:
+                target_file = m_rule.group(1).strip()
+                target_text = m_rule.group(2).strip()
+            v_args = {"path": target_file, "contains": target_text}
             if criterion:
                 v_args["criterion"] = criterion
             send_chunk({
@@ -329,7 +341,7 @@ NEW_AGENT_WORKSPACE_DIR="${TMP_DIR}/workspace" \
 NEW_AGENT_PAIRING_CODE="${PAIR_CODE}" \
 NEW_AGENT_BASE_URL="${BASE_URL}" \
 NEW_AGENT_MODEL="${MODEL}" \
-NEW_AGENT_MAX_AGENT_TURNS="${CONCURRENCY}" \
+NEW_AGENT_MAX_TURNS="${CONCURRENCY}" \
 NEW_AGENT_MAX_HEAVY_TOOLS="1" \
 NEW_AGENT_TOOL_REVIEW_MODE="review" \
 "$BINARY" >"${TMP_DIR}/new-agent.log" 2>&1 &
@@ -446,7 +458,7 @@ def run_one_task(idx):
         "idempotency_key": f"bench-task-{idx}",
     }
     if is_exec:
-        payload["acceptance_criteria"] = f"benchmark deliverable #{idx} verified"
+        payload["acceptance_criteria"] = f"bench_{idx}.txt contains benchmark deliverable #{idx}"
 
     t_start = time.perf_counter()
     _, created, _ = http_json("POST", "/api/tasks", payload, token=token, timeout=20)

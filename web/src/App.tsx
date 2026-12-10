@@ -35,6 +35,7 @@ import type {
 import { PersonaPanel } from './PersonaPanel';
 import { MemoriesPanel } from './MemoriesPanel';
 import { SkillsPanel } from './SkillsPanel';
+import { DEFAULT_WEB_TASK_MODE, buildWebCreateTaskPayload } from './taskMode';
 
 type TopView = 'workspace' | 'persona' | 'memories' | 'skills' | 'schedules' | 'settings';
 type MobilePane = 'chat' | 'inspector';
@@ -76,8 +77,8 @@ export function App() {
   const [schedPolicy, setSchedPolicy] = useState<CatchupPolicy>('skip');
   const [schedBusy, setSchedBusy] = useState(false);
 
-  // New goal form state
-  const [taskMode, setTaskMode] = useState<TaskMode>('execution');
+  // New goal / conversation form state (defaults to conversation; execution requires explicit selection)
+  const [taskMode, setTaskMode] = useState<TaskMode>(DEFAULT_WEB_TASK_MODE);
   const [goal, setGoal] = useState('');
   const [acceptance, setAcceptance] = useState('');
   const [constraints, setConstraints] = useState('');
@@ -91,12 +92,16 @@ export function App() {
   // Provider settings state
   const [provider, setProvider] = useState<ProviderConfig>({
     name: 'openai-compatible',
+    protocol: 'auto',
     base_url: 'https://api.openai.com/v1',
     model: 'gpt-6-luna',
     has_key: false,
   });
+  const [provName, setProvName] = useState('');
+  const [provProtocol, setProvProtocol] = useState('auto');
   const [provBaseUrl, setProvBaseUrl] = useState('');
   const [provModel, setProvModel] = useState('');
+  const [provReasoningEffort, setProvReasoningEffort] = useState('');
   const [provApiKey, setProvApiKey] = useState('');
   const [provSavedMsg, setProvSavedMsg] = useState('');
 
@@ -129,8 +134,11 @@ export function App() {
       setPendingApprovals(snap.pending_approvals ?? []);
       setToolReview(snap.tool_review ?? null);
       setProvider(snap.provider);
+      setProvName((prev) => (prev === '' ? snap.provider.name : prev));
+      setProvProtocol((prev) => (prev === 'auto' && snap.provider.protocol ? snap.provider.protocol : prev));
       setProvBaseUrl((prev) => (prev === '' ? snap.provider.base_url : prev));
       setProvModel((prev) => (prev === '' ? snap.provider.model : prev));
+      setProvReasoningEffort((prev) => (prev === '' && snap.provider.reasoning_effort ? snap.provider.reasoning_effort : prev));
       setSelectedTaskId((prev) => {
         if (prev && snap.tasks.some((t) => t.id === prev)) {
           return prev;
@@ -312,14 +320,16 @@ export function App() {
     setSubmitting(true);
     setBannerError('');
     try {
-      const res = await createTask({
-        session_id: 'default',
-        mode: taskMode,
-        goal: goal.trim(),
-        acceptance_criteria: acceptance.trim() || undefined,
-        constraints: constraints.trim() || undefined,
-        idempotency_key: pendingIdemKeyRef.current,
-      });
+      const res = await createTask(
+        buildWebCreateTaskPayload({
+          sessionId: 'default',
+          mode: taskMode,
+          goal,
+          acceptanceCriteria: acceptance,
+          constraints,
+          idempotencyKey: pendingIdemKeyRef.current,
+        }),
+      );
       pendingIdemKeyRef.current = makeIdempotencyKey();
       setGoal('');
       setAcceptance('');
@@ -362,13 +372,19 @@ export function App() {
     setBannerError('');
     try {
       const res = await updateProvider({
+        name: provName.trim() || undefined,
+        protocol: provProtocol || undefined,
         base_url: provBaseUrl.trim(),
         model: provModel.trim(),
+        reasoning_effort: provReasoningEffort || undefined,
         api_key: provApiKey.trim() || undefined,
       });
       setProvider(res.provider);
+      setProvName(res.provider.name);
+      setProvProtocol(res.provider.protocol || 'auto');
       setProvBaseUrl(res.provider.base_url);
       setProvModel(res.provider.model);
+      setProvReasoningEffort(res.provider.reasoning_effort || '');
       setProvApiKey('');
       setProvSavedMsg('Provider configuration saved.');
     } catch (err) {
@@ -818,11 +834,51 @@ export function App() {
             </p>
             <div className="row">
               <span className={`status-pill ${provider.has_key ? 'live' : 'warn'}`}>
-                {provider.has_key ? 'API key configured' : 'No API key saved'}
+                {provider.has_key
+                  ? `API key configured (${provider.credential_source ?? 'store'})`
+                  : 'No API key for active origin'}
               </span>
+              {provider.resolved_protocol && (
+                <span className="status-pill">Protocol: {provider.resolved_protocol}</span>
+              )}
+              {provider.origin && <span className="status-pill mono">{provider.origin}</span>}
+            </div>
+            {provider.env_key_conflict && (
+              <div className="notice-box">
+                An environment API key exists for a different origin and was intentionally not
+                applied to <span className="mono">{provider.origin}</span> (credential origin
+                isolation).
+              </div>
+            )}
+            <div className="row">
+              <div className="field" style={{ flex: 1 }}>
+                <label htmlFor="prov-name">Provider Type</label>
+                <select
+                  id="prov-name"
+                  className="input"
+                  value={provName || 'openai-compatible'}
+                  onChange={(e) => setProvName(e.target.value)}
+                >
+                  <option value="openai">openai (OpenAI native defaults)</option>
+                  <option value="openai-compatible">openai-compatible (generic proxy/local)</option>
+                </select>
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label htmlFor="prov-protocol">Wire Protocol</label>
+                <select
+                  id="prov-protocol"
+                  className="input"
+                  value={provProtocol}
+                  onChange={(e) => setProvProtocol(e.target.value)}
+                >
+                  <option value="auto">auto (Responses for OpenAI GPT-6 Luna)</option>
+                  <option value="responses">responses (/v1/responses)</option>
+                  <option value="chat_completions">chat_completions (/v1/chat/completions)</option>
+                </select>
+              </div>
             </div>
             <div className="field">
-              <label htmlFor="prov-url">Base URL</label>
+              <label htmlFor="prov-url">Base URL (changing origin never reuses prior origin key)</label>
               <input
                 id="prov-url"
                 className="input mono"
@@ -832,19 +888,38 @@ export function App() {
                 required
               />
             </div>
-            <div className="field">
-              <label htmlFor="prov-model">Model</label>
-              <input
-                id="prov-model"
-                className="input mono"
-                value={provModel}
-                onChange={(e) => setProvModel(e.target.value)}
-                placeholder="gpt-6-luna"
-                required
-              />
+            <div className="row">
+              <div className="field" style={{ flex: 1 }}>
+                <label htmlFor="prov-model">Model</label>
+                <input
+                  id="prov-model"
+                  className="input mono"
+                  value={provModel}
+                  onChange={(e) => setProvModel(e.target.value)}
+                  placeholder="gpt-6-luna"
+                  required
+                />
+              </div>
+              <div className="field" style={{ flex: 1 }}>
+                <label htmlFor="prov-effort">Reasoning Effort (OpenAI only)</label>
+                <select
+                  id="prov-effort"
+                  className="input"
+                  value={provReasoningEffort}
+                  onChange={(e) => setProvReasoningEffort(e.target.value)}
+                >
+                  <option value="">auto (default medium on Responses)</option>
+                  <option value="none">none</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                  <option value="xhigh">xhigh</option>
+                  <option value="max">max</option>
+                </select>
+              </div>
             </div>
             <div className="field">
-              <label htmlFor="prov-key">API Key (leave blank to keep existing)</label>
+              <label htmlFor="prov-key">API Key for Active Origin (leave blank to keep existing for this origin)</label>
               <input
                 id="prov-key"
                 className="input mono"
@@ -940,7 +1015,9 @@ export function App() {
           </div>
 
           <section className={`card ${mobilePane === 'inspector' ? 'hidden-mobile' : ''}`}>
-            <h2>New Persistent Goal</h2>
+            <h2>
+              {taskMode === 'execution' ? 'New Persistent Execution Task' : 'New Conversation'}
+            </h2>
             <form onSubmit={handleCreateTask} className="field" style={{ gap: '0.65rem' }}>
               <div className="field">
                 <label htmlFor="task-mode-select">Task Mode</label>
@@ -950,51 +1027,65 @@ export function App() {
                   value={taskMode}
                   onChange={(e) => setTaskMode(e.target.value as TaskMode)}
                 >
-                  <option value="execution">
-                    execution (requires verified artifact evidence to complete)
-                  </option>
                   <option value="conversation">
-                    conversation (may complete on final assistant reply)
+                    conversation (default — direct assistant reply with session context)
+                  </option>
+                  <option value="execution">
+                    execution (persistent task — requires verified workspace/artifact evidence)
                   </option>
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="goal-input">Goal</label>
+                <label htmlFor="goal-input">
+                  {taskMode === 'execution' ? 'Execution Goal' : 'Message'}
+                </label>
                 <textarea
                   id="goal-input"
                   className="textarea"
                   value={goal}
                   onChange={(e) => setGoal(e.target.value)}
-                  placeholder="Describe the objective to execute and verify in the workspace..."
+                  placeholder={
+                    taskMode === 'execution'
+                      ? 'Describe the persistent objective to execute and verify in the workspace...'
+                      : 'Ask a question or continue the conversation...'
+                  }
                   required
                 />
               </div>
-              <div className="field">
-                <label htmlFor="acceptance-input">
-                  Acceptance Criteria (optional; one per line — each requires verified artifact
-                  evidence in execution mode)
-                </label>
-                <textarea
-                  id="acceptance-input"
-                  className="textarea"
-                  value={acceptance}
-                  onChange={(e) => setAcceptance(e.target.value)}
-                  placeholder="e.g.&#10;- report.md exists and contains summary&#10;- checklist.txt exists"
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="constraints-input">Constraints (optional)</label>
-                <input
-                  id="constraints-input"
-                  className="input"
-                  value={constraints}
-                  onChange={(e) => setConstraints(e.target.value)}
-                  placeholder="e.g. Write files under notes/ only"
-                />
-              </div>
+              {taskMode === 'execution' && (
+                <>
+                  <div className="field">
+                    <label htmlFor="acceptance-input">
+                      Acceptance Criteria (optional; one per line — derived server-side into
+                      immutable rules)
+                    </label>
+                    <textarea
+                      id="acceptance-input"
+                      className="textarea"
+                      value={acceptance}
+                      onChange={(e) => setAcceptance(e.target.value)}
+                      placeholder="e.g.&#10;- report.txt contains PASS&#10;- notes/checklist.txt exists"
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="constraints-input">Constraints (optional)</label>
+                    <input
+                      id="constraints-input"
+                      className="input"
+                      value={constraints}
+                      onChange={(e) => setConstraints(e.target.value)}
+                      placeholder="e.g. Write files under notes/ only"
+                    />
+                  </div>
+                </>
+              )}
               <div className="row">
                 <button type="submit" className="btn btn-primary" disabled={submitting}>
-                  {submitting ? 'Submitting...' : 'Start Persistent Task'}
+                  {submitting
+                    ? 'Submitting...'
+                    : taskMode === 'execution'
+                      ? 'Start Persistent Execution Task'
+                      : 'Send Message'}
                 </button>
               </div>
             </form>

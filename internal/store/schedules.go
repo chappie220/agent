@@ -500,6 +500,10 @@ func (s *Store) TriggerScheduleRun(
 		_ = tx.Rollback()
 		return domain.Schedule{}, domain.Task{}, false, err
 	}
+	if err := insertAcceptanceRulesTx(ctx, tx, task.ID, task.AcceptanceCriteria, trigUTC); err != nil {
+		_ = tx.Rollback()
+		return domain.Schedule{}, domain.Task{}, false, err
+	}
 	_, _ = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, nowStr(trigUTC), task.SessionID)
 
 	sc.LastRunAt = &trigUTC

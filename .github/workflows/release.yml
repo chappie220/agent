@@ -1,0 +1,145 @@
+name: Release ARM64
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label for dry-run packaging (e.g. v0.1.0-rc1)"
+        required: true
+        default: "v0.0.0-dev"
+
+permissions:
+  contents: write
+
+jobs:
+  release-arm64:
+    name: Build & Publish Static ARM64 Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+          fi
+          case "$VERSION" in
+            *[!A-Za-z0-9._+-]*|"")
+              echo "Invalid version label: $VERSION" >&2
+              exit 1
+              ;;
+          esac
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend bundle
+        working-directory: web
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          node --experimental-strip-types --test tests/taskMode.test.mjs
+          npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Go vet and unit tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Validate deploy scripts syntax
+        run: |
+          for s in deploy/scripts/*.sh deploy/openrc/new-agent.initd; do
+            sh -n "$s"
+          done
+
+      - name: Build static Linux ARM64 binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: |
+          mkdir -p dist
+          go build -trimpath -buildvcs=false -ldflags="-s -w" -o dist/new-agent-linux-arm64 ./cmd/new-agent
+          chmod 0755 dist/new-agent-linux-arm64
+
+      - name: Assemble reproducible secret-free release bundle
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          STAGE="dist/new-agent-${VERSION}-linux-arm64"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/deploy/scripts" "$STAGE/deploy/openrc" "$STAGE/deploy/systemd" "$STAGE/deploy/logrotate" "$STAGE/docs"
+
+          cp dist/new-agent-linux-arm64 "$STAGE/bin/new-agent-linux-arm64"
+          chmod 0755 "$STAGE/bin/new-agent-linux-arm64"
+
+          cp deploy/scripts/*.sh "$STAGE/deploy/scripts/"
+          chmod 0755 "$STAGE/deploy/scripts/"*.sh
+
+          cp deploy/openrc/* "$STAGE/deploy/openrc/"
+          cp deploy/systemd/* "$STAGE/deploy/systemd/"
+          cp deploy/logrotate/* "$STAGE/deploy/logrotate/"
+          cp README.md "$STAGE/README.md"
+          cp docs/deployment.md "$STAGE/docs/deployment.md"
+          cp docs/deployment-zh.md "$STAGE/docs/deployment-zh.md"
+
+          # Verify no real secret patterns leaked into packaged files.
+          if grep -rnE '(sk-[A-Za-z0-9_-]{20,}|gho_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})' "$STAGE/deploy" "$STAGE/docs" "$STAGE/README.md"; then
+            echo "error: secret-like token detected in release bundle!" >&2
+            exit 1
+          fi
+
+          # Generate inner SHA256SUMS for the installer/upgrader scripts.
+          (cd "$STAGE" && sha256sum bin/new-agent-linux-arm64 > SHA256SUMS)
+
+          # Reproducible tarball with fixed mtime and numeric root ownership.
+          SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist -cf "dist/new-agent-${VERSION}-linux-arm64.tar" "new-agent-${VERSION}-linux-arm64"
+          gzip -n -9 "dist/new-agent-${VERSION}-linux-arm64.tar"
+
+          (
+            cd dist
+            sha256sum \
+              "new-agent-linux-arm64" \
+              "new-agent-${VERSION}-linux-arm64.tar.gz" > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.meta.outputs.version }}-linux-arm64
+          path: |
+            dist/new-agent-linux-arm64
+            dist/new-agent-${{ steps.meta.outputs.version }}-linux-arm64.tar.gz
+            dist/SHA256SUMS
+          retention-days: 14
+
+      - name: Publish GitHub Release on version tag
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          gh release create "$VERSION" \
+            "dist/new-agent-linux-arm64" \
+            "dist/new-agent-${VERSION}-linux-arm64.tar.gz" \
+            "dist/SHA256SUMS" \
+            --title "new-agent ${VERSION}" \
+            --notes "Reproducible static Linux ARM64 release package for Raspberry Pi 5 / Alpine Linux. Verify checksums with \`sha256sum -c SHA256SUMS\` before installing."

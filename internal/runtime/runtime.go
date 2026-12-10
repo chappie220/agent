@@ -46,7 +46,7 @@ type SubmitGoalInput struct {
 }
 
 type Runtime struct {
-	cfg        config.Config
+	cfg         config.Config
 	store       *store.Store
 	tools       *tools.Runner
 	ctxBuilder  *contextbuilder.Builder
@@ -91,7 +91,11 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		reviewConfigured: reviewer.Configured(),
 		reviewModel:      reviewer.Model(),
 		providerFactory: func(pc domain.ProviderConfig) provider.Provider {
-			return provider.NewOpenAICompatible(pc.BaseURL, pc.APIKey)
+			p, _, err := provider.NewFromConfig(pc)
+			if err != nil {
+				return &configErrorProvider{err: err}
+			}
+			return p
 		},
 		nowFunc:       func() time.Time { return time.Now().UTC() },
 		sessionLocks:  make(map[string]*sync.Mutex),
@@ -104,8 +108,9 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		tr.ConfigureReview(cfg.ToolReviewMode, reviewer, approvalSvc)
 		tr.Register(&spawnSubtaskTool{store: st})
 		tr.Register(&loadSkillTool{store: st})
-		tr.Register(&memorySearchTool{store: st})
-		tr.Register(&memorySaveTool{store: st})
+		tr.Register(&memorySearchTool{store: st, allowSharedGlobal: cfg.AllowSharedGlobalMemory})
+		tr.Register(&memorySaveTool{store: st, allowSharedGlobal: cfg.AllowSharedGlobalMemory})
+		tr.Register(&memoryDeleteTool{store: st, allowSharedGlobal: cfg.AllowSharedGlobalMemory})
 		tr.Register(browser.NewTool(browser.Options{
 			ChromePath:    cfg.ChromePath,
 			MaxConcurrent: cfg.MaxHeavyTools,
@@ -421,32 +426,110 @@ func (r *Runtime) ControlTask(ctx context.Context, taskID, action, instruction s
 	return task, nil
 }
 
+type configErrorProvider struct {
+	err error
+}
+
+func (p *configErrorProvider) Name() string { return "invalid-provider" }
+
+func (p *configErrorProvider) Complete(_ context.Context, _ provider.CompletionRequest, _ func(string)) (provider.CompletionResponse, error) {
+	return provider.CompletionResponse{}, &provider.ProviderError{
+		StatusCode: 400,
+		Retryable:  false,
+		Message:    p.err.Error(),
+	}
+}
+
 func (r *Runtime) GetProviderConfig(ctx context.Context) (domain.ProviderConfig, error) {
 	pc := domain.ProviderConfig{
-		Name:    r.cfg.DefaultProvider,
-		BaseURL: r.cfg.DefaultBaseURL,
-		Model:   r.cfg.DefaultModel,
-		APIKey:  r.cfg.DefaultAPIKey,
+		Name:            r.cfg.DefaultProvider,
+		Protocol:        r.cfg.DefaultProtocol,
+		BaseURL:         r.cfg.DefaultBaseURL,
+		Model:           r.cfg.DefaultModel,
+		ReasoningEffort: r.cfg.DefaultReasoningEffort,
 	}
+	if strings.TrimSpace(pc.Name) == "" {
+		pc.Name = "openai-compatible"
+	}
+	if strings.TrimSpace(pc.BaseURL) == "" {
+		pc.BaseURL = "https://api.openai.com/v1"
+	}
+
+	_, envOrigin, envOriginErr := provider.NormalizeOrigin(pc.BaseURL)
+	envAPIKey := strings.TrimSpace(r.cfg.DefaultAPIKey)
+
 	var stored domain.ProviderConfig
 	ok, err := r.store.GetSetting(ctx, providerSettingKey, &stored)
 	if err != nil {
 		return domain.ProviderConfig{}, err
 	}
 	if ok {
-		if stored.Name != "" {
-			pc.Name = stored.Name
+		if !r.cfg.EnvProviderSet && strings.TrimSpace(stored.Name) != "" {
+			pc.Name = strings.TrimSpace(stored.Name)
 		}
-		if stored.BaseURL != "" {
-			pc.BaseURL = stored.BaseURL
+		if !r.cfg.EnvProtocolSet && strings.TrimSpace(stored.Protocol) != "" {
+			pc.Protocol = strings.TrimSpace(stored.Protocol)
 		}
-		if stored.Model != "" {
-			pc.Model = stored.Model
+		if !r.cfg.EnvBaseURLSet && strings.TrimSpace(stored.BaseURL) != "" {
+			pc.BaseURL = strings.TrimSpace(stored.BaseURL)
 		}
-		if stored.APIKey != "" {
-			pc.APIKey = stored.APIKey
+		if !r.cfg.EnvModelSet && strings.TrimSpace(stored.Model) != "" {
+			pc.Model = strings.TrimSpace(stored.Model)
+		}
+		if !r.cfg.EnvReasoningEffortSet && strings.TrimSpace(stored.ReasoningEffort) != "" {
+			pc.ReasoningEffort = strings.TrimSpace(stored.ReasoningEffort)
 		}
 	}
+
+	canonicalBase, activeOrigin, err := provider.NormalizeOrigin(pc.BaseURL)
+	if err != nil {
+		return domain.ProviderConfig{}, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
+	}
+	pc.BaseURL = canonicalBase
+	pc.Origin = activeOrigin
+
+	caps, err := provider.ResolveCapabilities(pc.Name, pc.Protocol, pc.BaseURL, pc.Model, pc.ReasoningEffort)
+	if err != nil {
+		return domain.ProviderConfig{}, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
+	}
+	pc.Name = caps.ProviderName
+	pc.ResolvedProtocol = string(caps.Protocol)
+	if pc.Protocol == "" {
+		pc.Protocol = string(provider.ProtocolAuto)
+	}
+	if pc.ReasoningEffort == "" && caps.ReasoningEffort != "" {
+		pc.ReasoningEffort = caps.ReasoningEffort
+	}
+
+	// Credential resolution with strict origin isolation:
+	// - Env API key is strictly bound to envOrigin; it is NEVER sent to a different SQLite Base URL origin.
+	// - When activeOrigin == envOrigin and envAPIKey is set, env takes precedence over SQLite.
+	// - Otherwise, only the SQLite credential scoped to (provider, activeOrigin) is used.
+	if envAPIKey != "" && envOriginErr == nil && activeOrigin == envOrigin {
+		pc.APIKey = envAPIKey
+		pc.CredentialSource = "env"
+	} else {
+		if envAPIKey != "" && (envOriginErr != nil || activeOrigin != envOrigin) {
+			pc.EnvKeyConflict = true
+		}
+		if key, found, kerr := r.store.GetProviderOriginCredential(ctx, pc.Name, activeOrigin); kerr != nil {
+			return domain.ProviderConfig{}, kerr
+		} else if found {
+			pc.APIKey = key
+			pc.CredentialSource = "store"
+		} else if ok && strings.TrimSpace(stored.APIKey) != "" && strings.TrimSpace(stored.BaseURL) != "" {
+			// Legacy backward-compatibility: honor pre-v7 stored.APIKey ONLY if its stored BaseURL
+			// resolves to the exact same active origin.
+			if _, storedOrigin, serr := provider.NormalizeOrigin(stored.BaseURL); serr == nil && storedOrigin == activeOrigin {
+				pc.APIKey = strings.TrimSpace(stored.APIKey)
+				pc.CredentialSource = "store"
+			}
+		}
+		if pc.CredentialSource == "" {
+			pc.CredentialSource = "none"
+		}
+	}
+
 	pc.HasKey = pc.APIKey != ""
 	return pc, nil
 }
@@ -464,29 +547,75 @@ func (r *Runtime) GetPublicProviderConfig(ctx context.Context) (domain.ProviderC
 func (r *Runtime) UpdateProviderConfig(ctx context.Context, in domain.ProviderConfig, clearKey bool) (domain.ProviderConfig, error) {
 	cur, err := r.GetProviderConfig(ctx)
 	if err != nil {
-		return domain.ProviderConfig{}, err
+		cur = domain.ProviderConfig{
+			Name:            r.cfg.DefaultProvider,
+			Protocol:        r.cfg.DefaultProtocol,
+			BaseURL:         r.cfg.DefaultBaseURL,
+			Model:           r.cfg.DefaultModel,
+			ReasoningEffort: r.cfg.DefaultReasoningEffort,
+		}
+	}
+
+	next := domain.ProviderConfig{
+		Name:            cur.Name,
+		Protocol:        cur.Protocol,
+		BaseURL:         cur.BaseURL,
+		Model:           cur.Model,
+		ReasoningEffort: cur.ReasoningEffort,
 	}
 	if strings.TrimSpace(in.Name) != "" {
-		cur.Name = strings.TrimSpace(in.Name)
+		next.Name = strings.TrimSpace(in.Name)
+	}
+	if strings.TrimSpace(in.Protocol) != "" {
+		next.Protocol = strings.TrimSpace(in.Protocol)
 	}
 	if strings.TrimSpace(in.BaseURL) != "" {
-		cur.BaseURL = strings.TrimRight(strings.TrimSpace(in.BaseURL), "/")
+		next.BaseURL = strings.TrimSpace(in.BaseURL)
 	}
 	if strings.TrimSpace(in.Model) != "" {
-		cur.Model = strings.TrimSpace(in.Model)
+		next.Model = strings.TrimSpace(in.Model)
 	}
-	if clearKey {
-		cur.APIKey = ""
-	} else if strings.TrimSpace(in.APIKey) != "" {
-		cur.APIKey = strings.TrimSpace(in.APIKey)
+	if strings.TrimSpace(in.ReasoningEffort) != "" {
+		next.ReasoningEffort = strings.TrimSpace(in.ReasoningEffort)
 	}
-	cur.HasKey = cur.APIKey != ""
 
-	if err := r.store.SetSetting(ctx, providerSettingKey, cur); err != nil {
+	canonicalBase, newOrigin, err := provider.NormalizeOrigin(next.BaseURL)
+	if err != nil {
+		return domain.ProviderConfig{}, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
+	}
+	next.BaseURL = canonicalBase
+
+	caps, err := provider.ResolveCapabilities(next.Name, next.Protocol, next.BaseURL, next.Model, next.ReasoningEffort)
+	if err != nil {
+		return domain.ProviderConfig{}, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
+	}
+	next.Name = caps.ProviderName
+
+	// Persist ONLY non-secret active provider metadata in settings["provider.config"].
+	// API keys are stored strictly in provider_credentials scoped by (provider_name, origin),
+	// so switching Base URL NEVER copies or reuses the previous origin's API key.
+	toStore := domain.ProviderConfig{
+		Name:            next.Name,
+		Protocol:        next.Protocol,
+		BaseURL:         next.BaseURL,
+		Model:           next.Model,
+		ReasoningEffort: next.ReasoningEffort,
+	}
+	if err := r.store.SetSetting(ctx, providerSettingKey, toStore); err != nil {
 		return domain.ProviderConfig{}, err
 	}
-	cur.APIKey = ""
-	return cur, nil
+
+	if clearKey {
+		if err := r.store.DeleteProviderOriginCredential(ctx, next.Name, newOrigin); err != nil {
+			return domain.ProviderConfig{}, err
+		}
+	} else if key := strings.TrimSpace(in.APIKey); key != "" {
+		if err := r.store.SetProviderOriginCredential(ctx, next.Name, newOrigin, key); err != nil {
+			return domain.ProviderConfig{}, err
+		}
+	}
+
+	return r.GetPublicProviderConfig(ctx)
 }
 
 func (r *Runtime) workerLoop() {
@@ -820,8 +949,11 @@ func (r *Runtime) evaluateExecutionCompletion(ctx context.Context, task domain.T
 	if err != nil {
 		return executionCompletionCheck{}, err
 	}
-	criteria := domain.ParseAcceptanceCriteria(task.AcceptanceCriteria)
-	if len(criteria) > 0 {
+	rules, err := r.store.ListAcceptanceRules(ctx, task.ID)
+	if err != nil {
+		return executionCompletionCheck{}, err
+	}
+	if len(rules) > 0 {
 		evidences, err := r.store.ListCompletionEvidence(ctx, task.ID)
 		if err != nil {
 			return executionCompletionCheck{}, err
@@ -836,13 +968,17 @@ func (r *Runtime) evaluateExecutionCompletion(ctx context.Context, task domain.T
 		}
 
 		var unsatisfied []string
-		for _, crit := range criteria {
-			list := evByFP[crit.Fingerprint]
+		for _, rule := range rules {
+			if rule.Kind == domain.RuleUnknown {
+				unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [unknown/unverifiable rule: never auto-passes]", rule.Index, rule.RawText))
+				continue
+			}
+			list := evByFP[rule.Fingerprint]
 			satisfied := false
-			sawStale := false
+			lastFailure := ""
 			for i := len(list) - 1; i >= 0; i-- {
 				ev := list[i]
-				if ev.TaskID != task.ID || ev.CriterionFingerprint != crit.Fingerprint || domain.CriterionFingerprint(ev.CriterionText) != crit.Fingerprint {
+				if ev.TaskID != task.ID || ev.CriterionFingerprint != rule.Fingerprint || domain.CriterionFingerprint(ev.CriterionText) != rule.Fingerprint {
 					continue
 				}
 				art, ok := artByID[ev.ArtifactID]
@@ -852,17 +988,20 @@ func (r *Runtime) evaluateExecutionCompletion(ctx context.Context, task domain.T
 				if art.Path == "" || art.SHA256 == "" || art.Path != ev.ArtifactPath || art.SHA256 != ev.ArtifactSHA256 {
 					continue
 				}
-				if r.artifactFileMatchesSHA256(art.Path, ev.ArtifactSHA256) {
+				if verr := r.verifyRuleAgainstCurrentArtifact(task.ID, rule, art, ev); verr == nil {
 					satisfied = true
 					break
+				} else {
+					lastFailure = verr.Error()
 				}
-				sawStale = true
 			}
 			if !satisfied {
-				if sawStale {
-					unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [stale: verified file changed or missing on disk; re-run verify_file]", crit.Index, crit.Text))
+				if lastFailure != "" {
+					unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [%s]", rule.Index, rule.RawText, lastFailure))
+				} else if rule.Kind == domain.RuleTestResult {
+					unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [missing tightly bound test_result evidence for %q]", rule.Index, rule.RawText, rule.ExpectedValue))
 				} else {
-					unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [missing: call verify_file with exact criterion text]", crit.Index, crit.Text))
+					unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [missing: verify %q with exact criterion text]", rule.Index, rule.RawText, rule.TargetPath))
 				}
 			}
 		}
@@ -872,13 +1011,13 @@ func (r *Runtime) evaluateExecutionCompletion(ctx context.Context, task domain.T
 		}
 
 		summary := fmt.Sprintf("%d of %d acceptance criteria lack valid current evidence: %s",
-			len(unsatisfied), len(criteria), strings.Join(unsatisfied, "; "))
-		nextStep := "Record valid verify_file evidence for each unsatisfied acceptance criterion"
+			len(unsatisfied), len(rules), strings.Join(unsatisfied, "; "))
+		nextStep := "Record valid verified evidence matching each server-side acceptance rule"
 		feedback := strings.Join([]string{
-			"Verification gate: execution task cannot complete until every acceptance criterion has valid current evidence matching a stored verified artifact and on-disk SHA-256 hash.",
-			"Unsatisfied criteria:",
+			"Verification gate: execution task cannot complete until every immutable server-side acceptance rule is satisfied by current verified on-disk evidence.",
+			"Unsatisfied rules:",
 			strings.Join(unsatisfied, "\n"),
-			"Call verify_file with the exact criterion text in 'criterion' (plus 'path' and optional 'contains') for each file-verifiable criterion. Command logs from exec_cmd are never completion evidence solely because exit status is 0. Never fabricate or claim unsupported test/external-action evidence; if a criterion cannot be verified with available tools, leave it unsatisfied and explain the blocker truthfully.",
+			"Call verify_file on the exact required workspace-relative file with the exact criterion text in 'criterion'. Tool arguments are claims only and cannot redefine server rules. Command logs from exec_cmd are never completion evidence solely because exit status is 0. Unknown or unsupported rules never auto-pass; explain any blocker truthfully.",
 		}, "\n")
 		return executionCompletionCheck{
 			Satisfied: false,
@@ -948,6 +1087,134 @@ func (r *Runtime) allowedArtifactRoots() []string {
 		out = append(out, absRoot)
 	}
 	return out
+}
+
+// verifyRuleAgainstCurrentArtifact re-opens the artifact strictly inside its allowed root
+// via os.Root, verifies its SHA-256 matches the ledger entry, and re-evaluates the immutable
+// server-side acceptance rule directly against the current on-disk file path and bytes.
+func (r *Runtime) verifyRuleAgainstCurrentArtifact(taskID string, rule domain.AcceptanceRule, art domain.Artifact, ev domain.CompletionEvidence) error {
+	if rule.Kind == domain.RuleTestResult {
+		if ev.EvidenceKind != "test_result" || art.Kind != "test_result" {
+			return fmt.Errorf("test_result rule requires tightly bound test_result evidence")
+		}
+		data, digest, err := r.readConfinedArtifactBytes(art.Path, 2<<20)
+		if err != nil {
+			return fmt.Errorf("stale: test_result artifact missing or outside allowed roots")
+		}
+		if digest != ev.ArtifactSHA256 {
+			return fmt.Errorf("stale: test_result artifact hash changed on disk")
+		}
+		var tr store.TestResultPayload
+		if err := json.Unmarshal(data, &tr); err != nil {
+			return fmt.Errorf("invalid test_result artifact payload")
+		}
+		if tr.TaskID != taskID || !tr.Passed || tr.ExitCode != 0 {
+			return fmt.Errorf("test_result identity or pass status mismatch")
+		}
+		if strings.TrimSpace(tr.Target) != rule.ExpectedValue {
+			return fmt.Errorf("test_result target mismatch: expected %q, got %q", rule.ExpectedValue, tr.Target)
+		}
+		return nil
+	}
+
+	// File rules MUST resolve inside the workspace directory and match rule.TargetPath exactly.
+	wsAbs, err := filepath.Abs(strings.TrimSpace(r.cfg.WorkspaceDir))
+	if err != nil || wsAbs == "" {
+		return fmt.Errorf("workspace directory unavailable")
+	}
+	artAbs, err := filepath.Abs(strings.TrimSpace(art.Path))
+	if err != nil {
+		return fmt.Errorf("invalid artifact path")
+	}
+	rel, ok := relPathInsideRoot(wsAbs, artAbs)
+	if !ok {
+		return fmt.Errorf("file path outside workspace")
+	}
+	root, err := os.OpenRoot(wsAbs)
+	if err != nil {
+		return fmt.Errorf("open workspace root failed")
+	}
+	defer root.Close()
+
+	f, err := root.Open(rel)
+	if err != nil {
+		return fmt.Errorf("stale: verified file missing or escapes workspace")
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("verified artifact is not a regular file")
+	}
+
+	const maxRuleCheckBytes = 10 << 20
+	if rule.Kind == domain.RuleFileContains {
+		if info.Size() > maxRuleCheckBytes {
+			return fmt.Errorf("verified file exceeds maximum size for content verification (%d bytes)", maxRuleCheckBytes)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, maxRuleCheckBytes+1))
+		if rerr != nil || int64(len(data)) > maxRuleCheckBytes {
+			return fmt.Errorf("failed to read verified file for content check")
+		}
+		sum := sha256.Sum256(data)
+		digest := hex.EncodeToString(sum[:])
+		if digest != ev.ArtifactSHA256 {
+			return fmt.Errorf("stale: verified file changed on disk; re-run verify_file")
+		}
+		return domain.EvaluateFileRule(rule, filepath.ToSlash(rel), data, digest)
+	}
+
+	h := sha256.New()
+	n, cerr := io.Copy(h, f)
+	if cerr != nil {
+		return fmt.Errorf("failed to hash verified file")
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
+	if digest != ev.ArtifactSHA256 {
+		return fmt.Errorf("stale: verified file changed on disk; re-run verify_file")
+	}
+	if n == 0 {
+		return fmt.Errorf("verified file is empty")
+	}
+	if rule.Kind == domain.RuleFileExists {
+		return domain.EvaluateFileRule(rule, filepath.ToSlash(rel), []byte{1}, digest)
+	}
+	return fmt.Errorf("unsupported acceptance rule kind for streamed verification")
+}
+
+func (r *Runtime) readConfinedArtifactBytes(rawPath string, maxBytes int64) ([]byte, string, error) {
+	absPath, err := filepath.Abs(strings.TrimSpace(rawPath))
+	if err != nil {
+		return nil, "", err
+	}
+	for _, absRoot := range r.allowedArtifactRoots() {
+		rel, ok := relPathInsideRoot(absRoot, absPath)
+		if !ok {
+			continue
+		}
+		root, rerr := os.OpenRoot(absRoot)
+		if rerr != nil {
+			return nil, "", rerr
+		}
+		f, oerr := root.Open(rel)
+		_ = root.Close()
+		if oerr != nil {
+			return nil, "", oerr
+		}
+		info, serr := f.Stat()
+		if serr != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
+			_ = f.Close()
+			return nil, "", fmt.Errorf("invalid artifact file")
+		}
+		data, rerr2 := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		_ = f.Close()
+		if rerr2 != nil || int64(len(data)) > maxBytes {
+			return nil, "", fmt.Errorf("artifact exceeds read cap")
+		}
+		sum := sha256.Sum256(data)
+		return data, hex.EncodeToString(sum[:]), nil
+	}
+	return nil, "", fmt.Errorf("artifact path outside allowed roots")
 }
 
 // artifactFileMatchesSHA256 opens rawPath strictly through os.Root confined to the

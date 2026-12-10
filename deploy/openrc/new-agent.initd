@@ -28,7 +28,12 @@ start_pre() {
 	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_LOG_DIR}"
 	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_DATA_DIR}"
 	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_WORKSPACE_DIR}"
-	if [ -r "${NEW_AGENT_ENV_FILE}" ]; then
+	if [ -f "${NEW_AGENT_ENV_FILE}" ]; then
+		env_mode="$(stat -c '%a' "${NEW_AGENT_ENV_FILE}" 2>/dev/null || true)"
+		if [ "${env_mode}" != "600" ]; then
+			eerror "${NEW_AGENT_ENV_FILE} must have mode 0600 (found ${env_mode:-unknown}); run: chmod 0600 ${NEW_AGENT_ENV_FILE}"
+			return 1
+		fi
 		set -a
 		# shellcheck disable=SC1090
 		. "${NEW_AGENT_ENV_FILE}"

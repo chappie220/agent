@@ -146,9 +146,15 @@ export interface Message {
 
 export interface ProviderConfig {
   name: string;
+  protocol?: string;
+  resolved_protocol?: string;
   base_url: string;
+  origin?: string;
   model: string;
+  reasoning_effort?: string;
   has_key: boolean;
+  credential_source?: string;
+  env_key_conflict?: boolean;
 }
 
 export type CatchupPolicy = 'skip' | 'run_once';

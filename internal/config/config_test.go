@@ -150,3 +150,46 @@ func TestLoadTelegramConfigAndAllowlistParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConcurrencyProtocolAndEnvFlags(t *testing.T) {
+	t.Setenv("NEW_AGENT_MAX_TURNS", "4")
+	t.Setenv("NEW_AGENT_MAX_AGENT_TURNS", "99") // legacy typo env var must NOT override NEW_AGENT_MAX_TURNS
+	t.Setenv("NEW_AGENT_MAX_HEAVY_TOOLS", "2")
+	t.Setenv("NEW_AGENT_MAX_MCP_SERVERS", "6")
+	t.Setenv("NEW_AGENT_PROVIDER_PROTOCOL", "responses")
+	t.Setenv("NEW_AGENT_REASONING_EFFORT", "low")
+	t.Setenv("NEW_AGENT_BASE_URL", "https://api.openai.com/v1")
+	t.Setenv("NEW_AGENT_API_KEY", "sk-test-env")
+	t.Setenv("NEW_AGENT_ALLOW_SHARED_GLOBAL_MEMORY", "true")
+
+	cfg := Load()
+	if cfg.MaxAgentTurns != 4 {
+		t.Fatalf("expected NEW_AGENT_MAX_TURNS=4, got %d", cfg.MaxAgentTurns)
+	}
+	if cfg.MaxHeavyTools != 2 || cfg.MaxMCPServers != 6 {
+		t.Fatalf("unexpected concurrency limits: heavy=%d mcp=%d", cfg.MaxHeavyTools, cfg.MaxMCPServers)
+	}
+	if cfg.DefaultProtocol != "responses" || cfg.DefaultReasoningEffort != "low" {
+		t.Fatalf("unexpected protocol/effort: proto=%q effort=%q", cfg.DefaultProtocol, cfg.DefaultReasoningEffort)
+	}
+	if !cfg.EnvBaseURLSet || !cfg.EnvAPIKeySet || !cfg.EnvProtocolSet || !cfg.EnvReasoningEffortSet {
+		t.Fatalf("expected env-set flags true, got base=%v key=%v proto=%v effort=%v",
+			cfg.EnvBaseURLSet, cfg.EnvAPIKeySet, cfg.EnvProtocolSet, cfg.EnvReasoningEffortSet)
+	}
+	if !cfg.AllowSharedGlobalMemory {
+		t.Fatalf("expected AllowSharedGlobalMemory=true when explicitly enabled")
+	}
+
+	// Default behavior when unset: NEW_AGENT_MAX_TURNS defaults to 2 and shared global memory is disabled.
+	t.Setenv("NEW_AGENT_MAX_TURNS", "")
+	t.Setenv("NEW_AGENT_ALLOW_SHARED_GLOBAL_MEMORY", "")
+	t.Setenv("NEW_AGENT_BASE_URL", "")
+	t.Setenv("NEW_AGENT_API_KEY", "")
+	cfgDef := Load()
+	if cfgDef.MaxAgentTurns != 2 {
+		t.Fatalf("expected default MaxAgentTurns=2, got %d", cfgDef.MaxAgentTurns)
+	}
+	if cfgDef.AllowSharedGlobalMemory || cfgDef.EnvBaseURLSet || cfgDef.EnvAPIKeySet {
+		t.Fatalf("expected default shared global memory false and env flags false, got %+v", cfgDef)
+	}
+}

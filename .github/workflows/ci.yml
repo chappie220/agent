@@ -30,6 +30,10 @@ jobs:
         working-directory: web
         run: npm run typecheck
 
+      - name: Run frontend task-mode unit tests
+        working-directory: web
+        run: node --experimental-strip-types --test tests/taskMode.test.mjs
+
       - name: Build frontend bundle
         working-directory: web
         run: npm run build
@@ -49,9 +53,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate Raspberry Pi benchmark harness syntax
+      - name: Validate deploy scripts, OpenRC initd, and CI harnesses
         run: |
-          sh -n deploy/scripts/benchmark-pi5.sh
+          for s in deploy/scripts/*.sh deploy/openrc/new-agent.initd; do
+            sh -n "$s"
+          done
           python3 - <<'PY'
           import ast
           import pathlib
@@ -64,8 +70,14 @@ jobs:
               raise SystemExit(f"expected 2 embedded Python blocks, found {len(embedded)}")
           for index, code in enumerate(embedded, start=1):
               ast.parse(code, filename=f"{path}:python-block-{index}")
+          e2e_path = pathlib.Path("deploy/scripts/ci-e2e-harness.py")
+          ast.parse(e2e_path.read_text(encoding="utf-8"), filename=str(e2e_path))
           PY
           sh deploy/scripts/benchmark-pi5.sh --dry-run
+          sh deploy/scripts/install-alpine-arm64.sh --allow-non-arm64 --dry-run
+          sh deploy/scripts/upgrade-alpine-arm64.sh --allow-non-arm64 --dry-run
+          sh deploy/scripts/restore-alpine-arm64.sh --allow-non-arm64 --backup-dir /tmp/nonexistent-backup --dry-run
+          sh deploy/scripts/uninstall-alpine-arm64.sh --dry-run
 
       - name: Download web dist
         uses: actions/download-artifact@v4
@@ -118,15 +130,35 @@ jobs:
           NEW_AGENT_CHROME_PATH: ${{ steps.chrome.outputs.chrome_path }}
         run: go test -v -race -run TestBrowserRealHeadlessNavigateClickScreenshot ./internal/browser
 
-      - name: Build Linux ARM64 binaries
-        env:
-          CGO_ENABLED: "0"
-          GOOS: linux
-          GOARCH: arm64
+      - name: Build Linux ARM64 and runner host binaries
         run: |
-          mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o dist/new-agent-linux-arm64 ./cmd/new-agent
-          go build -trimpath -ldflags="-s -w" -o dist/mcp-fixture-linux-arm64 ./cmd/mcp-fixture
+          mkdir -p dist dist/ci-e2e
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/new-agent-linux-arm64 ./cmd/new-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/mcp-fixture-linux-arm64 ./cmd/mcp-fixture
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/new-agent-linux-host ./cmd/new-agent
+          chmod 0755 dist/new-agent-linux-arm64 dist/new-agent-linux-host
+
+      - name: Run real-process local-mock E2E harness (not live OpenAI/Telegram)
+        run: |
+          python3 deploy/scripts/ci-e2e-harness.py \
+            --binary ./dist/new-agent-linux-host \
+            --output-dir dist/ci-e2e
+
+      - name: Run 20-task synthetic benchmark against real compiled process (mock LLM)
+        run: |
+          sh deploy/scripts/benchmark-pi5.sh \
+            --binary ./dist/new-agent-linux-host \
+            --workload synthetic \
+            --tasks 20 \
+            --concurrency 2 \
+            --output dist/ci-e2e/benchmark-20tasks-synthetic.json
+
+      - name: Upload CI E2E sanitized logs and synthetic benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-e2e-and-synthetic-benchmark
+          path: dist/ci-e2e
+          retention-days: 7
 
       - name: Upload Linux ARM64 binary
         uses: actions/upload-artifact@v4

@@ -41,9 +41,50 @@ type CreateMemoryInput struct {
 type MemoryFilter struct {
 	Category          string
 	Scope             string
+	Scopes            []string
 	IncludeDeleted    bool
 	IncludeSuperseded bool
 	Limit             int
+}
+
+// CanonicalSessionMemoryScope returns the canonical session-private memory scope for sessionID.
+func CanonicalSessionMemoryScope(sessionID string) string {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return ""
+	}
+	return "session:" + sid
+}
+
+// AllowedMemoryScopesForSession returns the scopes readable/writable by sessionID.
+// Shared "global" memories are included ONLY when allowSharedGlobal is explicitly enabled.
+func AllowedMemoryScopesForSession(sessionID string, allowSharedGlobal bool) []string {
+	sid := strings.TrimSpace(sessionID)
+	var scopes []string
+	if sid != "" {
+		scopes = append(scopes, "session:"+sid, sid)
+	}
+	if allowSharedGlobal {
+		scopes = append(scopes, "global")
+	}
+	return scopes
+}
+
+// CanAccessMemoryScope enforces strict session/owner isolation on memory scopes.
+// Cross-session access is ALWAYS denied; "global" requires explicit allowSharedGlobal policy.
+func CanAccessMemoryScope(sessionID, targetScope string, allowSharedGlobal bool) bool {
+	sc := strings.TrimSpace(targetScope)
+	if sc == "" {
+		return false
+	}
+	if sc == "global" {
+		return allowSharedGlobal
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return false
+	}
+	return sc == "session:"+sid || sc == sid
 }
 
 type MemorySearchInput struct {
@@ -227,9 +268,17 @@ func (s *Store) ListMemories(ctx context.Context, filter MemoryFilter) ([]domain
 		where = append(where, "category = ?")
 		args = append(args, cat)
 	}
-	if sc := strings.TrimSpace(filter.Scope); sc != "" {
+	scopes := dedupNonEmpty(append([]string{filter.Scope}, filter.Scopes...))
+	if len(scopes) == 1 {
 		where = append(where, "scope = ?")
-		args = append(args, sc)
+		args = append(args, scopes[0])
+	} else if len(scopes) > 1 {
+		placeholders := make([]string, len(scopes))
+		for i, sc := range scopes {
+			placeholders[i] = "?"
+			args = append(args, sc)
+		}
+		where = append(where, "scope IN ("+strings.Join(placeholders, ",")+")")
 	}
 
 	q := `SELECT ` + memoryCols + ` FROM memories`

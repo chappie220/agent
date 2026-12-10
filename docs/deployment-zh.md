@@ -1,0 +1,157 @@
+# new-agent 中文部署指南（Alpine Linux ARM64 / Raspberry Pi 5 2GB）
+
+本指南面向 **Raspberry Pi 5（2GB RAM，ARM64 / aarch64）** 上的 **Alpine Linux（OpenRC）** 生产与个人主机部署。
+
+> **重要提醒**：请勿在 2GB 内存的树莓派上本地编译 Go/Node 工程，请直接使用 GitHub Releases（或 GitHub Actions 产物）发布的静态 ARM64 发布包。
+
+## 1. 环境前置条件
+
+- 架构：`aarch64`（`uname -m` 输出 `aarch64`）
+- 操作系统：Alpine Linux（带 OpenRC，`rc-service` / `rc-update`）
+- 可选工具：`sqlite3`（用于在线热备份 `.backup`）、`curl` 或 `wget`（用于升级健康检查）、`python3`（仅在运行 `benchmark-pi5.sh` 基准测试时需要）
+
+## 2. 下载并校验发布包
+
+从 GitHub Releases 下载对应版本的发布包与 `SHA256SUMS`：
+
+```sh
+# 校验 SHA-256 摘要（必须通过再继续）
+sha256sum -c SHA256SUMS
+
+# 解压发布包
+tar -xzf new-agent-vX.Y.Z-linux-arm64.tar.gz
+cd new-agent-vX.Y.Z-linux-arm64
+```
+
+## 3. 安全安装（幂等、带回滚、不删用户数据）
+
+先执行 `--dry-run` 预演检查：
+
+```sh
+sh deploy/scripts/install-alpine-arm64.sh --dry-run
+```
+
+确认无误后以 root 执行安装：
+
+```sh
+doas sh deploy/scripts/install-alpine-arm64.sh
+```
+
+安装脚本会自动完成：
+1. 校验 CPU 架构为 `aarch64`、root 权限以及二进制 `SHA256SUMS` 校验和。
+2. 在覆盖已有文件前自动备份旧二进制、配置和 SQLite 数据库到 `/var/backups/new-agent/install-<timestamp>`，任何步骤失败都会自动回滚。
+3. 幂等创建最小权限系统用户 `newagent:newagent` 以及目录：
+   - `/etc/new-agent`（`0750`）
+   - `/etc/new-agent/new-agent.env`（**强制 `0600`，`root:root`**；若已存在则保留原文件）
+   - `/var/lib/new-agent/data`（`0750`，`newagent:newagent`）
+   - `/var/lib/new-agent/workspace`（`0750`，`newagent:newagent`）
+   - `/var/log/new-agent`（`0750`，`newagent:newagent`）
+4. 安装 `/usr/local/bin/new-agent`（`0755`）与 OpenRC 服务脚本 `/etc/init.d/new-agent`。
+
+## 4. 配置密钥与模型协议（严格 `0600`）
+
+编辑 `/etc/new-agent/new-agent.env`：
+
+```sh
+doas chmod 0600 /etc/new-agent/new-agent.env
+doas vi /etc/new-agent/new-agent.env
+```
+
+关键配置建议：
+
+- **Web 登录配对码与签名密钥**：
+  - 设置 `NEW_AGENT_PAIRING_CODE` 与 64 位十六进制 `NEW_AGENT_AUTH_SECRET`。
+  - 正常启动日志**不会打印**配对码、OTP 或 Token；若留空由系统首次自动生成，配对码会以 `0600` 权限写入 `/var/lib/new-agent/data/pairing.code`。
+- **OpenAI 官方 GPT-6 Luna（推荐原生 Responses API）**：
+  ```sh
+  NEW_AGENT_PROVIDER=openai
+  NEW_AGENT_PROVIDER_PROTOCOL=auto        # 对 OpenAI gpt-6-luna 自动使用 /v1/responses
+  NEW_AGENT_BASE_URL=https://api.openai.com/v1
+  NEW_AGENT_MODEL=gpt-6-luna
+  NEW_AGENT_REASONING_EFFORT=medium       # 可选 none/low/medium/high/xhigh/max
+  NEW_AGENT_API_KEY=sk-...
+  ```
+- **第三方 OpenAI 兼容代理或本地推理服务**：
+  - 使用 `NEW_AGENT_PROVIDER=openai-compatible` 和对应 `NEW_AGENT_BASE_URL`，系统**不会**向非 OpenAI 兼容服务发送 OpenAI 专属的 `reasoning` / `reasoning_effort` 参数。
+  - **来源隔离（Origin Isolation）**：在 Web 设置中切换 `Base URL` 时，系统绝不会把旧来源（或环境变量中绑定到 `api.openai.com` 的密钥）复用到新代理地址。
+- **并发与 2GB 内存限制**：
+  ```sh
+  NEW_AGENT_MAX_TURNS=2
+  NEW_AGENT_MAX_HEAVY_TOOLS=1
+  NEW_AGENT_MAX_MCP_SERVERS=4
+  ```
+- **工具审批（M4）与内存隔离**：
+  - 默认 `NEW_AGENT_TOOL_REVIEW_MODE=review`（对 `exec_cmd` / `browser_interact` 强制失败关闭审查）；需配置 `NEW_AGENT_REVIEW_API_KEY`（或 `OPENAI_API_KEY`）。
+  - 默认 `NEW_AGENT_ALLOW_SHARED_GLOBAL_MEMORY=false`，各会话记忆严格隔离，防止跨会话泄露。
+- **OpenRC 权限强制校验**：
+  - `/etc/init.d/new-agent` 在 `start_pre()` 会检查 `/etc/new-agent/new-agent.env` 是否为精确 `0600` 权限，若权限过宽会直接拒绝启动。
+
+启动与查看状态：
+
+```sh
+doas rc-service new-agent start
+doas rc-service new-agent status
+```
+
+## 5. 安全升级与自动回滚
+
+下载新版本发布包并校验 `SHA256SUMS` 后，运行升级脚本：
+
+```sh
+# 预演
+sh deploy/scripts/upgrade-alpine-arm64.sh --dry-run
+
+# 正式升级（自动备份二进制/配置/SQLite，重启后探测 /api/health，失败自动回滚）
+doas sh deploy/scripts/upgrade-alpine-arm64.sh \
+  --binary ./bin/new-agent-linux-arm64 \
+  --checksums ./SHA256SUMS
+```
+
+## 6. 备份与恢复
+
+使用独立备份脚本或升级自动产生的备份目录进行恢复：
+
+```sh
+# 预演恢复
+sh deploy/scripts/restore-alpine-arm64.sh \
+  --backup-dir /var/backups/new-agent/upgrade-YYYYMMDDTHHMMSSZ \
+  --dry-run
+
+# 正式恢复数据库（可选加 --restore-env 同时恢复 0600 配置文件）
+doas sh deploy/scripts/restore-alpine-arm64.sh \
+  --backup-dir /var/backups/new-agent/upgrade-YYYYMMDDTHHMMSSZ
+```
+
+恢复前会自动保存当前状态快照；若恢复失败将自动回滚。
+
+## 7. 安全卸载（默认保留全部用户数据）
+
+```sh
+# 仅停止并移除服务与二进制，保留 /var/lib/new-agent 和 /etc/new-agent
+doas sh deploy/scripts/uninstall-alpine-arm64.sh
+
+# 仅在明确需要清空所有数据与配置时，才同时传递两个确认参数：
+doas sh deploy/scripts/uninstall-alpine-arm64.sh --purge-data --confirm-purge
+```
+
+## 8. 树莓派 5 资源与性能基准测试
+
+无需真实 API Key 即可在目标树莓派上运行本地合成基准测试（测量进程峰值 RSS `VmHWM`、端到端耗时和吞吐）：
+
+```sh
+sh deploy/scripts/benchmark-pi5.sh \
+  --binary /usr/local/bin/new-agent \
+  --workload synthetic \
+  --tasks 20 \
+  --concurrency 2 \
+  --output pi5-bench-synthetic.json
+```
+
+> **说明**：`--workload synthetic` 使用本地 Python Mock SSE 模型，仅衡量本机二进制、SQLite WAL、SSE 解码与证据门控开销，**不代表真实外部 LLM 延迟或生产网络表现**。若要测试真实上游，请使用 `--workload live --provider-url ... --model ...` 并通过环境变量提供 `NEW_AGENT_API_KEY`。
+
+## 9. 尚未在实机/真实外部服务完成的验证项
+
+- 真实 OpenAI Responses API / Decisions API 密钥实测
+- 真实 Telegram Bot Token 与私聊实测
+- 树莓派 5 2GB 实体机上的 OpenRC 启停、升级回滚及真实硬件 RSS/延迟压测
+- 浏览器子资源出站代理隔离（SSRF / DNS Rebinding 的浏览器侧网络层隔离）

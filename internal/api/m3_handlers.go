@@ -157,8 +157,23 @@ func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Reque
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	category := strings.TrimSpace(r.URL.Query().Get("category"))
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
 	includeDeleted := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleted")), "true")
 	includeSuperseded := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_superseded")), "true")
+
+	var allowedScopes []string
+	if sessionID != "" {
+		if scope != "" {
+			if !store.CanAccessMemoryScope(sessionID, scope, s.cfg.AllowSharedGlobalMemory) {
+				writeAPIError(w, http.StatusForbidden, "forbidden", "memory scope is not authorized for requested session_id")
+				return
+			}
+			allowedScopes = []string{scope}
+		} else {
+			allowedScopes = store.AllowedMemoryScopesForSession(sessionID, s.cfg.AllowSharedGlobalMemory)
+		}
+		scope = ""
+	}
 
 	limit := 0
 	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
@@ -173,6 +188,7 @@ func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Reque
 		mems, err = s.store.SearchMemories(r.Context(), store.MemorySearchInput{
 			Query:    q,
 			Scope:    scope,
+			Scopes:   allowedScopes,
 			Category: category,
 			Limit:    limit,
 		})
@@ -180,6 +196,7 @@ func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Reque
 		mems, err = s.store.ListMemories(r.Context(), store.MemoryFilter{
 			Category:          category,
 			Scope:             scope,
+			Scopes:            allowedScopes,
 			IncludeDeleted:    includeDeleted,
 			IncludeSuperseded: includeSuperseded,
 			Limit:             limit,
@@ -197,6 +214,7 @@ func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleCreateMemory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		SessionID          string `json:"session_id"`
 		Category           string `json:"category"`
 		Scope              string `json:"scope"`
 		Key                string `json:"key"`
@@ -208,9 +226,23 @@ func (s *Server) handleCreateMemory(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.URL.Query().Get("session_id"))
+	}
+	targetScope := strings.TrimSpace(req.Scope)
+	if sessionID != "" {
+		if targetScope == "" {
+			targetScope = store.CanonicalSessionMemoryScope(sessionID)
+		}
+		if !store.CanAccessMemoryScope(sessionID, targetScope, s.cfg.AllowSharedGlobalMemory) {
+			writeAPIError(w, http.StatusForbidden, "forbidden", "memory scope is not authorized for session_id")
+			return
+		}
+	}
 	m, err := s.store.CreateMemory(r.Context(), store.CreateMemoryInput{
 		Category:           req.Category,
-		Scope:              req.Scope,
+		Scope:              targetScope,
 		Key:                req.Key,
 		Content:            req.Content,
 		Source:             req.Source,
@@ -229,19 +261,42 @@ func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request) {
 		writeMappedError(w, err, http.StatusInternalServerError)
 		return
 	}
+	if sessionID := strings.TrimSpace(r.URL.Query().Get("session_id")); sessionID != "" {
+		if !store.CanAccessMemoryScope(sessionID, m.Scope, s.cfg.AllowSharedGlobalMemory) {
+			writeAPIError(w, http.StatusForbidden, "forbidden", "memory does not belong to requested session_id")
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"memory": m})
 }
 
 func (s *Server) handleCorrectMemory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Content string `json:"content"`
-		Source  string `json:"source"`
+		SessionID string `json:"session_id"`
+		Content   string `json:"content"`
+		Source    string `json:"source"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
-	m, err := s.store.CorrectMemory(r.Context(), r.PathValue("id"), req.Content, req.Source)
+	id := r.PathValue("id")
+	sessionID := strings.TrimSpace(req.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.URL.Query().Get("session_id"))
+	}
+	if sessionID != "" {
+		existing, gerr := s.store.GetMemory(r.Context(), id)
+		if gerr != nil {
+			writeMappedError(w, gerr, http.StatusInternalServerError)
+			return
+		}
+		if !store.CanAccessMemoryScope(sessionID, existing.Scope, s.cfg.AllowSharedGlobalMemory) {
+			writeAPIError(w, http.StatusForbidden, "forbidden", "memory does not belong to requested session_id")
+			return
+		}
+	}
+	m, err := s.store.CorrectMemory(r.Context(), id, req.Content, req.Source)
 	if err != nil {
 		writeMappedError(w, err, http.StatusInternalServerError)
 		return
@@ -251,6 +306,17 @@ func (s *Server) handleCorrectMemory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if sessionID := strings.TrimSpace(r.URL.Query().Get("session_id")); sessionID != "" {
+		existing, gerr := s.store.GetMemory(r.Context(), id)
+		if gerr != nil {
+			writeMappedError(w, gerr, http.StatusInternalServerError)
+			return
+		}
+		if !store.CanAccessMemoryScope(sessionID, existing.Scope, s.cfg.AllowSharedGlobalMemory) {
+			writeAPIError(w, http.StatusForbidden, "forbidden", "memory does not belong to requested session_id")
+			return
+		}
+	}
 	if err := s.store.DeleteMemory(r.Context(), id); err != nil {
 		writeMappedError(w, err, http.StatusInternalServerError)
 		return

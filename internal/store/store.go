@@ -313,6 +313,10 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Task
 		_ = tx.Rollback()
 		return domain.Task{}, false, err
 	}
+	if err := insertAcceptanceRulesTx(ctx, tx, task.ID, task.AcceptanceCriteria, now); err != nil {
+		_ = tx.Rollback()
+		return domain.Task{}, false, err
+	}
 	_, _ = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, nowStr(now), task.SessionID)
 
 	ev, err := s.emitEventTx(tx, task.SessionID, task.ID, "", "task.created", map[string]any{

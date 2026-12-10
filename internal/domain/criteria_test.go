@@ -1,6 +1,9 @@
 package domain
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeAndDefaultTaskMode(t *testing.T) {
 	if got, err := NormalizeTaskMode(""); err != nil || got != TaskModeExecution {
@@ -63,5 +66,78 @@ func TestParseAndMatchAcceptanceCriteria(t *testing.T) {
 	}
 	if _, ok := MatchAcceptanceCriterion(raw, ""); ok {
 		t.Fatalf("expected empty criterion to be rejected")
+	}
+}
+
+func TestDeriveAndEvaluateAcceptanceRules(t *testing.T) {
+	hash64 := strings.Repeat("a", 64)
+	raw := strings.Join([]string{
+		"- report.txt contains PASS",
+		"2. notes/out.md exists",
+		"3. file_sha256:checksum.bin=" + hash64,
+		"4. test_result:go test ./internal/domain",
+		"5. make everything look nice and clean",
+	}, "\n")
+	rules := DeriveAcceptanceRules(raw)
+	if len(rules) != 5 {
+		t.Fatalf("expected 5 rules, got %+v", rules)
+	}
+	if rules[0].Kind != RuleFileContains || rules[0].TargetPath != "report.txt" || rules[0].ExpectedValue != "PASS" {
+		t.Fatalf("unexpected rule 0: %+v", rules[0])
+	}
+	if rules[1].Kind != RuleFileExists || rules[1].TargetPath != "notes/out.md" {
+		t.Fatalf("unexpected rule 1: %+v", rules[1])
+	}
+	if rules[2].Kind != RuleFileSHA256 || rules[2].TargetPath != "checksum.bin" || rules[2].ExpectedValue != hash64 {
+		t.Fatalf("unexpected rule 2: %+v", rules[2])
+	}
+	if rules[3].Kind != RuleTestResult || rules[3].ExpectedValue != "go test ./internal/domain" {
+		t.Fatalf("unexpected rule 3: %+v", rules[3])
+	}
+	if rules[4].Kind != RuleUnknown {
+		t.Fatalf("expected unknown rule for ambiguous prose, got %+v", rules[4])
+	}
+
+	chineseRule := DeriveAcceptanceRules("report.txt 必须包含 PASS")
+	if len(chineseRule) != 1 || chineseRule[0].Kind != RuleFileContains || chineseRule[0].TargetPath != "report.txt" || chineseRule[0].ExpectedValue != "PASS" {
+		t.Fatalf("expected structured Chinese file-contains rule, got %+v", chineseRule)
+	}
+	if err := EvaluateFileRule(chineseRule[0], "notes.txt", []byte("x"), hash64); err == nil {
+		t.Fatalf("Chinese report.txt rule must reject unrelated notes.txt")
+	}
+	if err := EvaluateFileRule(chineseRule[0], "report.txt", []byte("x"), hash64); err == nil {
+		t.Fatalf("Chinese report.txt rule must reject content without PASS")
+	}
+	if err := EvaluateFileRule(chineseRule[0], "report.txt", []byte("PASS"), hash64); err != nil {
+		t.Fatalf("Chinese report.txt rule should accept matching content: %v", err)
+	}
+
+	// Regression: wrong path notes.txt cannot satisfy report.txt contains PASS.
+	if err := EvaluateFileRule(rules[0], "notes.txt", []byte("x"), hash64); err == nil {
+		t.Fatalf("expected path mismatch error for notes.txt against report.txt rule")
+	}
+	if err := EvaluateFileRule(rules[0], "report.txt", []byte("FAIL"), hash64); err == nil {
+		t.Fatalf("expected content mismatch error for FAIL against PASS")
+	}
+	if err := EvaluateFileRule(rules[0], "report.txt", []byte("status: PASS\n"), hash64); err != nil {
+		t.Fatalf("expected valid report.txt with PASS to satisfy rule: %v", err)
+	}
+	if err := EvaluateFileRule(rules[2], "checksum.bin", []byte("ok"), strings.Repeat("b", 64)); err == nil {
+		t.Fatalf("expected sha256 mismatch error")
+	}
+	if err := EvaluateFileRule(rules[2], "checksum.bin", []byte("ok"), hash64); err != nil {
+		t.Fatalf("expected matching sha256 to pass: %v", err)
+	}
+	if err := EvaluateFileRule(rules[3], "report.txt", []byte("ok"), hash64); err == nil {
+		t.Fatalf("test_result rule must never be satisfied via EvaluateFileRule")
+	}
+	if err := EvaluateFileRule(rules[4], "report.txt", []byte("ok"), hash64); err == nil {
+		t.Fatalf("unknown rule must never auto-pass")
+	}
+	if _, ok := NormalizeWorkspaceRulePath("../escape.txt"); ok {
+		t.Fatalf("traversal path must be rejected")
+	}
+	if _, ok := NormalizeWorkspaceRulePath("/etc/passwd"); ok {
+		t.Fatalf("absolute path must be rejected")
 	}
 }

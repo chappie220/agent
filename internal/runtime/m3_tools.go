@@ -64,9 +64,11 @@ func (t *loadSkillTool) Execute(ctx context.Context, _ tools.ToolContext, argsJS
 	return tools.ToolResult{Output: out}, nil
 }
 
-// memorySearchTool lets the agent perform bounded queries against SQLite memories.
+// memorySearchTool lets the agent perform bounded queries against SQLite memories
+// strictly confined to the caller's session scope (plus "global" ONLY when explicitly enabled).
 type memorySearchTool struct {
-	store *store.Store
+	store             *store.Store
+	allowSharedGlobal bool
 }
 
 func (t *memorySearchTool) IsHeavy() bool { return false }
@@ -74,12 +76,12 @@ func (t *memorySearchTool) IsHeavy() bool { return false }
 func (t *memorySearchTool) Definition() provider.ToolDef {
 	return provider.ToolDef{
 		Name:        "memory_search",
-		Description: "Search active persisted memories (bounded result set; supports Chinese and English substring search).",
+		Description: "Search active persisted memories belonging to the current session (bounded result set; supports Chinese and English substring search).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"query":    map[string]any{"type": "string", "description": "Substring or phrase to search"},
-				"scope":    map[string]any{"type": "string", "description": "Optional scope filter (e.g. global)"},
+				"scope":    map[string]any{"type": "string", "description": "Optional scope filter (must belong to current session)"},
 				"category": map[string]any{"type": "string", "description": "Optional category filter (e.g. fact, preference)"},
 				"limit":    map[string]any{"type": "integer", "description": "Max results (1-10, default 5)"},
 			},
@@ -88,7 +90,7 @@ func (t *memorySearchTool) Definition() provider.ToolDef {
 	}
 }
 
-func (t *memorySearchTool) Execute(ctx context.Context, _ tools.ToolContext, argsJSON string) (tools.ToolResult, error) {
+func (t *memorySearchTool) Execute(ctx context.Context, tc tools.ToolContext, argsJSON string) (tools.ToolResult, error) {
 	var args struct {
 		Query    string `json:"query"`
 		Scope    string `json:"scope"`
@@ -98,6 +100,21 @@ func (t *memorySearchTool) Execute(ctx context.Context, _ tools.ToolContext, arg
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return tools.ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
+	sessionID := strings.TrimSpace(tc.SessionID)
+	if sessionID == "" {
+		return tools.ToolResult{}, fmt.Errorf("memory_search denied: session context is required")
+	}
+	var allowedScopes []string
+	reqScope := strings.TrimSpace(args.Scope)
+	if reqScope != "" {
+		if !store.CanAccessMemoryScope(sessionID, reqScope, t.allowSharedGlobal) {
+			return tools.ToolResult{}, fmt.Errorf("memory_search denied: scope %q is not authorized for session %q", reqScope, sessionID)
+		}
+		allowedScopes = []string{reqScope}
+	} else {
+		allowedScopes = store.AllowedMemoryScopesForSession(sessionID, t.allowSharedGlobal)
+	}
+
 	limit := args.Limit
 	if limit <= 0 {
 		limit = 5
@@ -107,7 +124,7 @@ func (t *memorySearchTool) Execute(ctx context.Context, _ tools.ToolContext, arg
 	}
 	mems, err := t.store.SearchMemories(ctx, store.MemorySearchInput{
 		Query:    args.Query,
-		Scope:    args.Scope,
+		Scopes:   allowedScopes,
 		Category: args.Category,
 		Limit:    limit,
 	})
@@ -121,9 +138,10 @@ func (t *memorySearchTool) Execute(ctx context.Context, _ tools.ToolContext, arg
 	return tools.ToolResult{Output: string(raw)}, nil
 }
 
-// memorySaveTool persists a bounded memory entry with optional key replacement.
+// memorySaveTool persists a bounded memory entry strictly inside the caller's session scope.
 type memorySaveTool struct {
-	store *store.Store
+	store             *store.Store
+	allowSharedGlobal bool
 }
 
 func (t *memorySaveTool) IsHeavy() bool { return false }
@@ -131,12 +149,12 @@ func (t *memorySaveTool) IsHeavy() bool { return false }
 func (t *memorySaveTool) Definition() provider.ToolDef {
 	return provider.ToolDef{
 		Name:        "memory_save",
-		Description: "Persist a concise user fact or preference in SQLite memory.",
+		Description: "Persist a concise user fact or preference in SQLite memory for the current session.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"category":             map[string]any{"type": "string", "description": "fact, preference, episode, or rule"},
-				"scope":                map[string]any{"type": "string", "description": "global or session:<id>"},
+				"scope":                map[string]any{"type": "string", "description": "Defaults to current session:<id>; cross-session scopes are rejected"},
 				"key":                  map[string]any{"type": "string", "description": "Optional stable key"},
 				"content":              map[string]any{"type": "string", "description": "Memory content"},
 				"replace_existing_key": map[string]any{"type": "boolean", "description": "Supersede previous memory with same scope+key"},
@@ -157,13 +175,24 @@ func (t *memorySaveTool) Execute(ctx context.Context, tc tools.ToolContext, args
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return tools.ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
+	sessionID := strings.TrimSpace(tc.SessionID)
+	if sessionID == "" {
+		return tools.ToolResult{}, fmt.Errorf("memory_save denied: session context is required")
+	}
+	targetScope := strings.TrimSpace(args.Scope)
+	if targetScope == "" {
+		targetScope = store.CanonicalSessionMemoryScope(sessionID)
+	}
+	if !store.CanAccessMemoryScope(sessionID, targetScope, t.allowSharedGlobal) {
+		return tools.ToolResult{}, fmt.Errorf("memory_save denied: scope %q is not authorized for session %q", targetScope, sessionID)
+	}
 	source := "agent"
 	if tc.TaskID != "" {
 		source = "task:" + tc.TaskID
 	}
 	m, err := t.store.CreateMemory(ctx, store.CreateMemoryInput{
 		Category:           args.Category,
-		Scope:              args.Scope,
+		Scope:              targetScope,
 		Key:                args.Key,
 		Content:            args.Content,
 		Source:             source,
@@ -173,6 +202,57 @@ func (t *memorySaveTool) Execute(ctx context.Context, tc tools.ToolContext, args
 		return tools.ToolResult{}, err
 	}
 	raw, _ := json.Marshal(map[string]any{"memory": m})
+	return tools.ToolResult{Output: string(raw)}, nil
+}
+
+// memoryDeleteTool soft-deletes a memory ONLY if it belongs to the caller's authorized session scope.
+type memoryDeleteTool struct {
+	store             *store.Store
+	allowSharedGlobal bool
+}
+
+func (t *memoryDeleteTool) IsHeavy() bool { return false }
+
+func (t *memoryDeleteTool) Definition() provider.ToolDef {
+	return provider.ToolDef{
+		Name:        "memory_delete",
+		Description: "Soft-delete a persisted memory belonging to the current session by ID.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": map[string]any{"type": "string", "description": "Memory ID to delete"},
+			},
+			"required": []string{"id"},
+		},
+	}
+}
+
+func (t *memoryDeleteTool) Execute(ctx context.Context, tc tools.ToolContext, argsJSON string) (tools.ToolResult, error) {
+	var args struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return tools.ToolResult{}, fmt.Errorf("invalid args: %w", err)
+	}
+	sessionID := strings.TrimSpace(tc.SessionID)
+	if sessionID == "" {
+		return tools.ToolResult{}, fmt.Errorf("memory_delete denied: session context is required")
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return tools.ToolResult{}, fmt.Errorf("memory id is required")
+	}
+	mem, err := t.store.GetMemory(ctx, id)
+	if err != nil {
+		return tools.ToolResult{}, err
+	}
+	if !store.CanAccessMemoryScope(sessionID, mem.Scope, t.allowSharedGlobal) {
+		return tools.ToolResult{}, fmt.Errorf("memory_delete denied: memory %q does not belong to session %q", id, sessionID)
+	}
+	if err := t.store.DeleteMemory(ctx, id); err != nil {
+		return tools.ToolResult{}, err
+	}
+	raw, _ := json.Marshal(map[string]any{"deleted": true, "id": id})
 	return tools.ToolResult{Output: string(raw)}, nil
 }
 

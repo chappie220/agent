@@ -102,8 +102,10 @@ export function controlTask(
 
 export interface UpdateProviderPayload {
   name?: string;
+  protocol?: string;
   base_url: string;
   model: string;
+  reasoning_effort?: string;
   api_key?: string;
   clear_key?: boolean;
 }

@@ -158,6 +158,28 @@ type Artifact struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type AcceptanceRuleKind string
+
+const (
+	RuleFileExists   AcceptanceRuleKind = "file_exists"
+	RuleFileContains AcceptanceRuleKind = "file_contains"
+	RuleFileSHA256   AcceptanceRuleKind = "file_sha256"
+	RuleTestResult   AcceptanceRuleKind = "test_result"
+	RuleUnknown      AcceptanceRuleKind = "unknown"
+)
+
+type AcceptanceRule struct {
+	ID            string             `json:"id,omitempty"`
+	TaskID        string             `json:"task_id,omitempty"`
+	Index         int                `json:"index"`
+	Fingerprint   string             `json:"fingerprint"`
+	RawText       string             `json:"raw_text"`
+	Kind          AcceptanceRuleKind `json:"kind"`
+	TargetPath    string             `json:"target_path,omitempty"`
+	ExpectedValue string             `json:"expected_value,omitempty"`
+	CreatedAt     time.Time          `json:"created_at,omitempty"`
+}
+
 type CriterionSpec struct {
 	Index       int    `json:"index"`
 	Text        string `json:"text"`
@@ -200,11 +222,17 @@ type Message struct {
 }
 
 type ProviderConfig struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	Model   string `json:"model"`
-	APIKey  string `json:"api_key,omitempty"`
-	HasKey  bool   `json:"has_key"`
+	Name             string `json:"name"`
+	Protocol         string `json:"protocol,omitempty"`
+	ResolvedProtocol string `json:"resolved_protocol,omitempty"`
+	BaseURL          string `json:"base_url"`
+	Origin           string `json:"origin,omitempty"`
+	Model            string `json:"model"`
+	ReasoningEffort  string `json:"reasoning_effort,omitempty"`
+	APIKey           string `json:"api_key,omitempty"`
+	HasKey           bool   `json:"has_key"`
+	CredentialSource string `json:"credential_source,omitempty"`
+	EnvKeyConflict   bool   `json:"env_key_conflict,omitempty"`
 }
 
 type AgentPersona struct {

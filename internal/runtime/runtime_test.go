@@ -113,7 +113,7 @@ func TestM1GoalToVerifiedArtifactE2E(t *testing.T) {
 							"id":    "call_verify_1",
 							"function": map[string]any{
 								"name":      "verify_file",
-								"arguments": `{"path":"report.md","contains":"M1 vertical slice verified","criterion":"report.md exists and contains verification text"}`,
+								"arguments": `{"path":"report.md","contains":"M1 vertical slice verified","criterion":"report.md exists and contains M1 vertical slice verified"}`,
 							},
 						}},
 					},
@@ -144,7 +144,7 @@ func TestM1GoalToVerifiedArtifactE2E(t *testing.T) {
 	task, dup, err := rt.SubmitGoal(context.Background(), SubmitGoalInput{
 		SessionID:          "default",
 		Goal:               "Create report.md with verification line and verify it",
-		AcceptanceCriteria: "report.md exists and contains verification text",
+		AcceptanceCriteria: "report.md exists and contains M1 vertical slice verified",
 		IdempotencyKey:     "m1-e2e-1",
 	})
 	if err != nil || dup {
