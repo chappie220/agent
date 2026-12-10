@@ -1176,6 +1176,9 @@ func (r *Runtime) verifyRuleAgainstCurrentArtifact(taskID string, rule domain.Ac
 	if n == 0 {
 		return fmt.Errorf("verified file is empty")
 	}
+	if rule.Kind == domain.RuleFileSHA256 {
+		return domain.EvaluateFileRule(rule, filepath.ToSlash(rel), nil, digest)
+	}
 	if rule.Kind == domain.RuleFileExists {
 		return domain.EvaluateFileRule(rule, filepath.ToSlash(rel), []byte{1}, digest)
 	}
