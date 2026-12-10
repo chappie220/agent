@@ -1,6 +1,6 @@
 # Project Checkpoint — new-agent
 
-Updated: 2026-12-10 (M3 commit aa383f7329d22f3e0d3ee3a7d3d2b48e7e95457e; CI run 48450457163: web build passed, go vet failed on chromedp API mismatch; compatibility fix applied locally and awaits repush/retest; no local build/test/browser runs)  
+Updated: 2026-12-10 (M3 code CI passed on bb4f89a53d02155c27e0e6684e5ccd95ab45bf2b, run 48450744822; lockfile-export CI passed on 07d28e05156c5380479955584a90b115c1fa7130, run 48451193156; CI-resolved go.mod/go.sum synced locally and await commit/final CI; no local build/test/browser runs)  
 Host: Alpine Linux v3.24.4 (`aarch64`, `6.18.64-0-rpi`, 1984 MiB RAM, ~496 MiB exec ceiling)  
 Toolchains present on host (not invoked for compilation/tests/browser per user override): `go1.26.11 linux/arm64`, `node v24.22.3`, `npm 11.12.1`, `sqlite3 3.53.4`, `chromium 158.0.8127.36`
 
@@ -15,13 +15,13 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - [x] **M0**: Pinned reference repos (`Octopus-SI-OS@1329389`, `openclaw@92a58b6`, `hermes-agent@d294e7c`) and wrote `docs/reference-audit.md`.
 - [x] **M1**: Web goal → persistent task → configurable provider → tool execution → artifact verification → web display (**fixture-backed CI verified on commit `4ba4b0b6be96152e6ce7b92b8a3d35b90cb1e2f4`, run `48444548900`; live-provider credential validation remains outstanding**).
 - [x] **M2**: Parent-child subtask lifecycle, persistent cron scheduler, recovery/event/cancel boundaries & deterministic tests (**passed remote CI on commit `e249a704cc6287330bfce7c253902e5f0da30a2f`, run `48447559648`; no local build/test**).
-- [ ] **M3** *(Vertical slice implemented; awaiting remote CI verification & live hardware/external target validation — V1 NOT complete)*:
+- [x] **M3 software vertical slice** *(GitHub Actions verified on commit bb4f89a53d02155c27e0e6684e5ccd95ab45bf2b, run 48450744822; browser API compatibility fixed after initial failed run 48450457163. Lockfile-export workflow passed on 07d28e05156c5380479955584a90b115c1fa7130, run 48451193156. V1 NOT complete: live targets/deployment and browser egress hardening remain)*:
   - Implemented in this turn: Persona CRUD/active uniqueness/import-export, SQLite Memory CRUD/bounded Chinese search/correction/soft-delete, Progressive Skills metadata/on-demand body/versioning/failure counter/rollback/dir-sync, official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk v1.8.0`) stdio client + deterministic MCP fixture, `chromedp` (`github.com/chromedp/chromedp v0.24.1`) SSRF-guarded browser tool + CI headless Chrome test, Web UI panels, and Alpine OpenRC / Debian ARM64 systemd / WAL backup-restore deployment docs.
 
 ## Exact Files Changed in M3 Slice (2026-12-10)
 
 ### Edited
-- `go.mod`: Pinned `github.com/modelcontextprotocol/go-sdk v1.8.0` (official MCP Go SDK supporting MCP `2026-07-28`) and `github.com/chromedp/chromedp v0.24.1` (Go CDP without Node/WebDriver). *(Note: `go.sum` indirect entries were not regenerated locally due to the no-local-`go` override; `.github/workflows/ci.yml` runs `go mod tidy` on the CI runner before `go vet` / `go test`.)*
+- `go.mod` / `go.sum`: Pinned `github.com/modelcontextprotocol/go-sdk v1.8.0` (official MCP Go SDK supporting MCP `2026-07-28`) and `github.com/chromedp/chromedp v0.24.1` (Go CDP without Node/WebDriver); lockfiles are synced from the successful GitHub Actions `go mod tidy` artifact, with local compilation/testing still prohibited.
 - `internal/config/config.go`: Added `MaxMCPServers` (`NEW_AGENT_MAX_MCP_SERVERS`, default `4`) and `ChromePath` (`NEW_AGENT_CHROME_PATH`).
 - `internal/domain/models.go`: Added `Active` to `AgentPersona`; added `Memory`, `SkillSummary`, `Skill`, and `MCPServerConfig`.
 - `internal/store/migrations.go`: Added migration v4 (`m3_persona_memory_skills_indexes`) adding partial unique index `idx_personas_single_active`, `idx_memories_scope_key`, and `idx_skills_enabled`.
@@ -46,7 +46,7 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - Tests (unexecuted locally): `internal/store/m3_store_test.go`, `internal/context/builder_test.go`, `internal/mcp/client_test.go`, `internal/browser/browser_test.go`, `internal/runtime/m3_runtime_test.go`, `internal/api/m3_api_test.go`.
 - Deployment docs & examples (untested on live hardware): `docs/deployment.md`, `deploy/openrc/new-agent.initd`, `deploy/openrc/new-agent.confd`, `deploy/systemd/new-agent.service`, `deploy/systemd/new-agent.env.example`, `deploy/logrotate/new-agent`, `deploy/scripts/backup-restore.sh` (with `--dry-run`).
 
-## M3 Tests Added (Pending Remote CI; Not Executed Locally)
+## M3 Tests Added (Passed in GitHub Actions run 48450744822; Not Executed Locally)
 
 - `internal/store`:
   - `TestPersonaCRUDActiveUniquenessValidationAndImportExport`
@@ -73,10 +73,10 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
   - Audited all Go imports across all packages and all TypeScript imports across `web/src/*.ts*` (zero unused imports).
   - Verified SQL column/Scan/INSERT counts for `personas` (11 cols), `memories` (11 cols), `skills` summary (7 cols) & full (9 cols), and partial unique index syntax in migration v4.
 
-## Required Remote GitHub Actions CI Checks
+## Remote GitHub Actions CI Results
 
-1. `web-build`: `npm run typecheck` (`tsc --noEmit`) and `npm run build` (`vite build`).
-2. `go-test-and-build`:
+1. `web-build`: `npm run typecheck` (`tsc --noEmit`) and `npm run build` (`vite build`) passed.
+2. `go-test-and-build` passed on run `48450744822`; the later lockfile-export workflow (run `48451193156`) also passed:
    - `go mod tidy` resolving pinned `github.com/modelcontextprotocol/go-sdk v1.8.0` and `github.com/chromedp/chromedp v0.24.1`
    - `go vet ./...`
    - `go test -v -race ./...` (all M1 + M2 + M3 unit/store/context/API/runtime/MCP fixture tests)
@@ -89,10 +89,13 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 2. **Real User MCP Servers**: Real user MCP servers are **not authorized or configured**. `internal/mcp/fixture.go` (`cmd/mcp-fixture`) is strictly a deterministic local protocol test fixture, **not** a third-party production integration.
 3. **Real External Browser Targets**: CI validates real headless Chrome only against a local `httptest` interactive page via test-only origin injection; live external public websites have not been tested.
 4. **Real Hardware & Service Deployment**: Alpine OpenRC (`deploy/openrc/*`), Debian ARM64 systemd (`deploy/systemd/*`), logrotate, WAL backup/restore (`deploy/scripts/backup-restore.sh`), Raspberry Pi 5 runtime execution, and ARM64 memory/latency benchmarks have **not** been tested on physical hardware.
-5. **Committed `go.sum` refresh**: Because `go mod tidy` is forbidden locally, `go.sum` still reflects M2 entries until synced from CI or a remote build host.
+5. **Committed dependency lockfiles**: CI generated and uploaded the `go mod tidy`-resolved `go.mod` and `go.sum`; these are synced into the workspace and still need to be committed and validated by a subsequent Actions run.
+
+6. **Browser network boundary**: Current SSRF checks validate the initial and final page URLs, but do not enforce a network-level policy for all subresource requests and DNS rebinding between validation and Chromium resolution. Do not treat this as a hardened browser sandbox for untrusted production browsing; add and CI-verify an egress-filtering proxy/isolation boundary before enabling that use.
 
 ## Next Step
 
-1. Parent task commits M3 changes, pushes, and triggers `.github/workflows/ci.yml` to verify frontend build, `go vet`, `-race` tests (including MCP fixture protocol), real headless Chrome CI test, and ARM64 binary build.
-2. If CI surfaces any SDK/TS issue or `go.sum` lock preference, fix and re-run CI.
-3. Only after live provider credentials, real MCP servers, and Raspberry Pi 5 / Debian ARM64 deployment + backup/restore benchmarks are validated can M3/V1 be considered complete.
+1. Commit the CI-generated `go.mod` / `go.sum` files and updated checkpoint, then verify the resulting head with GitHub Actions.
+2. Harden the browser's actual outbound network path against subresource SSRF and DNS rebinding, with tests in GitHub Actions only.
+3. Validate live provider credentials and explicitly configured user MCP services only when available/authorized.
+4. Validate Raspberry Pi 5 / Debian ARM64 service deployment, backup/restore, and resource/performance baselines on real target hardware. Until then M3's code slice is CI-verified, but V1 remains incomplete.
