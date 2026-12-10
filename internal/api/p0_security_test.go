@@ -209,8 +209,8 @@ func TestAPIProviderOriginIsolationMemoryACLsAndTaskModes(t *testing.T) {
 		Memory domain.Memory `json:"memory"`
 	}
 	_ = json.Unmarshal([]byte(bodyMemPrefixed), &memPrefixed)
-	if memPrefixed.Memory.Scope != "sess:v2:session%3Aalpha" {
-		t.Fatalf("expected sess:v2:session%%3Aalpha scope, got %q", memPrefixed.Memory.Scope)
+	if memPrefixed.Memory.Scope != store.CanonicalSessionMemoryScope("session:alpha") {
+		t.Fatalf("expected canonical session:alpha scope %q, got %q", store.CanonicalSessionMemoryScope("session:alpha"), memPrefixed.Memory.Scope)
 	}
 
 	// Non-canonical raw, legacy "session:*", "quarantine:legacy:*", and non-round-trip v2 encodings must be rejected on create with 400.
@@ -219,7 +219,7 @@ func TestAPIProviderOriginIsolationMemoryACLsAndTaskModes(t *testing.T) {
 		"session:alpha",
 		"quarantine:legacy:session:alpha",
 		"sess:v2:%61lpha",
-		"sess:v2:session:alpha",
+		"sess:v2:session%3Aalpha",
 		"sess:v2:session%3aalpha",
 	} {
 		respBadScope, _ := doReq(http.MethodPost, "/api/memories", `{"scope":"`+badScope+`","content":"not writable"}`)

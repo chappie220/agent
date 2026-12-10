@@ -238,18 +238,18 @@ func TestProviderPromptContextMemoryIsolation(t *testing.T) {
 
 func TestMemoryScopeCollisionPreventionAlphaVsSessionAlpha(t *testing.T) {
 	// Session "alpha" ("sess:v2:alpha") and a distinct session literally named "session:alpha"
-	// ("sess:v2:session%3Aalpha") MUST NEVER collide, and quarantined legacy rows
+	// (the PathEscape encoding, "sess:v2:session:alpha") MUST NEVER collide, and quarantined legacy rows
 	// ("quarantine:legacy:session:alpha", "quarantine:legacy:alpha") MUST NEVER be accessible
 	// to either session in scope helpers, memory_* tools, or runtime provider prompt context.
 	alphaScope := store.CanonicalSessionMemoryScope("alpha")
 	prefixedScope := store.CanonicalSessionMemoryScope("session:alpha")
-	if alphaScope != "sess:v2:alpha" || prefixedScope != "sess:v2:session%3Aalpha" || alphaScope == prefixedScope {
+	if alphaScope != "sess:v2:alpha" || prefixedScope != "sess:v2:session:alpha" || alphaScope == prefixedScope {
 		t.Fatalf("unexpected canonical scopes: alpha=%q session:alpha=%q", alphaScope, prefixedScope)
 	}
 	if !store.IsCanonicalSessionMemoryScope(alphaScope) || !store.IsCanonicalSessionMemoryScope(prefixedScope) {
 		t.Fatalf("expected canonical v2 scopes to pass exact round-trip validation")
 	}
-	for _, nonCanon := range []string{"sess:v2:%61lpha", "sess:v2:session:alpha", "sess:v2:session%3aalpha", " sess:v2:alpha", "sess:v2:%20alpha%20"} {
+	for _, nonCanon := range []string{"sess:v2:%61lpha", "sess:v2:session%3Aalpha", "sess:v2:session%3aalpha", " sess:v2:alpha", "sess:v2:%20alpha%20"} {
 		if store.IsCanonicalSessionMemoryScope(nonCanon) {
 			t.Fatalf("non-round-trip scope %q MUST be rejected by IsCanonicalSessionMemoryScope", nonCanon)
 		}
@@ -334,8 +334,8 @@ func TestMemoryScopeCollisionPreventionAlphaVsSessionAlpha(t *testing.T) {
 		Memory domain.Memory `json:"memory"`
 	}
 	_ = json.Unmarshal([]byte(resP.Output), &savedP)
-	if savedP.Memory.Scope != "sess:v2:session%3Aalpha" {
-		t.Fatalf("expected session:alpha canonical scope sess:v2:session%%3Aalpha, got %q", savedP.Memory.Scope)
+	if savedP.Memory.Scope != prefixedScope {
+		t.Fatalf("expected session:alpha canonical scope %q, got %q", prefixedScope, savedP.Memory.Scope)
 	}
 
 	// Tool isolation: neither session can access the other's v2 scope OR quarantined legacy rows!

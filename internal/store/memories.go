@@ -57,7 +57,7 @@ type MemoryFilter struct {
 // collide with "global", legacy "session:*"/raw scopes, or "quarantine:legacy:*" rows.
 // For example:
 //   - "alpha"         -> "sess:v2:alpha"
-//   - "session:alpha" -> "sess:v2:session%3Aalpha"
+//   - "session:alpha" -> "sess:v2:session:alpha" (PathEscape preserves colon)
 //   - "global"        -> "sess:v2:global"
 func CanonicalSessionMemoryScope(sessionID string) string {
 	sid := strings.TrimSpace(sessionID)
