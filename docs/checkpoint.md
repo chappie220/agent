@@ -1,6 +1,6 @@
 # Project Checkpoint — new-agent
 
-Updated: 2026-12-10 (Telegram private-chat long-polling integration implemented on top of verified main `98d54c12645ab0e6c0e610be394dbfdc28998daf` — **pending remote GitHub Actions CI and live Telegram bot test**; NOT compiled/tested locally per user override; Telegram is NOT live-verified. Prior M4 Decisions API migration committed as `172929f59475bdf63381be897ef8a4e0da102639` [parent `091dd884223bd271d0c1f8ff05a7b33ab18aa126`] and verified in GitHub Actions run `48464647388`; live OpenAI Decisions API credential validation remains unverified and V1 remains incomplete; prior M4 baseline committed as `1e20c01de2227a0fdf16c0ce34da4657ca639a70` passed Actions run `48457177082`; M3 committed as `20253245472abba4f661eb1c30b3c9b6f97e51b5` with Actions run `48451612263` passing)  
+Updated: 2026-12-10 (Telegram private-chat task/approval integration committed as `ac1d4c72cd70f12b6423a4bf2d2ab72e766c6908`; GitHub Actions run `48473999655` passed; CI-generated `go.sum` committed as `44d08f8c57c6f89781091e45f57e53c9a709504a`; follow-up run `48474227150` passed. No local compilation/tests per user override; no live Telegram bot/token test. Prior M4 Decisions API migration `172929f59475bdf63381be897ef8a4e0da102639` passed run `48464647388`; live OpenAI Decisions API credential validation remains unverified and V1 remains incomplete. M4 baseline `1e20c01de2227a0fdf16c0ce34da4657ca639a70` passed run `48457177082`; M3 `20253245472abba4f661eb1c30b3c9b6f97e51b5` passed run `48451612263`.)  
 Host: Alpine Linux v3.24.4 (`aarch64`, `6.18.64-0-rpi`, 1984 MiB RAM, ~496 MiB exec ceiling)  
 Toolchains present on host (not invoked for compilation/tests/browser per user override): `go1.26.11 linux/arm64`, `node v24.22.3`, `npm 11.12.1`, `sqlite3 3.53.4`, `chromium 158.0.8127.36`
 
@@ -23,20 +23,20 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
   - Single 6-level `score` question (`risk`, indices `0..5` mapped via `riskPercent = score * 20` to `0..100`) plus fixed 6-option `choice` question (`risk_category`) for deterministic approval/audit rationale without free-form text.
   - Risk threshold semantics: `riskPercent <= 60` (`score <= 3.0`) auto-allows exact payload; `riskPercent > 60` (`score > 3.0`) persists a pending approval bound to `(TaskID, ActionID, ToolName, SHA-256(argsJSON))` and waits up to 5 minutes (default deny at `now >= expires_at`, cancel, or restart; single-use approval executes exact payload once without a second review; no replay or mutated args).
   - Explicit operator opt-in bypass mode `NEW_AGENT_TOOL_REVIEW_MODE=full_access` (default `review`), audited via `tool.review` events without logging raw args or secrets.
-- [ ] **Telegram private-chat task & approval integration** *(implemented locally on top of `98d54c12645ab0e6c0e610be394dbfdc28998daf`; **PENDING remote GitHub Actions CI and live Telegram bot test**; NOT compiled/tested locally; Telegram is NOT live)*:
+- [x] **Telegram private-chat task & approval integration** *(committed as `ac1d4c72cd70f12b6423a4bf2d2ab72e766c6908`; CI-generated Go checksums in `44d08f8c57c6f89781091e45f57e53c9a709504a`; runs `48473999655` and `48474227150` passed; NOT compiled/tested locally; no live Telegram bot test)*:
   - Private-chat long polling via `github.com/go-telegram/bot v1.31.1` (no public webhook), disabled unless both `NEW_AGENT_TELEGRAM_BOT_TOKEN` and strict comma-separated `NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS` are set and valid.
   - Silently ignores non-private chats, non-allowlisted chat IDs, and bot-authored messages; scrubs bot tokens from all logs/errors; sends bounded plain-text replies (<= 4096 UTF-16 code units) with context cancellation and retry/backoff.
   - Per-chat session isolation (`telegram:<chat_id>`), durable update idempotency (`telegram:<chat_id>:update:<update_id>`), full command surface (`/start`, `/help`, ordinary text / `/task <goal>`, `/tasks`, `/status <id>`, `/pause <id>`, `/resume <id> [instruction]`, `/cancel <id>`, `/instruct <id> <text>`, `/approvals`, `/approve <id>`, `/reject <id>`), strict task & approval session ownership checks, and Store event routing for pending approvals and terminal top-level task status only to the owning allowlisted chat.
 
-## Exact Files Changed in Telegram Integration Slice (2026-12-10; Pending Remote CI & Live Bot Test)
+## Exact Files Changed in Telegram Integration Slice (2026-12-10; Remote CI Passed, Live Bot Test Pending)
 
 ### Added
 - `internal/telegram/service.go`: Private-chat long-polling `Service` using `github.com/go-telegram/bot v1.31.1` (`WithSkipGetMe`, `WithAllowedUpdates({"message"})`, `WithWorkers(1)`, `WithNotAsyncHandlers`, redirect-disabled HTTP client), fail-closed config/allowlist validation, token/secret log redaction (`SanitizeLogText`), UTF-16 bounded plain-text formatter (`BoundTelegramText`), command parser (`ParseMessageInput`), per-chat session isolation (`telegram:<chat_id>`) & update idempotency (`telegram:<chat_id>:update:<update_id>`), strict task & approval ownership checks, Store event subscription routing `tool.approval.requested` and terminal top-level `task.updated` events only to the owning allowlisted chat, and retry/backoff on outbound sends.
-- `internal/telegram/service_test.go`: Fake-transport `httptest.Server` & unit tests (code only; **NOT executed locally, pending remote CI**): `TestServiceDisabledWhenUnconfiguredOrInvalid`, `TestParseHelpersBoundingAndTokenSanitization`, `TestTelegramLongPollingAuthOwnershipAndIdempotency`, `TestTelegramApprovalNotificationRoutingBindingAndExecution`, and `TestTelegramRejectApprovalAndSendRetryBackoff`.
+- `internal/telegram/service_test.go`: Fake-transport `httptest.Server` & unit tests (code only; **remote CI passed; NOT executed locally**): `TestServiceDisabledWhenUnconfiguredOrInvalid`, `TestParseHelpersBoundingAndTokenSanitization`, `TestTelegramLongPollingAuthOwnershipAndIdempotency`, `TestTelegramApprovalNotificationRoutingBindingAndExecution`, and `TestTelegramRejectApprovalAndSendRetryBackoff`.
 
 ### Edited
 - `cmd/new-agent/main.go`: Wired `telegram.NewService` into startup and graceful `defer tgSvc.Stop()` shutdown before `rt.Stop()` and `st.Close()`; remains cleanly disabled and non-blocking when unconfigured, logging non-secret status/config errors only.
-- `deploy/systemd/new-agent.env.example`, `deploy/openrc/new-agent.confd`, `docs/deployment.md`, `docs/checkpoint.md`: Documented Telegram env vars, strict private-chat allowlist, long-polling behavior, commands, approval routing, and pending remote CI / live bot verification status.
+- `deploy/systemd/new-agent.env.example`, `deploy/openrc/new-agent.confd`, `docs/deployment.md`, `docs/checkpoint.md`: Documented Telegram env vars, strict private-chat allowlist, long-polling behavior, commands, approval routing, remote CI success, and pending live-bot verification.
 
 ## Exact Files Changed in M4 Slice (2026-12-10; Decisions Migration CI Verified on Run 48464647388)
 
@@ -160,6 +160,12 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - **Prior M4 baseline run**: Exact head commit `1e20c01de2227a0fdf16c0ce34da4657ca639a70`; run `48457177082` completed with conclusion `success` (`web-build` and `Go Test & ARM64 Build`).
 - These are GitHub-hosted CI results only. No compile, build, test, typecheck, or browser was run locally per user override. CI uses fake HTTP test servers and does **not** validate real OpenAI credentials or live OpenAI Decisions API requests.
 
+## Telegram Remote GitHub Actions CI Results
+
+- Feature commit `ac1d4c72cd70f12b6423a4bf2d2ab72e766c6908`: run `48473999655` passed exact-head web typecheck/build, `go mod tidy`, `go vet ./...`, `go test -race ./...`, headless Chrome test against local `httptest`, Linux ARM64 builds, and artifact uploads.
+- CI-generated `go.sum` was downloaded from the `go-module-lockfiles` artifact and committed exactly as `44d08f8c57c6f89781091e45f57e53c9a709504a`; exact-head follow-up run `48474227150` passed the same jobs.
+- These are GitHub-hosted CI results only. No local compile/test was performed and no real Telegram Bot API credentials or live chat interaction were used. GitHub emitted a Node.js 20 deprecation warning for current Actions versions; jobs succeeded.
+
 ## Explicit Unverified / Blocked Real-Target Items (V1 NOT Complete)
 
 1. **Live LLM Provider**: No real `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` has been configured or validated against a live model-provider endpoint; CI uses deterministic mock/fixture providers.
@@ -168,11 +174,11 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 4. **Real External Browser Targets**: CI validates real headless Chrome only against a local `httptest` interactive page via test-only origin injection; live external public websites have not been tested.
 5. **Real Hardware & Service Deployment**: Alpine OpenRC (`deploy/openrc/*`), Debian ARM64 systemd (`deploy/systemd/*`), logrotate, WAL backup/restore (`deploy/scripts/backup-restore.sh`), Raspberry Pi 5 runtime execution, and ARM64 memory/latency benchmarks have **not** been tested on physical hardware.
 6. **Browser network boundary**: Current SSRF checks validate the initial and final page URLs, but do not enforce a network-level policy for all subresource requests and DNS rebinding between validation and Chromium resolution. Do not treat this as a hardened browser sandbox for untrusted production browsing; add and CI-verify an egress-filtering proxy/isolation boundary before enabling that use.
-7. **Telegram Private-Chat Integration (Pending Remote CI & Live Bot Test)**: Implemented in `internal/telegram/` and wired into `cmd/new-agent/main.go` using `github.com/go-telegram/bot v1.31.1`, with fake-transport unit/integration tests added. **Not compiled or tested locally, pending remote GitHub Actions CI run (`go mod tidy`, `go vet`, `go test -race`, ARM64 build), and no real BotFather token or live Telegram chat interaction has been tested.** Telegram is **not** live.
+7. **Telegram Private-Chat Integration (Live Bot Test Pending)**: Implemented in `internal/telegram/` and wired into `cmd/new-agent/main.go` using `github.com/go-telegram/bot v1.31.1`; exact-head Actions runs `48473999655` and `48474227150` passed, including `go vet`, race tests, and ARM64 build. **No local compile/test and no real BotFather token or live Telegram chat interaction have been used.** Telegram is not yet active on a deployment until `NEW_AGENT_TELEGRAM_BOT_TOKEN` and the private-chat ID allowlist are configured there.
 
 ## Next Step
 
-1. Publish and verify the Telegram integration slice in remote GitHub Actions CI (`go mod tidy` checksum sync for `github.com/go-telegram/bot v1.31.1`, `go vet ./...`, `go test -race ./...`, ARM64 build), then validate with an authorized live Telegram bot token and allowlisted private chat ID.
+1. Configure the Telegram bot token and allowlisted private chat ID securely on the deployment host, then perform a live private-chat smoke test; no bot token was supplied/configured for this CI-only implementation.
 2. Validate live OpenAI Decisions API reviewer integration (`NEW_AGENT_REVIEW_API_KEY` + `gpt-6-luna`) and the live LLM provider once authorized credentials are available.
 3. Harden the browser's actual outbound network path against subresource SSRF and DNS rebinding, with tests in GitHub Actions only.
 4. Validate Raspberry Pi 5 / Debian ARM64 service deployment, backup/restore, and resource/performance baselines on real target hardware. V1 remains incomplete.
