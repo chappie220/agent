@@ -264,3 +264,46 @@ type Schedule struct {
 	CreatedAt          time.Time     `json:"created_at"`
 	UpdatedAt          time.Time     `json:"updated_at"`
 }
+
+type ToolApprovalStatus string
+
+const (
+	ToolApprovalPending   ToolApprovalStatus = "pending"
+	ToolApprovalApproved  ToolApprovalStatus = "approved"
+	ToolApprovalRejected  ToolApprovalStatus = "rejected"
+	ToolApprovalExpired   ToolApprovalStatus = "expired"
+	ToolApprovalCancelled ToolApprovalStatus = "cancelled"
+	ToolApprovalConsumed  ToolApprovalStatus = "consumed"
+)
+
+type ToolApproval struct {
+	ID           string             `json:"id"`
+	SessionID    string             `json:"session_id"`
+	TaskID       string             `json:"task_id"`
+	RunID        string             `json:"run_id"`
+	StepID       string             `json:"step_id,omitempty"`
+	ActionID     string             `json:"action_id"`
+	ToolName     string             `json:"tool_name"`
+	ArgsSHA256   string             `json:"args_sha256"`
+	ArgsSummary  string             `json:"args_summary"`
+	TaskTitle    string             `json:"task_title,omitempty"`
+	RiskScore    int                `json:"risk_score"`
+	ReviewReason string             `json:"review_reason"`
+	ReviewModel  string             `json:"review_model,omitempty"`
+	Status       ToolApprovalStatus `json:"status"`
+	DecisionNote string             `json:"decision_note,omitempty"`
+	ExpiresAt    time.Time          `json:"expires_at"`
+	DecidedAt    *time.Time         `json:"decided_at,omitempty"`
+	ConsumedAt   *time.Time         `json:"consumed_at,omitempty"`
+	CreatedAt    time.Time          `json:"created_at"`
+	UpdatedAt    time.Time          `json:"updated_at"`
+}
+
+type ToolReviewStatus struct {
+	Mode       string `json:"mode"`
+	Configured bool   `json:"configured"`
+	Model      string `json:"model,omitempty"`
+	Endpoint   string `json:"endpoint"`
+	Bypass     bool   `json:"bypass"`
+	Error      string `json:"error,omitempty"`
+}

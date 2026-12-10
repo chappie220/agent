@@ -226,6 +226,40 @@ CREATE INDEX IF NOT EXISTS idx_skills_enabled
 	ON skills(enabled, name);
 `,
 	},
+	{
+		version: 5,
+		name:    "m4_tool_approvals",
+		sql: `
+CREATE TABLE IF NOT EXISTS tool_approvals (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	run_id TEXT NOT NULL DEFAULT '',
+	step_id TEXT NOT NULL DEFAULT '',
+	action_id TEXT NOT NULL,
+	tool_name TEXT NOT NULL,
+	args_sha256 TEXT NOT NULL,
+	args_summary TEXT NOT NULL DEFAULT '',
+	task_title TEXT NOT NULL DEFAULT '',
+	risk_score INTEGER NOT NULL,
+	review_reason TEXT NOT NULL DEFAULT '',
+	review_model TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	decision_note TEXT NOT NULL DEFAULT '',
+	expires_at TEXT NOT NULL,
+	decided_at TEXT NOT NULL DEFAULT '',
+	consumed_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_approvals_status_expires
+	ON tool_approvals(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_tool_approvals_task
+	ON tool_approvals(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tool_approvals_binding
+	ON tool_approvals(task_id, action_id, tool_name, args_sha256, status);
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {

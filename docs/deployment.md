@@ -94,3 +94,44 @@ sh deploy/scripts/backup-restore.sh --data-dir /var/lib/new-agent/data restore /
 
 - **MCP servers:** No external MCP servers are configured by default. Only add trusted local stdio servers via `/api/mcp/servers` or settings; process counts, timeouts, and output bytes are strictly capped.
 - **Browser tool (`browser_interact`):** Requires a local headless Chromium/Chrome binary (`NEW_AGENT_CHROME_PATH`). Production SSRF validation unconditionally blocks `file://`, `localhost`, loopback, RFC1918 private networks, link-local/cloud metadata (`169.254.169.254`), and DNS rebinding to private IPs.
+
+## 8. Tool Execution Review & Human Approval (`exec_cmd` & `browser_interact`)
+
+By default (`NEW_AGENT_TOOL_REVIEW_MODE=review`), every `exec_cmd` and `browser_interact` invocation passes through a mandatory central review gate inside `tools.Runner.Run` before any side effect occurs. Other tools (`file_read`, `file_write`, `file_search`, `http_fetch`, `verify_file`, `spawn_subtask`, `load_skill`, `memory_*`, and MCP tools) proceed without this review.
+
+### Required Environment Configuration (Review Mode)
+
+Set these in `/etc/new-agent/new-agent.env` (`chmod 0600`):
+
+- `NEW_AGENT_TOOL_REVIEW_MODE=review` (default when unset)
+- `NEW_AGENT_REVIEW_API_KEY=sk-...` (optional fallback: `OPENAI_API_KEY`; never falls back to `NEW_AGENT_API_KEY` or SQLite provider settings)
+- `NEW_AGENT_REVIEW_MODEL=gpt-4o-mini` (any OpenAI model supporting `/v1/responses` strict JSON schema output)
+
+The reviewer always calls the fixed official OpenAI endpoint `https://api.openai.com/v1/responses` with Bearer authentication, HTTP redirects disabled (`3xx` fails closed without following), `store: false`, and no reviewer tools. Arbitrary OpenAI-compatible base URLs are intentionally unsupported. The reviewer API key is read from environment only and is never persisted in SQLite, logged, exposed via `/api/snapshot` or UI, or placed inside model input payloads.
+
+### Risk Score Threshold & Human Approval Semantics
+
+- The reviewer returns a strict JSON object containing an integer `risk_score` (`0..100`) and a short `reason`.
+- **Bounded full visibility (`16 Ki` runes):** Operations whose arguments exceed `16,384` runes (or whose redacted approval preview exceeds `16,384` runes) fail closed (`operation exceeds review input limit` / truncated preview) and never auto-execute or prompt for approval of an incomplete operation.
+- **`risk_score <= 60`:** Automatically allows the exact proposed `exec_cmd` or `browser_interact` operation to execute unchanged.
+- **`risk_score > 60`:** Creates a persisted pending approval bound to the exact `(task_id, action_id, tool_name, sha256(args_json))` with a complete, secret-redacted preview of all proposed fields (and redacted task title) and notifies authenticated Web UI clients via SSE (`tool.approval.requested`) and `/api/approvals`.
+  - The user has **5 minutes** (`now < expires_at`) to approve (`POST /api/approvals/{id}/approve`) or reject (`POST /api/approvals/{id}/reject`).
+  - At or after `expires_at`, timeout / no response / task cancellation / server restart defaults to **deny** and never executes.
+  - A user approval grants **single-use full access for that exact operation** without a second model review; replay and mutated arguments are rejected.
+- **Fail-closed on reviewer errors & minimal blocked storage:** Missing key or model, invalid mode, HTTP/API error (including `3xx` redirects), network timeout, refusal, malformed JSON/schema, out-of-range score, empty reason, or oversized input always **fail closed** and never execute. Blocked/unexecuted `tool_invocations` records omit raw tool arguments and store only a redacted stub with `args_sha256`.
+
+### Explicit Bypass Mode (`full_access` — Dangerous)
+
+Operators may explicitly opt out of model review and approval prompts by setting:
+
+```sh
+NEW_AGENT_TOOL_REVIEW_MODE=full_access
+```
+
+> **Warning:** `full_access` is dangerous and disables both OpenAI risk review and human approval prompts for `exec_cmd` and `browser_interact`. When enabled, the server logs a startup warning, displays a warning pill in the Web UI, and records `outcome="bypass"` in `tool.review` audit events. Existing non-review controls (command/browser timeouts, output byte limits, browser SSRF checks, heavy-tool concurrency caps, and `ActionID` idempotency) remain enforced. Never enable `full_access` unless you explicitly accept unreviewed shell and browser execution.
+
+### Data Disclosure & Operational Limitations
+
+- **External Data Disclosure (OpenAI):** In `review` mode, bounded task title/goal/constraints, tool name, and redacted proposed arguments for `exec_cmd` and `browser_interact` are sent to OpenAI (`https://api.openai.com/v1/responses`, `store: false`). **Do not put secrets, passwords, API keys, or private tokens in shell commands or URLs**—best-effort pattern redaction is applied before sending and logging, but it cannot detect arbitrary secret formats.
+- **Not a Security Sandbox or Guarantee:** The `0..100` risk score is an **uncalibrated model estimate**, not a formal security boundary or probability guarantee. `exec_cmd` and `browser_interact` still require host/OS/container isolation and network egress controls appropriate for your threat model.
+- **Validation Status:** Automated tests validate the OpenAI Responses API wire format, schema parsing, threshold (`60` vs `61`), approval/reject/expiry/cancel/binding/replay, and bypass behavior against local fake HTTP test servers. **Live OpenAI API integration with real credentials has not yet been verified.**

@@ -17,6 +17,7 @@ import (
 	"github.com/local/new-agent/internal/domain"
 	mcpclient "github.com/local/new-agent/internal/mcp"
 	"github.com/local/new-agent/internal/provider"
+	"github.com/local/new-agent/internal/review"
 	"github.com/local/new-agent/internal/store"
 	"github.com/local/new-agent/internal/tools"
 )
@@ -42,17 +43,22 @@ type SubmitGoalInput struct {
 
 type Runtime struct {
 	cfg        config.Config
-	store      *store.Store
-	tools      *tools.Runner
-	ctxBuilder *contextbuilder.Builder
-	mcpMgr     *mcpclient.Manager
+	store       *store.Store
+	tools       *tools.Runner
+	ctxBuilder  *contextbuilder.Builder
+	mcpMgr      *mcpclient.Manager
+	approvalSvc *tools.StoreApprovalService
 
-	mu              sync.RWMutex
-	providerFactory ProviderFactory
-	nowFunc         func() time.Time
-	sessionLocks    map[string]*sync.Mutex
-	activeCancels   map[string]context.CancelFunc
-	queued          map[string]struct{}
+	mu               sync.RWMutex
+	providerFactory  ProviderFactory
+	nowFunc          func() time.Time
+	reviewMode       string
+	reviewModeErr    error
+	reviewConfigured bool
+	reviewModel      string
+	sessionLocks     map[string]*sync.Mutex
+	activeCancels    map[string]context.CancelFunc
+	queued           map[string]struct{}
 
 	queue       chan string
 	schedNotify chan struct{}
@@ -63,12 +69,21 @@ type Runtime struct {
 }
 
 func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
+	reviewMode, reviewModeErr := review.NormalizeMode(cfg.ToolReviewMode)
+	reviewer := review.NewOpenAIReviewer(cfg.ReviewAPIKey, cfg.ReviewModel)
+	approvalSvc := tools.NewStoreApprovalService(st)
+
 	r := &Runtime{
-		cfg:        cfg,
-		store:      st,
-		tools:      tr,
-		ctxBuilder: contextbuilder.New(st, cfg.AppName),
-		mcpMgr:     mcpclient.NewManager(st, cfg.MaxMCPServers),
+		cfg:              cfg,
+		store:            st,
+		tools:            tr,
+		ctxBuilder:       contextbuilder.New(st, cfg.AppName),
+		mcpMgr:           mcpclient.NewManager(st, cfg.MaxMCPServers),
+		approvalSvc:      approvalSvc,
+		reviewMode:       reviewMode,
+		reviewModeErr:    reviewModeErr,
+		reviewConfigured: reviewer.Configured(),
+		reviewModel:      reviewer.Model(),
 		providerFactory: func(pc domain.ProviderConfig) provider.Provider {
 			return provider.NewOpenAICompatible(pc.BaseURL, pc.APIKey)
 		},
@@ -80,6 +95,7 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		schedNotify:   make(chan struct{}, 1),
 	}
 	if tr != nil {
+		tr.ConfigureReview(cfg.ToolReviewMode, reviewer, approvalSvc)
 		tr.Register(&spawnSubtaskTool{store: st})
 		tr.Register(&loadSkillTool{store: st})
 		tr.Register(&memorySearchTool{store: st})
@@ -90,6 +106,94 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		}))
 	}
 	return r
+}
+
+// ToolReviewStatus returns public non-secret configuration state for M4 tool review.
+// It never exposes any API key.
+func (r *Runtime) ToolReviewStatus() domain.ToolReviewStatus {
+	r.mu.RLock()
+	mode := r.reviewMode
+	modeErr := r.reviewModeErr
+	configured := r.reviewConfigured
+	model := r.reviewModel
+	r.mu.RUnlock()
+
+	st := domain.ToolReviewStatus{
+		Mode:       mode,
+		Configured: configured,
+		Model:      model,
+		Endpoint:   review.OpenAIResponsesEndpoint,
+		Bypass:     modeErr == nil && mode == review.ModeFullAccess,
+	}
+	if modeErr != nil {
+		st.Mode = "invalid"
+		st.Error = modeErr.Error()
+	}
+	return st
+}
+
+// SetToolReviewer overrides the M4 tool reviewer (useful for deterministic tests).
+func (r *Runtime) SetToolReviewer(rev review.Reviewer) {
+	r.mu.Lock()
+	r.reviewConfigured = rev != nil
+	r.mu.Unlock()
+	if r.tools != nil {
+		r.tools.SetReviewer(rev)
+	}
+}
+
+// SetToolReviewMode overrides the M4 review mode (useful for deterministic tests).
+func (r *Runtime) SetToolReviewMode(rawMode string) {
+	mode, err := review.NormalizeMode(rawMode)
+	r.mu.Lock()
+	r.reviewMode = mode
+	r.reviewModeErr = err
+	r.mu.Unlock()
+	if r.tools != nil {
+		r.tools.SetReviewMode(rawMode)
+	}
+}
+
+// SetApprovalTimeout overrides the pending approval wait window (useful for deterministic tests).
+func (r *Runtime) SetApprovalTimeout(d time.Duration) {
+	if r.approvalSvc != nil {
+		r.approvalSvc.SetTimeout(d)
+	}
+}
+
+// SetApprovalClock overrides the clock used for approval expiration (useful for deterministic tests).
+func (r *Runtime) SetApprovalClock(fn func() time.Time) {
+	if r.approvalSvc != nil {
+		r.approvalSvc.SetClock(fn)
+	}
+}
+
+func (r *Runtime) ListToolApprovals(ctx context.Context, filter store.ToolApprovalFilter) ([]domain.ToolApproval, error) {
+	if r.approvalSvc == nil {
+		return []domain.ToolApproval{}, nil
+	}
+	return r.approvalSvc.List(ctx, filter)
+}
+
+func (r *Runtime) GetToolApproval(ctx context.Context, id string) (domain.ToolApproval, error) {
+	if r.approvalSvc == nil {
+		return domain.ToolApproval{}, store.ErrNotFound
+	}
+	return r.approvalSvc.Get(ctx, id)
+}
+
+func (r *Runtime) ApproveToolApproval(ctx context.Context, id, note string) (domain.ToolApproval, error) {
+	if r.approvalSvc == nil {
+		return domain.ToolApproval{}, tools.ErrApprovalNotConfigured
+	}
+	return r.approvalSvc.Approve(ctx, id, note)
+}
+
+func (r *Runtime) RejectToolApproval(ctx context.Context, id, note string) (domain.ToolApproval, error) {
+	if r.approvalSvc == nil {
+		return domain.ToolApproval{}, tools.ErrApprovalNotConfigured
+	}
+	return r.approvalSvc.Reject(ctx, id, note)
 }
 
 // SetClock overrides the runtime clock (useful for deterministic cron/scheduler tests).
@@ -550,10 +654,13 @@ func (r *Runtime) executeTask(taskID string) {
 				}
 				actionID := stableActionID(task.ID, usage.Steps, i, tc.Name, tc.Arguments)
 				inv, toolRes, toolErr := r.tools.Run(runCtx, tools.ToolContext{
-					SessionID: task.SessionID,
-					TaskID:    task.ID,
-					RunID:     run.ID,
-					StepID:    modelStep.ID,
+					SessionID:       task.SessionID,
+					TaskID:          task.ID,
+					RunID:           run.ID,
+					StepID:          modelStep.ID,
+					TaskTitle:       task.Title,
+					TaskGoal:        task.Goal,
+					TaskConstraints: task.Constraints,
 				}, actionID, tc.Name, tc.Arguments)
 				usage.ToolCalls++
 

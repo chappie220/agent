@@ -204,6 +204,46 @@ export interface MCPServerStatus {
   tool_names: string[];
 }
 
+export type ToolApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'cancelled'
+  | 'consumed';
+
+export interface ToolApproval {
+  id: string;
+  session_id: string;
+  task_id: string;
+  run_id: string;
+  step_id?: string;
+  action_id: string;
+  tool_name: string;
+  args_sha256: string;
+  args_summary: string;
+  task_title?: string;
+  risk_score: number;
+  review_reason: string;
+  review_model?: string;
+  status: ToolApprovalStatus;
+  decision_note?: string;
+  expires_at: string;
+  decided_at?: string;
+  consumed_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolReviewStatus {
+  mode: string;
+  configured: boolean;
+  model?: string;
+  endpoint: string;
+  bypass: boolean;
+  error?: string;
+}
+
 export interface SnapshotResponse {
   app_name: string;
   session_id: string;
@@ -218,6 +258,8 @@ export interface SnapshotResponse {
   skills?: SkillSummary[];
   mcp_servers?: MCPServerStatus[];
   provider: ProviderConfig;
+  pending_approvals?: ToolApproval[];
+  tool_review?: ToolReviewStatus;
 }
 
 export interface TaskDetailResponse {
@@ -227,6 +269,7 @@ export interface TaskDetailResponse {
   invocations: ToolInvocation[];
   artifacts: Artifact[];
   subtasks: Task[];
+  approvals?: ToolApproval[];
 }
 
 export interface AuthStatusResponse {

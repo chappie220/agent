@@ -17,22 +17,27 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/local/new-agent/internal/domain"
 	"github.com/local/new-agent/internal/provider"
+	"github.com/local/new-agent/internal/review"
 	"github.com/local/new-agent/internal/store"
 )
 
 const MaxToolOutputBytes = 32 * 1024
 
 type ToolContext struct {
-	SessionID string
-	TaskID    string
-	RunID     string
-	StepID    string
-	ActionID  string
-	Store     *store.Store
-	WorkDir   string
+	SessionID       string
+	TaskID          string
+	RunID           string
+	StepID          string
+	ActionID        string
+	TaskTitle       string
+	TaskGoal        string
+	TaskConstraints string
+	Store           *store.Store
+	WorkDir         string
 }
 
 type ToolResult struct {
@@ -55,6 +60,12 @@ type Runner struct {
 	mu             sync.RWMutex
 	tools          map[string]Tool
 	heavySemaphore chan struct{}
+
+	reviewMu      sync.RWMutex
+	reviewMode    string
+	reviewModeErr error
+	reviewer      review.Reviewer
+	approvals     ApprovalService
 }
 
 func NewRunner(st *store.Store, workspaceDir string, maxHeavy int) (*Runner, error) {
@@ -73,6 +84,7 @@ func NewRunner(st *store.Store, workspaceDir string, maxHeavy int) (*Runner, err
 		workspaceDir:   absWs,
 		tools:          make(map[string]Tool),
 		heavySemaphore: make(chan struct{}, maxHeavy),
+		reviewMode:     review.ModeReview,
 	}
 	r.Register(&fileReadTool{ws: absWs})
 	r.Register(&fileWriteTool{ws: absWs})
@@ -81,6 +93,44 @@ func NewRunner(st *store.Store, workspaceDir string, maxHeavy int) (*Runner, err
 	r.Register(&httpFetchTool{})
 	r.Register(&verifyFileTool{ws: absWs})
 	return r, nil
+}
+
+// ConfigureReview configures the central M4 review gate for exec_cmd and browser_interact.
+// Default mode is "review" (fail-closed when unconfigured); "full_access" is opt-in bypass.
+func (r *Runner) ConfigureReview(rawMode string, rev review.Reviewer, approvals ApprovalService) {
+	mode, err := review.NormalizeMode(rawMode)
+	r.reviewMu.Lock()
+	r.reviewMode = mode
+	r.reviewModeErr = err
+	r.reviewer = rev
+	r.approvals = approvals
+	r.reviewMu.Unlock()
+}
+
+func (r *Runner) SetReviewer(rev review.Reviewer) {
+	r.reviewMu.Lock()
+	r.reviewer = rev
+	r.reviewMu.Unlock()
+}
+
+func (r *Runner) SetReviewMode(rawMode string) {
+	mode, err := review.NormalizeMode(rawMode)
+	r.reviewMu.Lock()
+	r.reviewMode = mode
+	r.reviewModeErr = err
+	r.reviewMu.Unlock()
+}
+
+func (r *Runner) SetApprovalService(approvals ApprovalService) {
+	r.reviewMu.Lock()
+	r.approvals = approvals
+	r.reviewMu.Unlock()
+}
+
+func (r *Runner) ApprovalService() ApprovalService {
+	r.reviewMu.RLock()
+	defer r.reviewMu.RUnlock()
+	return r.approvals
 }
 
 func (r *Runner) Register(t Tool) {
@@ -126,13 +176,62 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 	tc.Store = r.store
 	tc.WorkDir = r.workspaceDir
 
+	// Preserve ActionID idempotency before review/approval so already-succeeded side effects
+	// are never re-reviewed or re-executed, and in-flight/reconcile_pending actions remain blocked.
+	if r.store != nil && strings.TrimSpace(actionID) != "" {
+		existing, err := r.store.FindBlockingInvocation(ctx, actionID)
+		if err != nil {
+			return domain.ToolInvocation{}, ToolResult{}, err
+		}
+		if existing != nil {
+			if existing.Status == domain.InvocationSucceeded {
+				var res ToolResult
+				_ = json.Unmarshal([]byte(existing.ResultJSON), &res)
+				return *existing, res, nil
+			}
+			return *existing, ToolResult{}, fmt.Errorf("invocation %s requires reconciliation (status=%s)", existing.ActionID, existing.Status)
+		}
+	}
+
+	// Enforce mandatory M4 review & approval gate at the central execution boundary
+	// before recording side-effect intent or executing exec_cmd / browser_interact.
+	if review.RequiresReview(toolName) {
+		if blockErr := r.enforceToolReview(ctx, tc, actionID, toolName, argsJSON); blockErr != nil {
+			status := domain.InvocationFailed
+			if errors.Is(blockErr, context.Canceled) {
+				status = domain.InvocationCancelled
+			}
+			// Never persist raw tool arguments on blocked/unexecuted calls; retain only SHA-256 binding.
+			blockedArgs, _ := json.Marshal(map[string]any{
+				"redacted":    true,
+				"args_sha256": review.HashArgs(argsJSON),
+			})
+			inv := domain.ToolInvocation{
+				ActionID: actionID,
+				TaskID:   tc.TaskID,
+				RunID:    tc.RunID,
+				StepID:   tc.StepID,
+				ToolName: toolName,
+				ArgsJSON: string(blockedArgs),
+				Status:   status,
+				Error:    blockErr.Error(),
+			}
+			if r.store != nil {
+				if recorded, rerr := r.store.RecordBlockedInvocation(context.Background(), inv, status, blockErr.Error()); rerr == nil {
+					inv = recorded
+				}
+			}
+			return inv, ToolResult{}, blockErr
+		}
+	}
+
 	inv, existing, err := r.store.RecordInvocationIntent(ctx, domain.ToolInvocation{
-		ActionID:  actionID,
-		TaskID:    tc.TaskID,
-		RunID:     tc.RunID,
-		StepID:    tc.StepID,
-		ToolName:  toolName,
-		ArgsJSON:  argsJSON,
+		ActionID: actionID,
+		TaskID:   tc.TaskID,
+		RunID:    tc.RunID,
+		StepID:   tc.StepID,
+		ToolName: toolName,
+		ArgsJSON: argsJSON,
 	})
 	if err != nil {
 		return domain.ToolInvocation{}, ToolResult{}, err
@@ -182,6 +281,180 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 	inv.ResultJSON = string(rawRes)
 	inv.ArtifactIDs = res.ArtifactIDs
 	return inv, res, nil
+}
+
+func (r *Runner) enforceToolReview(ctx context.Context, tc ToolContext, actionID, toolName, argsJSON string) error {
+	r.reviewMu.RLock()
+	mode := r.reviewMode
+	modeErr := r.reviewModeErr
+	reviewer := r.reviewer
+	approvals := r.approvals
+	r.reviewMu.RUnlock()
+
+	argsHash := review.HashArgs(argsJSON)
+
+	if modeErr != nil {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, mode, "error", nil, "invalid NEW_AGENT_TOOL_REVIEW_MODE", "", "", time.Now().UTC())
+		return fmt.Errorf("tool %s blocked (fail-closed): invalid NEW_AGENT_TOOL_REVIEW_MODE configuration (admin action required)", toolName)
+	}
+
+	if mode == review.ModeFullAccess {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeFullAccess, "bypass", nil, "explicit operator full_access bypass enabled", "", "", time.Now().UTC())
+		return nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if reviewer == nil {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "reviewer admin configuration missing", "", "", time.Now().UTC())
+		return fmt.Errorf("tool %s blocked (fail-closed): reviewer admin configuration required (set NEW_AGENT_REVIEW_API_KEY and NEW_AGENT_REVIEW_MODEL, or opt into NEW_AGENT_TOOL_REVIEW_MODE=full_access)", toolName)
+	}
+
+	if utf8.RuneCountInString(argsJSON) > review.MaxReviewArgsRunes || utf8.RuneCountInString(review.RedactSecrets(argsJSON)) > review.MaxReviewArgsRunes {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, review.ErrArgsTooLarge.Error(), "", "", time.Now().UTC())
+		return fmt.Errorf("tool %s blocked (fail-closed): %s", toolName, review.ErrArgsTooLarge.Error())
+	}
+
+	decision, err := reviewer.Review(ctx, review.ReviewRequest{
+		TaskTitle:       tc.TaskTitle,
+		TaskGoal:        tc.TaskGoal,
+		TaskConstraints: tc.TaskConstraints,
+		ToolName:        toolName,
+		ArgsJSON:        argsJSON,
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "cancelled", nil, "review cancelled", "", "", time.Now().UTC())
+			return context.Canceled
+		}
+		if errors.Is(err, review.ErrConfigMissing) {
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "reviewer admin configuration missing", "", "", time.Now().UTC())
+			return fmt.Errorf("tool %s blocked (fail-closed): reviewer admin configuration required (set NEW_AGENT_REVIEW_API_KEY and NEW_AGENT_REVIEW_MODEL, or opt into NEW_AGENT_TOOL_REVIEW_MODE=full_access)", toolName)
+		}
+		if errors.Is(err, review.ErrArgsTooLarge) {
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, review.ErrArgsTooLarge.Error(), "", "", time.Now().UTC())
+			return fmt.Errorf("tool %s blocked (fail-closed): %s", toolName, review.ErrArgsTooLarge.Error())
+		}
+		category := "reviewer error"
+		switch {
+		case errors.Is(err, review.ErrRefusal):
+			category = "reviewer refused evaluation"
+		case errors.Is(err, review.ErrInvalidResponse):
+			category = "invalid structured review response"
+		case errors.Is(err, review.ErrProviderError):
+			category = "reviewer API error or timeout"
+		}
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, category, "", "", time.Now().UTC())
+		return fmt.Errorf("tool %s blocked (fail-closed): %s; manual user action or retry needed", toolName, category)
+	}
+
+	cleanReason := capReasonRunes(review.RedactSecrets(strings.TrimSpace(decision.Reason)), review.MaxReasonRunes)
+	if decision.RiskScore < 0 || decision.RiskScore > 100 || cleanReason == "" {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "invalid risk score or empty reason", decision.Model, "", time.Now().UTC())
+		return fmt.Errorf("tool %s blocked (fail-closed): invalid structured review response; manual user action or retry needed", toolName)
+	}
+
+	reviewedAt := decision.ReviewedAt
+	if reviewedAt.IsZero() {
+		reviewedAt = time.Now().UTC()
+	}
+	score := decision.RiskScore
+
+	if score <= review.AutoAllowMaxRiskScore {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "allow", &score, cleanReason, decision.Model, "", reviewedAt)
+		return nil
+	}
+
+	r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "approval_required", &score, cleanReason, decision.Model, "", reviewedAt)
+	if approvals == nil {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", &score, "approval service not configured", decision.Model, "", time.Now().UTC())
+		return fmt.Errorf("tool %s requires user approval (risk score estimate %d/100), but approval service is not configured (fail-closed)", toolName, score)
+	}
+
+	safeSummary, summaryTruncated := review.FormatSafeArgsSummary(toolName, argsJSON)
+	if summaryTruncated {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", &score, "approval preview exceeded display limit and was truncated (fail-closed)", decision.Model, "", time.Now().UTC())
+		return fmt.Errorf("tool %s blocked (fail-closed): approval preview exceeded display limit and was truncated; cannot authorize incomplete operation", toolName)
+	}
+
+	approval, approved, aerr := approvals.RequestAndWait(ctx, ApprovalRequest{
+		SessionID:    tc.SessionID,
+		TaskID:       tc.TaskID,
+		RunID:        tc.RunID,
+		StepID:       tc.StepID,
+		ActionID:     actionID,
+		ToolName:     toolName,
+		ArgsSHA256:   argsHash,
+		ArgsSummary:  safeSummary,
+		TaskTitle:    review.FormatSafeTaskTitle(tc.TaskTitle),
+		RiskScore:    score,
+		ReviewReason: cleanReason,
+		ReviewModel:  decision.Model,
+	})
+	if aerr != nil {
+		if errors.Is(aerr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "cancelled", &score, "approval cancelled", decision.Model, approval.ID, time.Now().UTC())
+			return context.Canceled
+		}
+		if errors.Is(aerr, ErrApprovalRejected) {
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "rejected", &score, "rejected by user", decision.Model, approval.ID, time.Now().UTC())
+			return fmt.Errorf("tool %s rejected by user (approval_id=%s, risk score estimate=%d/100)", toolName, approval.ID, score)
+		}
+		if errors.Is(aerr, ErrApprovalTimeout) || errors.Is(aerr, store.ErrApprovalExpired) {
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "expired", &score, "user approval timed out (default deny)", decision.Model, approval.ID, time.Now().UTC())
+			return fmt.Errorf("tool %s denied: user approval timed out after 5 minutes (default deny; approval_id=%s, risk score estimate=%d/100)", toolName, approval.ID, score)
+		}
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", &score, "approval verification failed", decision.Model, approval.ID, time.Now().UTC())
+		return fmt.Errorf("tool %s blocked (fail-closed): user approval verification failed", toolName)
+	}
+	if !approved {
+		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "rejected", &score, "not approved by user", decision.Model, approval.ID, time.Now().UTC())
+		return fmt.Errorf("tool %s not approved by user (approval_id=%s)", toolName, approval.ID)
+	}
+
+	r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "approved", &score, cleanReason, decision.Model, approval.ID, time.Now().UTC())
+	return nil
+}
+
+func (r *Runner) recordReviewEvent(
+	tc ToolContext,
+	actionID, toolName, argsHash, mode, outcome string,
+	riskScore *int,
+	reason, model, approvalID string,
+	reviewedAt time.Time,
+) {
+	if r.store == nil {
+		return
+	}
+	payload := map[string]any{
+		"action_id":   actionID,
+		"tool_name":   toolName,
+		"args_sha256": argsHash,
+		"mode":        mode,
+		"outcome":     outcome,
+		"reason":      capReasonRunes(review.RedactSecrets(strings.TrimSpace(reason)), review.MaxReasonRunes),
+		"reviewed_at": reviewedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if riskScore != nil {
+		payload["risk_score"] = *riskScore
+	}
+	if model != "" {
+		payload["model"] = model
+	}
+	if approvalID != "" {
+		payload["approval_id"] = approvalID
+	}
+	_, _ = r.store.RecordEvent(context.Background(), tc.SessionID, tc.TaskID, tc.RunID, "tool.review", payload)
+}
+
+func capReasonRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
 }
 
 func resolveSafePath(ws, rel string) (string, error) {

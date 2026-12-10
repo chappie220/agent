@@ -1,6 +1,6 @@
 # Project Checkpoint — new-agent
 
-Updated: 2026-12-10 (M3 code + CI-resolved go.mod/go.sum committed as 20253245472abba4f661eb1c30b3c9b6f97e51b5; full GitHub Actions run 48451612263 passed including web typecheck/build, go vet, race tests, local-httptest Chrome test and ARM64 binaries; no local build/test/browser runs)  
+Updated: 2026-12-10 (M4 tool execution review & human approval vertical slice implemented in working tree; NOT compiled/tested locally per user override; pending remote GitHub Actions CI and live OpenAI API credential validation; M3 committed as 20253245472abba4f661eb1c30b3c9b6f97e51b5 with Actions run 48451612263 passing)  
 Host: Alpine Linux v3.24.4 (`aarch64`, `6.18.64-0-rpi`, 1984 MiB RAM, ~496 MiB exec ceiling)  
 Toolchains present on host (not invoked for compilation/tests/browser per user override): `go1.26.11 linux/arm64`, `node v24.22.3`, `npm 11.12.1`, `sqlite3 3.53.4`, `chromium 158.0.8127.36`
 
@@ -17,6 +17,56 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - [x] **M2**: Parent-child subtask lifecycle, persistent cron scheduler, recovery/event/cancel boundaries & deterministic tests (**passed remote CI on commit `e249a704cc6287330bfce7c253902e5f0da30a2f`, run `48447559648`; no local build/test**).
 - [x] **M3 software vertical slice** *(final code + dependency lockfiles verified on commit 20253245472abba4f661eb1c30b3c9b6f97e51b5, full Actions run 48451612263 passed. First run 48450457163 caught a chromedp API mismatch, fixed before passing runs 48450744822 and 48451612263. V1 NOT complete: live targets/deployment and browser egress hardening remain)*:
   - Implemented in this turn: Persona CRUD/active uniqueness/import-export, SQLite Memory CRUD/bounded Chinese search/correction/soft-delete, Progressive Skills metadata/on-demand body/versioning/failure counter/rollback/dir-sync, official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk v1.8.0`) stdio client + deterministic MCP fixture, `chromedp` (`github.com/chromedp/chromedp v0.24.1`) SSRF-guarded browser tool + CI headless Chrome test, Web UI panels, and Alpine OpenRC / Debian ARM64 systemd / WAL backup-restore deployment docs.
+- [ ] **M4 tool execution review & approval gate** *(code, tests, UI, and docs implemented in working tree; NOT compiled or executed locally; pending remote GitHub Actions CI verification and live OpenAI Responses API credential validation; V1 remains INCOMPLETE)*:
+  - Mandatory central gate inside `tools.Runner.Run` for `exec_cmd` and `browser_interact` only (preserving M1-M3 behavior and `ActionID` idempotency).
+  - Direct OpenAI Responses API (`https://api.openai.com/v1/responses`, `store: false`, `tools: []`, strict JSON schema `risk_score` integer `0..100` + bounded `reason`, env-only key/model, fail-closed on any config/API/timeout/refusal/schema error).
+  - Risk threshold semantics: `<= 60` auto-allows exact payload; `> 60` persists a pending approval bound to `(TaskID, ActionID, ToolName, SHA-256(argsJSON))` and waits up to 5 minutes (default deny on timeout/cancel/restart; single-use approval executes exact payload once without a second review; no replay or mutated args).
+  - Explicit operator opt-in bypass mode `NEW_AGENT_TOOL_REVIEW_MODE=full_access` (default `review`), audited via `tool.review` events without logging raw args or secrets.
+
+## Exact Files Changed in M4 Slice (2026-12-10, Pending Remote CI)
+
+### Added
+- `internal/review/review.go`: Fixed-endpoint OpenAI Responses API reviewer (`https://api.openai.com/v1/responses`) with redirect rejection (`http.ErrUseLastResponse`), `16 Ki` rune fail-closed args limit (`ErrArgsTooLarge`), strict JSON schema parsing (`risk_score` integer `0..100`, non-empty bounded `reason`), `store: false`, `tools: []`, untrusted-data framing, secret redaction (`RedactSecrets`, `FormatSafeTaskTitle`), schema-agnostic complete redacted preview (`FormatSafeArgsSummary` with `16 Ki` rune cap + truncation flag), mode validation (`NormalizeMode`), and test-only endpoint helper (`NewOpenAIReviewerForTest`).
+- `internal/store/approvals.go`: SQLite CRUD and atomic state transitions for `tool_approvals` (`CreateToolApproval`, `GetToolApproval`, `ListToolApprovals`, `DecideToolApproval`, `ExpireToolApproval`, `CancelToolApproval`, `ConsumeToolApproval` with strict `(id, task_id, action_id, tool_name, args_sha256)` binding, single-use consumption, exact `now >= expires_at` expiry check, plus `cancelPendingApprovalsOnStartupTx`).
+- `internal/tools/approval.go`: `ApprovalService` interface and `StoreApprovalService` coordinating persisted approvals, 5-minute default-deny timer, request-context cancellation, immediate wake-on-decision, and atomic single-use consumption.
+- `internal/api/m4_handlers.go`: Authenticated HTTP handlers for `GET /api/approvals`, `GET /api/approvals/{id}`, `POST /api/approvals/{id}/approve`, and `POST /api/approvals/{id}/reject`.
+- Tests (code only; NOT executed locally): `internal/review/review_test.go`, `internal/tools/m4_review_test.go`, `internal/api/m4_api_test.go`.
+
+### Edited
+- `internal/config/config.go`: Added `ToolReviewMode` (`NEW_AGENT_TOOL_REVIEW_MODE`, default `review`), `ReviewAPIKey` (`NEW_AGENT_REVIEW_API_KEY`, fallback `OPENAI_API_KEY`), and `ReviewModel` (`NEW_AGENT_REVIEW_MODEL`).
+- `internal/domain/models.go`: Added `ToolApprovalStatus`, `ToolApproval`, and non-secret `ToolReviewStatus`.
+- `internal/store/migrations.go`: Added migration v5 (`m4_tool_approvals`).
+- `internal/store/store.go`: Added `ErrApprovalExpired`, `FindBlockingInvocation`, `RecordBlockedInvocation`, and startup cancellation of stale pending/unconsumed approvals inside `ReconcileOnStartup`.
+- `internal/tools/tools.go`: Added `TaskTitle`, `TaskGoal`, `TaskConstraints` to `ToolContext`; enforced central M4 review & approval gate inside `Runner.Run` for `exec_cmd` and `browser_interact` after `ActionID` idempotency check and before side effects; failed closed on `> 16 Ki` rune args or truncated approval previews; redacted `TaskTitle` before storing/broadcasting approvals; stored only redacted SHA-256 stub in `tool_invocations.args_json` on blocked calls; emitted redacted `tool.review` audit events.
+- `internal/runtime/runtime.go`: Wired default `OpenAIReviewer` and `StoreApprovalService` into `tools.Runner`, passed task title/goal/constraints into `ToolContext`, and exposed public non-secret `ToolReviewStatus` and approval management/test helpers.
+- `cmd/new-agent/main.go`: Logged non-secret tool review mode status and warning when `full_access` bypass is active.
+- `internal/api/server.go`: Registered `/api/approvals*` authenticated routes, extended `GET /api/snapshot` with `pending_approvals` and non-secret `tool_review`, extended `GET /api/tasks/{id}` with `approvals`, and mapped `store.ErrApprovalExpired` to HTTP 409 `approval_expired`.
+- `internal/browser/browser_test.go`: Injected low-risk test reviewer in `TestBrowserRealHeadlessNavigateClickScreenshot` so CI headless Chrome verification exercises the gate without live OpenAI credentials.
+- `web/src/types.ts`, `web/src/api.ts`, `web/src/App.tsx`, `web/src/styles.css`: Added pending approval banner with 5-minute countdown and Approve Once / Reject controls, SSE listeners for `tool.review` and `tool.approval.*`, task inspector approval history, and read-only Tool Review status/disclosure card in Settings.
+- `deploy/systemd/new-agent.env.example`, `deploy/openrc/new-agent.confd`, `docs/deployment.md`: Documented M4 env vars, fixed OpenAI endpoint, `<=60` vs `>60` threshold, 5-minute default-deny approval flow, dangerous `full_access` bypass warning, OpenAI data-disclosure notice, and non-sandbox/estimate disclaimer.
+
+## M4 Tests Added (Code Only — Not Executed Locally; Pending Remote CI)
+
+- `internal/review`:
+  - `TestOpenAIReviewerRequestShapeRedactionAndValidScores`
+  - `TestOpenAIReviewerFailClosedCases` (missing key/model, HTTP 401/500, incomplete status, refusal, tool-call output, malformed JSON/prose, unknown fields, float score `60.5`, `-1`, `101`, empty reason, no upstream secret leak)
+  - `TestOpenAIReviewerTimeoutAndCanceledContext`
+  - `TestNormalizeModeAndSecretsRedaction`
+  - `TestOpenAIReviewerRejectsRedirectsWithoutReachingTarget` (proves 3xx fails closed and redirect target is never reached)
+  - `TestOpenAIReviewerOversizedArgsFailClosed` (`> 16 Ki` runes fails closed with `ErrArgsTooLarge` before calling OpenAI)
+  - `TestFormatSafeArgsSummaryCompletenessRedactionAndTruncation` (all `browser_interact` and `exec_cmd` fields including typed text and extra keys, redaction, `> 16 Ki` rune truncation warning, and `FormatSafeTaskTitle`)
+- `internal/tools`:
+  - `TestM4Threshold60AutoAllowsAndPassesTaskContext` (score `60` auto-allow for both `exec_cmd` and `browser_interact`, task context delivery, `ActionID` idempotency on replay)
+  - `TestM4UnaffectedToolProceedsWithoutReview` (`file_write` proceeds without reviewer)
+  - `TestM4Score61AsksUserAndApproveExecutesOnceWithoutSecondReview` (exact boundary `61`, single-use approve, no second model review, replay approve/consume rejected)
+  - `TestM4Score61RejectTimeoutAndCancelNeverExecute` (reject, timeout default deny, exact `now == expires_at` 5-minute equality check on both decide and consume, context cancel)
+  - `TestM4OperationBindingNoMutatedArgsAndStartupReconcileCancelsStaleApprovals` (mutated args / wrong actionID / wrong taskID / wrong toolName rejected; `ReconcileOnStartup` cancels stale pending & unconsumed approved rows)
+  - `TestM4FailClosedOnReviewerErrorAndExplicitFullAccessBypass` (missing reviewer, API error, invalid score, invalid mode fail closed; explicit `full_access` skips review & approval)
+  - `TestM4OversizedArgsAndTruncatedApprovalPreviewFailClosed` (`> 16 Ki` rune raw args and `> 16 Ki` rune expanded approval preview fail closed without auto-allow or pending approval)
+  - `TestM4BlockedCallOmitsRawSecretsAndRedactsApprovalTaskTitle` (blocked calls omit raw args/secrets from `tool_invocations` and events while retaining `args_sha256`; approval `TaskTitle` and `ArgsSummary` redact secrets)
+- `internal/api`:
+  - `TestAPIToolApprovalFlowSecretRedactionAndReplayProtection` (auth check, snapshot non-secret `tool_review`, pending approval -> approve -> execution -> completion -> 409 replay -> `tool.review` audit event redaction)
+  - `TestAPIToolApprovalRejectEndpoint` (authenticated reject flow marks invocation failed and approval rejected; blocked raw command secret absent from `/api/tasks/{id}`, `/api/approvals`, and `tool.*` events; approval `task_title` redacted)
 
 ## Exact Files Changed in M3 Slice (2026-12-10)
 
@@ -85,14 +135,16 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 
 ## Explicit Unverified / Blocked Real-Target Items (V1 NOT Complete)
 
-1. **Live LLM Provider**: No real `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` configured or validated against a live model endpoint; only deterministic mock/fixture providers are tested in CI.
-2. **Real User MCP Servers**: Real user MCP servers are **not authorized or configured**. `internal/mcp/fixture.go` (`cmd/mcp-fixture`) is strictly a deterministic local protocol test fixture, **not** a third-party production integration.
-3. **Real External Browser Targets**: CI validates real headless Chrome only against a local `httptest` interactive page via test-only origin injection; live external public websites have not been tested.
-4. **Real Hardware & Service Deployment**: Alpine OpenRC (`deploy/openrc/*`), Debian ARM64 systemd (`deploy/systemd/*`), logrotate, WAL backup/restore (`deploy/scripts/backup-restore.sh`), Raspberry Pi 5 runtime execution, and ARM64 memory/latency benchmarks have **not** been tested on physical hardware.
-5. **Browser network boundary**: Current SSRF checks validate the initial and final page URLs, but do not enforce a network-level policy for all subresource requests and DNS rebinding between validation and Chromium resolution. Do not treat this as a hardened browser sandbox for untrusted production browsing; add and CI-verify an egress-filtering proxy/isolation boundary before enabling that use.
+1. **Live LLM Provider & Live OpenAI Reviewer**: No real `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` / `NEW_AGENT_REVIEW_API_KEY` configured or validated against live endpoints (including `https://api.openai.com/v1/responses` for M4 review); only deterministic mock/fixture providers and fake HTTP test servers are tested in CI.
+2. **M4 Remote CI Execution Pending**: M4 code, tests, and Web UI changes were statically authored without local compile/test execution per user override; remote GitHub Actions CI (`web-build`, `go vet`, `go test -race ./...`, headless Chrome test, ARM64 build) has not yet been run on the M4 diff.
+3. **Real User MCP Servers**: Real user MCP servers are **not authorized or configured**. `internal/mcp/fixture.go` (`cmd/mcp-fixture`) is strictly a deterministic local protocol test fixture, **not** a third-party production integration.
+4. **Real External Browser Targets**: CI validates real headless Chrome only against a local `httptest` interactive page via test-only origin injection; live external public websites have not been tested.
+5. **Real Hardware & Service Deployment**: Alpine OpenRC (`deploy/openrc/*`), Debian ARM64 systemd (`deploy/systemd/*`), logrotate, WAL backup/restore (`deploy/scripts/backup-restore.sh`), Raspberry Pi 5 runtime execution, and ARM64 memory/latency benchmarks have **not** been tested on physical hardware.
+6. **Browser network boundary**: Current SSRF checks validate the initial and final page URLs, but do not enforce a network-level policy for all subresource requests and DNS rebinding between validation and Chromium resolution. Do not treat this as a hardened browser sandbox for untrusted production browsing; add and CI-verify an egress-filtering proxy/isolation boundary before enabling that use.
 
 ## Next Step
 
-1. Harden the browser's actual outbound network path against subresource SSRF and DNS rebinding, with tests in GitHub Actions only.
-2. Validate live provider credentials and explicitly configured user MCP services only when available/authorized.
-3. Validate Raspberry Pi 5 / Debian ARM64 service deployment, backup/restore, and resource/performance baselines on real target hardware. Until then M3's code slice is CI-verified, but V1 remains incomplete.
+1. Publish M4 diff and run GitHub Actions CI (`web-build`, `go vet`, `go test -race ./...`, headless Chrome test, ARM64 build) via parent workflow.
+2. Validate live OpenAI Responses API reviewer integration (`NEW_AGENT_REVIEW_API_KEY` + `NEW_AGENT_REVIEW_MODEL`) and live LLM provider credentials once authorized/available.
+3. Harden the browser's actual outbound network path against subresource SSRF and DNS rebinding, with tests in GitHub Actions only.
+4. Validate Raspberry Pi 5 / Debian ARM64 service deployment, backup/restore, and resource/performance baselines on real target hardware. V1 remains incomplete.

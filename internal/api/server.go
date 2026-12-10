@@ -127,6 +127,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/mcp/servers", s.requireAuth(s.handleListMCPServers))
 	s.mux.HandleFunc("POST /api/mcp/servers", s.requireAuth(s.handleUpsertMCPServer))
 	s.mux.HandleFunc("DELETE /api/mcp/servers/{name}", s.requireAuth(s.handleDeleteMCPServer))
+	s.mux.HandleFunc("GET /api/approvals", s.requireAuth(s.handleListApprovals))
+	s.mux.HandleFunc("GET /api/approvals/{id}", s.requireAuth(s.handleGetApproval))
+	s.mux.HandleFunc("POST /api/approvals/{id}/approve", s.requireAuth(s.handleApproveApproval))
+	s.mux.HandleFunc("POST /api/approvals/{id}/reject", s.requireAuth(s.handleRejectApproval))
 	s.mux.HandleFunc("GET /api/artifacts/{id}", s.requireAuth(s.handleGetArtifact))
 	s.mux.HandleFunc("GET /api/artifacts/{id}/content", s.requireAuth(s.handleGetArtifactContent))
 	s.mux.HandleFunc("GET /api/settings/provider", s.requireAuth(s.handleGetProvider))
@@ -259,6 +263,14 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	pendingApprovals, err := s.runtime.ListToolApprovals(ctx, store.ToolApprovalFilter{
+		Status: string(domain.ToolApprovalPending),
+		Limit:  50,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if sessions == nil {
 		sessions = []domain.Session{}
 	}
@@ -280,20 +292,25 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if skills == nil {
 		skills = []domain.SkillSummary{}
 	}
+	if pendingApprovals == nil {
+		pendingApprovals = []domain.ToolApproval{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app_name":       s.cfg.AppName,
-		"session_id":     sessionID,
-		"latest_seq":     latestSeq,
-		"sessions":       sessions,
-		"tasks":          tasks,
-		"messages":       messages,
-		"schedules":      schedules,
-		"active_persona": activePersona,
-		"personas":       personas,
-		"memories":       memories,
-		"skills":         skills,
-		"mcp_servers":    s.runtime.MCPStatuses(),
-		"provider":       provCfg,
+		"app_name":          s.cfg.AppName,
+		"session_id":        sessionID,
+		"latest_seq":        latestSeq,
+		"sessions":          sessions,
+		"tasks":             tasks,
+		"messages":          messages,
+		"schedules":         schedules,
+		"active_persona":    activePersona,
+		"personas":          personas,
+		"memories":          memories,
+		"skills":            skills,
+		"mcp_servers":       s.runtime.MCPStatuses(),
+		"provider":          provCfg,
+		"pending_approvals": pendingApprovals,
+		"tool_review":       s.runtime.ToolReviewStatus(),
 	})
 }
 
@@ -419,6 +436,14 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	approvals, err := s.runtime.ListToolApprovals(ctx, store.ToolApprovalFilter{
+		TaskID: id,
+		Limit:  50,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if runs == nil {
 		runs = []domain.Run{}
 	}
@@ -434,6 +459,9 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	if subtasks == nil {
 		subtasks = []domain.Task{}
 	}
+	if approvals == nil {
+		approvals = []domain.ToolApproval{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"task":        task,
 		"runs":        runs,
@@ -441,6 +469,7 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		"invocations": invocations,
 		"artifacts":   artifacts,
 		"subtasks":    subtasks,
+		"approvals":   approvals,
 	})
 }
 
@@ -900,6 +929,8 @@ func writeMappedError(w http.ResponseWriter, err error, fallbackStatus int) {
 		writeAPIError(w, http.StatusConflict, "revision_conflict", err.Error())
 	case errors.Is(err, store.ErrInvalidTransition):
 		writeAPIError(w, http.StatusConflict, "invalid_transition", err.Error())
+	case errors.Is(err, store.ErrApprovalExpired):
+		writeAPIError(w, http.StatusConflict, "approval_expired", err.Error())
 	default:
 		writeError(w, fallbackStatus, err.Error())
 	}

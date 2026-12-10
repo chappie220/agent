@@ -381,3 +381,35 @@ select {
   color: var(--muted);
   font-size: 0.84rem;
 }
+
+.approval-strip {
+  padding: 0.75rem 1rem 0;
+  max-width: 1440px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.approval-card {
+  border-color: var(--warn);
+}
+
+.approval-row {
+  padding: 0.75rem;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.approval-args {
+  margin: 0;
+  padding: 0.45rem 0.6rem;
+  border-radius: 6px;
+  background: #0b1220;
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 240px;
+}

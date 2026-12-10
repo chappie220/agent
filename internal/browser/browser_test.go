@@ -12,9 +12,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/new-agent/internal/review"
 	"github.com/local/new-agent/internal/store"
 	"github.com/local/new-agent/internal/tools"
 )
+
+type staticBrowserTestReviewer struct {
+	score  int
+	reason string
+}
+
+func (r staticBrowserTestReviewer) Review(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
+	return review.ReviewDecision{
+		RiskScore:  r.score,
+		Reason:     r.reason,
+		Model:      "test-reviewer",
+		ReviewedAt: time.Now().UTC(),
+	}, nil
+}
 
 func TestBrowserSSRFValidation(t *testing.T) {
 	ctx := context.Background()
@@ -108,6 +123,10 @@ func TestBrowserRealHeadlessNavigateClickScreenshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new runner: %v", err)
 	}
+	tr.SetReviewer(staticBrowserTestReviewer{
+		score:  15,
+		reason: "CI local httptest browser verification matches task goal.",
+	})
 
 	bt := NewTool(Options{
 		ChromePath:     os.Getenv("NEW_AGENT_CHROME_PATH"),

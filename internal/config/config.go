@@ -24,6 +24,9 @@ type Config struct {
 	DefaultModel    string
 	DefaultAPIKey   string
 	DefaultProvider string
+	ToolReviewMode  string
+	ReviewAPIKey    string
+	ReviewModel     string
 }
 
 func Load() Config {
@@ -31,6 +34,10 @@ func Load() Config {
 	wsDir := envOr("NEW_AGENT_WORKSPACE_DIR", "./workspace")
 	absData, _ := filepath.Abs(dataDir)
 	absWs, _ := filepath.Abs(wsDir)
+	reviewAPIKey := os.Getenv("NEW_AGENT_REVIEW_API_KEY")
+	if reviewAPIKey == "" {
+		reviewAPIKey = os.Getenv("OPENAI_API_KEY")
+	}
 	return Config{
 		AppName:         envOr("NEW_AGENT_NAME", "new-agent"),
 		ListenAddr:      envOr("NEW_AGENT_ADDR", "127.0.0.1:8080"),
@@ -49,6 +56,9 @@ func Load() Config {
 		DefaultBaseURL:  envOr("NEW_AGENT_BASE_URL", "https://api.openai.com/v1"),
 		DefaultModel:    envOr("NEW_AGENT_MODEL", "gpt-4o-mini"),
 		DefaultAPIKey:   os.Getenv("NEW_AGENT_API_KEY"),
+		ToolReviewMode:  envOr("NEW_AGENT_TOOL_REVIEW_MODE", "review"),
+		ReviewAPIKey:    reviewAPIKey,
+		ReviewModel:     os.Getenv("NEW_AGENT_REVIEW_MODEL"),
 	}
 }
 

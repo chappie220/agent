@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
+  approveToolApproval,
   artifactContentUrl,
   controlTask,
   createSchedule,
@@ -12,6 +13,7 @@ import {
   logout,
   makeIdempotencyKey,
   pairDevice,
+  rejectToolApproval,
   updateProvider,
   updateSchedule,
 } from './api';
@@ -26,6 +28,8 @@ import type {
   SkillSummary,
   Task,
   TaskDetailResponse,
+  ToolApproval,
+  ToolReviewStatus,
 } from './types';
 import { PersonaPanel } from './PersonaPanel';
 import { MemoriesPanel } from './MemoriesPanel';
@@ -54,6 +58,10 @@ export function App() {
   const [activePersona, setActivePersona] = useState<AgentPersona | null>(null);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<ToolApproval[]>([]);
+  const [toolReview, setToolReview] = useState<ToolReviewStatus | null>(null);
+  const [approvalBusyId, setApprovalBusyId] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
   const selectedTaskIdRef = useRef<string>('');
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
@@ -116,6 +124,8 @@ export function App() {
       setActivePersona(snap.active_persona ?? null);
       setMemories(snap.memories ?? []);
       setSkills(snap.skills ?? []);
+      setPendingApprovals(snap.pending_approvals ?? []);
+      setToolReview(snap.tool_review ?? null);
       setProvider(snap.provider);
       setProvBaseUrl((prev) => (prev === '' ? snap.provider.base_url : prev));
       setProvModel((prev) => (prev === '' ? snap.provider.model : prev));
@@ -163,6 +173,17 @@ export function App() {
     }
     void refreshTaskDetail(selectedTaskId);
   }, [authenticated, selectedTaskId, refreshTaskDetail]);
+
+  useEffect(() => {
+    if (!authenticated || pendingApprovals.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [authenticated, pendingApprovals.length]);
 
   // Live SSE subscription with reconnect & snapshot sync
   useEffect(() => {
@@ -241,6 +262,12 @@ export function App() {
         'skill.synced',
         'mcp.tool_called',
         'browser.interacted',
+        'tool.review',
+        'tool.approval.requested',
+        'tool.approval.decided',
+        'tool.approval.expired',
+        'tool.approval.cancelled',
+        'tool.approval.consumed',
       ];
       for (const et of eventTypes) {
         es.addEventListener(et, handleEvent);
@@ -399,6 +426,32 @@ export function App() {
     }
   };
 
+  const handleApprovalDecision = async (approvalId: string, approve: boolean) => {
+    if (approvalBusyId) return;
+    setApprovalBusyId(approvalId);
+    setBannerError('');
+    try {
+      if (approve) {
+        await approveToolApproval(approvalId);
+      } else {
+        await rejectToolApproval(approvalId);
+      }
+      await refreshSnapshot();
+      const curTaskId = selectedTaskIdRef.current;
+      if (curTaskId) {
+        await refreshTaskDetail(curTaskId);
+      }
+    } catch (err) {
+      setBannerError(
+        err instanceof Error
+          ? err.message
+          : `Failed to ${approve ? 'approve' : 'reject'} tool action`,
+      );
+    } finally {
+      setApprovalBusyId('');
+    }
+  };
+
   const handleLogout = async () => {
     await logout();
     setAuthenticated(false);
@@ -409,6 +462,8 @@ export function App() {
     setActivePersona(null);
     setMemories([]);
     setSkills([]);
+    setPendingApprovals([]);
+    setToolReview(null);
     setTaskDetail(null);
   };
 
@@ -468,6 +523,19 @@ export function App() {
               Persona: {activePersona.name}
             </span>
           )}
+          {toolReview?.bypass && (
+            <span
+              className="status-pill warn"
+              title="Explicit NEW_AGENT_TOOL_REVIEW_MODE=full_access bypass enabled"
+            >
+              Review: full_access bypass
+            </span>
+          )}
+          {pendingApprovals.length > 0 && (
+            <span className="status-pill warn">
+              Approvals: {pendingApprovals.length} pending
+            </span>
+          )}
         </div>
         <div className="nav-actions">
           <button
@@ -522,6 +590,70 @@ export function App() {
         <div style={{ padding: '0.75rem 1rem 0' }}>
           <div className="error-banner">{bannerError}</div>
         </div>
+      )}
+
+      {pendingApprovals.length > 0 && (
+        <section className="approval-strip">
+          <div className="card approval-card">
+            <div className="task-head">
+              <h2>Pending Tool Approvals ({pendingApprovals.length})</h2>
+              <span className="muted">
+                Risk score &gt; 60 requires human confirmation within 5 minutes (default deny)
+              </span>
+            </div>
+            <div className="task-list">
+              {pendingApprovals.map((apr) => {
+                const expMs = Date.parse(apr.expires_at);
+                const remainSec = Number.isFinite(expMs)
+                  ? Math.max(0, Math.ceil((expMs - nowMs) / 1000))
+                  : 0;
+                const mins = Math.floor(remainSec / 60);
+                const secs = remainSec % 60;
+                const countdown = `${mins}:${secs.toString().padStart(2, '0')}`;
+                return (
+                  <div key={apr.id} className="approval-row">
+                    <div className="task-head">
+                      <span>
+                        <strong className="mono">{apr.tool_name}</strong> ·{' '}
+                        {apr.task_title || apr.task_id}
+                      </span>
+                      <span className="badge waiting">
+                        Risk estimate: {apr.risk_score}/100 · {countdown} left
+                      </span>
+                    </div>
+                    <div className="muted">
+                      Model estimate (not a guarantee): {apr.review_reason}
+                    </div>
+                    <pre className="mono approval-args">{apr.args_summary}</pre>
+                    <div className="muted mono">
+                      id={apr.id} · action={apr.action_id} · sha256={apr.args_sha256.slice(0, 12)}
+                    </div>
+                    <div className="row">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={approvalBusyId === apr.id}
+                        onClick={() => void handleApprovalDecision(apr.id, true)}
+                      >
+                        {approvalBusyId === apr.id
+                          ? 'Submitting...'
+                          : 'Approve Once (Full Access for This Action)'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={approvalBusyId === apr.id}
+                        onClick={() => void handleApprovalDecision(apr.id, false)}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
       )}
 
       {view === 'persona' ? (
@@ -673,7 +805,7 @@ export function App() {
           </section>
         </main>
       ) : view === 'settings' ? (
-        <main className="settings-wrap">
+        <main className="settings-wrap" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
           <form className="card" onSubmit={handleSaveProvider}>
             <h2>Provider Configuration</h2>
             <p className="muted">
@@ -728,6 +860,62 @@ export function App() {
               </button>
             </div>
           </form>
+
+          <section className="card">
+            <h2>Tool Execution Review (exec_cmd &amp; browser_interact)</h2>
+            <div className="row">
+              <span
+                className={`status-pill ${
+                  toolReview?.bypass
+                    ? 'warn'
+                    : toolReview?.configured && !toolReview?.error
+                      ? 'live'
+                      : 'warn'
+                }`}
+              >
+                Mode: {toolReview?.mode ?? 'review'}
+              </span>
+              {!toolReview?.bypass && (
+                <span className={`status-pill ${toolReview?.configured ? 'live' : 'warn'}`}>
+                  {toolReview?.configured
+                    ? `Configured (${toolReview.model || 'env model'})`
+                    : 'Admin env config required (fail-closed)'}
+                </span>
+              )}
+            </div>
+            {toolReview?.error && <div className="error-banner">{toolReview.error}</div>}
+            {toolReview?.bypass ? (
+              <div className="error-banner">
+                <strong>Warning:</strong> Explicit{' '}
+                <span className="mono">NEW_AGENT_TOOL_REVIEW_MODE=full_access</span> bypass is
+                active. Shell and browser operations skip OpenAI risk review and user approval
+                prompts. Existing timeouts, output caps, and browser SSRF checks remain active.
+              </div>
+            ) : (
+              <div className="notice-box">
+                Fixed OpenAI endpoint:{' '}
+                <span className="mono">
+                  {toolReview?.endpoint ?? 'https://api.openai.com/v1/responses'}
+                </span>
+                . Credentials are read strictly from server environment variables (
+                <span className="mono">NEW_AGENT_REVIEW_API_KEY</span> /{' '}
+                <span className="mono">OPENAI_API_KEY</span> and{' '}
+                <span className="mono">NEW_AGENT_REVIEW_MODEL</span>) and never exposed here.
+              </div>
+            )}
+            <p className="muted">
+              Risk score (0–100) is an uncalibrated model estimate, not a security sandbox or
+              guarantee. Operations scored &le; 60 execute automatically; operations scored &gt; 60
+              prompt for single-use human approval with a 5-minute default-deny timeout. Any
+              reviewer error fails closed.
+            </p>
+            <p className="muted">
+              <strong>Data disclosure:</strong> In review mode, bounded task title/goal/constraints
+              and redacted tool arguments for <span className="mono">exec_cmd</span> and{' '}
+              <span className="mono">browser_interact</span> are sent to OpenAI for review. Avoid
+              placing secrets in commands or URLs.
+            </p>
+          </section>
         </main>
       ) : (
         <main className="main-grid">
@@ -957,6 +1145,57 @@ export function App() {
                             {st.id} · {st.next_step || st.goal}
                           </div>
                         </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {taskDetail && taskDetail.approvals && taskDetail.approvals.length > 0 && (
+                  <>
+                    <h3>Tool Approvals ({taskDetail.approvals.length})</h3>
+                    <div className="step-list">
+                      {taskDetail.approvals.map((apr) => (
+                        <div key={apr.id} className="step-row">
+                          <div className="task-head">
+                            <span>
+                              <strong className="mono">{apr.tool_name}</strong> · risk estimate{' '}
+                              {apr.risk_score}/100
+                            </span>
+                            <span
+                              className={`badge ${
+                                apr.status === 'consumed' || apr.status === 'approved'
+                                  ? 'completed'
+                                  : apr.status === 'pending'
+                                    ? 'waiting'
+                                    : 'failed'
+                              }`}
+                            >
+                              {apr.status}
+                            </span>
+                          </div>
+                          <div className="muted">{apr.review_reason}</div>
+                          <pre className="mono approval-args">{apr.args_summary}</pre>
+                          {apr.status === 'pending' && (
+                            <div className="row">
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={approvalBusyId === apr.id}
+                                onClick={() => void handleApprovalDecision(apr.id, true)}
+                              >
+                                Approve Once
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                disabled={approvalBusyId === apr.id}
+                                onClick={() => void handleApprovalDecision(apr.id, false)}
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       ))}
                     </div>
                   </>

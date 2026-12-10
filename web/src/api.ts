@@ -10,6 +10,8 @@ import type {
   SnapshotResponse,
   Task,
   TaskDetailResponse,
+  ToolApproval,
+  ToolReviewStatus,
 } from './types';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -336,6 +338,47 @@ export function deleteSkill(name: string): Promise<{ deleted: boolean; name: str
   return request<{ deleted: boolean; name: string }>(`/api/skills/${encodeURIComponent(name)}`, {
     method: 'DELETE',
   });
+}
+
+// --- Tool Approvals ---
+
+export function listApprovals(params?: {
+  status?: string;
+  task_id?: string;
+}): Promise<{ approvals: ToolApproval[]; tool_review: ToolReviewStatus }> {
+  const sp = new URLSearchParams();
+  if (params?.status) sp.set('status', params.status);
+  if (params?.task_id) sp.set('task_id', params.task_id);
+  const qs = sp.toString();
+  return request<{ approvals: ToolApproval[]; tool_review: ToolReviewStatus }>(
+    `/api/approvals${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export function approveToolApproval(
+  approvalId: string,
+  note = '',
+): Promise<{ approval: ToolApproval }> {
+  return request<{ approval: ToolApproval }>(
+    `/api/approvals/${encodeURIComponent(approvalId)}/approve`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    },
+  );
+}
+
+export function rejectToolApproval(
+  approvalId: string,
+  note = '',
+): Promise<{ approval: ToolApproval }> {
+  return request<{ approval: ToolApproval }>(
+    `/api/approvals/${encodeURIComponent(approvalId)}/reject`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    },
+  );
 }
 
 export function artifactContentUrl(artifactId: string): string {

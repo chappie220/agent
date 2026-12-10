@@ -24,6 +24,7 @@ var (
 	ErrRevisionConflict  = errors.New("task revision conflict")
 	ErrInvalidInput      = errors.New("invalid input")
 	ErrInvalidTransition = errors.New("invalid state transition")
+	ErrApprovalExpired   = errors.New("tool approval expired")
 )
 
 type ControlResult struct {
@@ -1106,6 +1107,68 @@ func (s *Store) ListSteps(ctx context.Context, taskID string) ([]domain.Step, er
 	return out, rows.Err()
 }
 
+func (s *Store) FindBlockingInvocation(ctx context.Context, actionID string) (*domain.ToolInvocation, error) {
+	if strings.TrimSpace(actionID) == "" {
+		return nil, nil
+	}
+	var existing domain.ToolInvocation
+	var artRaw, cStr, uStr, stStr string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, action_id, attempt_id, task_id, run_id, step_id, tool_name, args_json, status, result_json, error, artifact_ids_json, reconcile_key, created_at, updated_at
+		FROM tool_invocations WHERE action_id = ? AND status IN ('succeeded', 'reconcile_pending', 'running')
+		ORDER BY created_at DESC LIMIT 1`, actionID,
+	).Scan(&existing.ID, &existing.ActionID, &existing.AttemptID, &existing.TaskID, &existing.RunID, &existing.StepID,
+		&existing.ToolName, &existing.ArgsJSON, &stStr, &existing.ResultJSON, &existing.Error, &artRaw, &existing.ReconcileKey, &cStr, &uStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	existing.Status = domain.InvocationStatus(stStr)
+	_ = json.Unmarshal([]byte(artRaw), &existing.ArtifactIDs)
+	existing.CreatedAt = parseTime(cStr)
+	existing.UpdatedAt = parseTime(uStr)
+	return &existing, nil
+}
+
+func (s *Store) RecordBlockedInvocation(ctx context.Context, inv domain.ToolInvocation, status domain.InvocationStatus, errMsg string) (domain.ToolInvocation, error) {
+	if status != domain.InvocationCancelled {
+		status = domain.InvocationFailed
+	}
+	now := time.Now().UTC()
+	if inv.ID == "" {
+		inv.ID = "inv_" + uuid.NewString()[:12]
+	}
+	if inv.AttemptID == "" {
+		inv.AttemptID = "att_" + uuid.NewString()[:10]
+	}
+	if inv.ActionID == "" {
+		inv.ActionID = "act_" + uuid.NewString()[:12]
+	}
+	inv.Status = status
+	inv.Error = errMsg
+	inv.CreatedAt = now
+	inv.UpdatedAt = now
+	if inv.TaskID == "" || inv.RunID == "" {
+		return inv, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	artJSON, _ := json.Marshal(inv.ArtifactIDs)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO tool_invocations(
+			id, action_id, attempt_id, task_id, run_id, step_id, tool_name, args_json, status, result_json, error, artifact_ids_json, reconcile_key, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)`,
+		inv.ID, inv.ActionID, inv.AttemptID, inv.TaskID, inv.RunID, inv.StepID, inv.ToolName, inv.ArgsJSON,
+		string(inv.Status), inv.Error, string(artJSON), inv.ReconcileKey, nowStr(now), nowStr(now),
+	)
+	if err != nil {
+		return inv, err
+	}
+	return inv, nil
+}
+
 func (s *Store) RecordInvocationIntent(ctx context.Context, inv domain.ToolInvocation) (domain.ToolInvocation, *domain.ToolInvocation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1430,6 +1493,14 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 		_ = tx.Rollback()
 		return nil, nil, err
 	}
+
+	// Cancel any pending or unconsumed approved tool approvals from before restart so no stale approval can execute.
+	approvalEvs, err := s.cancelPendingApprovalsOnStartupTx(ctx, tx, now)
+	if err != nil {
+		_ = tx.Rollback()
+		return nil, nil, err
+	}
+	pendingEvents = append(pendingEvents, approvalEvs...)
 
 	// Finalize any tasks caught mid-cancellation so they are never re-queued.
 	cancellingRows, err := tx.QueryContext(ctx, `SELECT `+taskCols+` FROM tasks WHERE status = 'cancelling'`)
