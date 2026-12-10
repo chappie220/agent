@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
@@ -26,7 +27,10 @@ import (
 	"github.com/local/new-agent/internal/store"
 )
 
-const MaxToolOutputBytes = 32 * 1024
+const (
+	MaxToolOutputBytes    = 32 * 1024
+	maxWorkspaceReadBytes = 10 << 20
+)
 
 type ToolContext struct {
 	SessionID       string
@@ -470,26 +474,218 @@ func capReasonRunes(s string, max int) string {
 	return string(r[:max]) + "..."
 }
 
-func resolveSafePath(ws, rel string) (string, error) {
-	if rel == "" {
-		return ws, nil
+func resolveWorkspaceRelPath(ws, rawPath string) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", fmt.Errorf("path %q must refer to a file inside workspace", rawPath)
 	}
-	clean := filepath.Clean(rel)
-	var target string
-	if filepath.IsAbs(clean) {
-		target = clean
-	} else {
-		target = filepath.Join(ws, clean)
-	}
-	absTarget, err := filepath.Abs(target)
+	absWs, err := filepath.Abs(ws)
 	if err != nil {
 		return "", err
 	}
-	relToWs, err := filepath.Rel(ws, absTarget)
-	if err != nil || relToWs == ".." || strings.HasPrefix(relToWs, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path %q escapes workspace %q", rel, ws)
+	clean := filepath.Clean(rawPath)
+	var relToWs string
+	if filepath.IsAbs(clean) {
+		relToWs, err = filepath.Rel(absWs, clean)
+		if err != nil || relToWs == ".." || strings.HasPrefix(relToWs, ".."+string(filepath.Separator)) {
+			if wsReal, rerr := filepath.EvalSymlinks(absWs); rerr == nil {
+				relReal, rerr2 := filepath.Rel(wsReal, clean)
+				if rerr2 == nil && relReal != ".." && !strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+					relToWs = relReal
+					err = nil
+				}
+			}
+		}
+	} else {
+		target := filepath.Join(absWs, clean)
+		relToWs, err = filepath.Rel(absWs, target)
 	}
-	return absTarget, nil
+	if err != nil || relToWs == ".." || strings.HasPrefix(relToWs, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace %q", rawPath, ws)
+	}
+	if relToWs == "" || relToWs == "." {
+		return "", fmt.Errorf("path %q must refer to a file inside workspace", rawPath)
+	}
+	return relToWs, nil
+}
+
+func resolveConfinedArtifactPath(ws, relPath string) (string, string, error) {
+	absWs, err := filepath.Abs(ws)
+	if err != nil {
+		return "", "", err
+	}
+	wsReal, err := filepath.EvalSymlinks(absWs)
+	if err != nil {
+		return "", "", err
+	}
+	targetReal, err := filepath.EvalSymlinks(filepath.Join(absWs, relPath))
+	if err != nil {
+		return "", "", err
+	}
+	relReal, err := filepath.Rel(wsReal, targetReal)
+	if err != nil || relReal == "" || relReal == "." || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("path %q escapes workspace %q", relPath, ws)
+	}
+	return filepath.Join(absWs, relReal), relReal, nil
+}
+
+func mkdirAllInRoot(root *os.Root, relDir string, perm os.FileMode) error {
+	clean := filepath.Clean(relDir)
+	if clean == "." || clean == "" {
+		return nil
+	}
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	cur := ""
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			return fmt.Errorf("directory %q escapes workspace", relDir)
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		info, err := root.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("path %q exists and is not a directory", cur)
+			}
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if merr := root.Mkdir(cur, perm); merr != nil && !errors.Is(merr, fs.ErrExist) {
+			return merr
+		}
+		info, err = root.Stat(cur)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("path %q exists and is not a directory", cur)
+		}
+	}
+	return nil
+}
+
+func readWorkspaceFile(ws, rawPath string) ([]byte, string, error) {
+	relPath, err := resolveWorkspaceRelPath(ws, rawPath)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		return nil, "", err
+	}
+	defer root.Close()
+
+	f, err := root.Open(relPath)
+	if err != nil {
+		return nil, "", err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("path %q is not a regular file", rawPath)
+	}
+	if info.Size() > maxWorkspaceReadBytes {
+		return nil, "", fmt.Errorf("file %q exceeds maximum read size (%d bytes)", rawPath, maxWorkspaceReadBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceReadBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > maxWorkspaceReadBytes {
+		return nil, "", fmt.Errorf("file %q exceeds maximum read size (%d bytes)", rawPath, maxWorkspaceReadBytes)
+	}
+	absPath, relReal, err := resolveConfinedArtifactPath(ws, relPath)
+	if err != nil {
+		return nil, "", err
+	}
+	pathInfo, err := root.Stat(relReal)
+	if err != nil || !os.SameFile(info, pathInfo) {
+		return nil, "", fmt.Errorf("path %q changed during read; aborting confined access", rawPath)
+	}
+	return data, absPath, nil
+}
+
+func writeWorkspaceFile(ws, rawPath string, data []byte) (string, error) {
+	relPath, err := resolveWorkspaceRelPath(ws, rawPath)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	if parent := filepath.Dir(relPath); parent != "." && parent != "" {
+		if err := mkdirAllInRoot(root, parent, 0o750); err != nil {
+			return "", err
+		}
+	}
+	f, err := root.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
+	if err != nil {
+		return "", err
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return "", statErr
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return "", fmt.Errorf("path %q is not a regular file", rawPath)
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	absPath, relReal, err := resolveConfinedArtifactPath(ws, relPath)
+	if err != nil {
+		return "", err
+	}
+	pathInfo, err := root.Stat(relReal)
+	if err != nil || !os.SameFile(info, pathInfo) {
+		return "", fmt.Errorf("path %q changed during write; aborting confined access", rawPath)
+	}
+	return absPath, nil
+}
+
+func readFileInRootBounded(root *os.Root, relPath string, maxBytes int64) ([]byte, error) {
+	f, err := root.Open(relPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxBytes {
+		return nil, fs.ErrInvalid
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, fs.ErrInvalid
+	}
+	return b, nil
 }
 
 type fileReadTool struct{ ws string }
@@ -515,11 +711,7 @@ func (t *fileReadTool) Execute(_ context.Context, _ ToolContext, argsJSON string
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
-	p, err := resolveSafePath(t.ws, args.Path)
-	if err != nil {
-		return ToolResult{}, err
-	}
-	b, err := os.ReadFile(p)
+	b, _, err := readWorkspaceFile(t.ws, args.Path)
 	if err != nil {
 		return ToolResult{}, err
 	}
@@ -551,15 +743,9 @@ func (t *fileWriteTool) Execute(ctx context.Context, tc ToolContext, argsJSON st
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
-	p, err := resolveSafePath(t.ws, args.Path)
-	if err != nil {
-		return ToolResult{}, err
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-		return ToolResult{}, err
-	}
 	data := []byte(args.Content)
-	if err := os.WriteFile(p, data, 0o640); err != nil {
+	p, err := writeWorkspaceFile(t.ws, args.Path, data)
+	if err != nil {
 		return ToolResult{}, err
 	}
 	sum := sha256.Sum256(data)
@@ -600,26 +786,46 @@ func (t *fileSearchTool) Execute(ctx context.Context, _ ToolContext, argsJSON st
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
+	root, err := os.OpenRoot(t.ws)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	defer root.Close()
+
 	var matches []string
-	err := filepath.WalkDir(t.ws, func(path string, d os.DirEntry, err error) error {
-		if err != nil || ctx.Err() != nil {
-			return err
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if walkErr != nil {
+			if rel == "." {
+				return walkErr
+			}
+			return nil
 		}
 		if d.IsDir() {
 			return nil
 		}
-		rel, _ := filepath.Rel(t.ws, path)
-		if strings.Contains(rel, args.Query) {
-			matches = append(matches, rel)
+		if d.Type()&fs.ModeSymlink != 0 {
+			info, serr := root.Stat(rel)
+			if serr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+		} else if !d.Type().IsRegular() {
+			return nil
 		}
-		info, ierr := d.Info()
-		if ierr == nil && info.Size() <= 256*1024 {
-			if b, rerr := os.ReadFile(path); rerr == nil && strings.Contains(string(b), args.Query) {
-				matches = append(matches, fmt.Sprintf("%s (content match)", rel))
+
+		displayRel := filepath.FromSlash(rel)
+		if strings.Contains(displayRel, args.Query) {
+			matches = append(matches, displayRel)
+		}
+		if len(matches) < 50 {
+			if b, rerr := readFileInRootBounded(root, rel, 256*1024); rerr == nil && strings.Contains(string(b), args.Query) {
+				matches = append(matches, fmt.Sprintf("%s (content match)", displayRel))
 			}
 		}
 		if len(matches) >= 50 {
-			return filepath.SkipAll
+			return fs.SkipAll
 		}
 		return nil
 	})
@@ -669,14 +875,14 @@ func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON stri
 	out := buf.String()
 	var artIDs []string
 	if tc.Store != nil && len(out) > 0 {
-		if art, aerr := tc.Store.SaveArtifactBytes(ctx, tc.TaskID, tc.RunID, "exec.log", "command_log", "text/plain", []byte(out), err == nil); aerr == nil {
+		if art, aerr := tc.Store.SaveArtifactBytes(ctx, tc.TaskID, tc.RunID, "exec.log", "command_log", "text/plain", []byte(out), false); aerr == nil {
 			artIDs = append(artIDs, art.ID)
 		}
 	}
 	if err != nil {
 		return ToolResult{Output: out, ArtifactIDs: artIDs, Heavy: true}, fmt.Errorf("command failed: %w\n%s", err, out)
 	}
-	return ToolResult{Output: out, ArtifactIDs: artIDs, Verified: true, Heavy: true}, nil
+	return ToolResult{Output: out, ArtifactIDs: artIDs, Heavy: true}, nil
 }
 
 type httpFetchTool struct{}
@@ -728,12 +934,13 @@ func (t *verifyFileTool) IsHeavy() bool { return false }
 func (t *verifyFileTool) Definition() provider.ToolDef {
 	return provider.ToolDef{
 		Name:        "verify_file",
-		Description: "Verify that a workspace file exists, is non-empty, optionally contains required substring, and record verified artifact evidence.",
+		Description: "Verify that a workspace file exists, is non-empty, optionally contains a required substring, and record verified artifact evidence. When the task has acceptance criteria, pass the exact criterion text in 'criterion' to bind this verified file artifact to that single criterion.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"path":     map[string]any{"type": "string"},
-				"contains": map[string]any{"type": "string"},
+				"path":      map[string]any{"type": "string", "description": "Relative path inside workspace"},
+				"contains":  map[string]any{"type": "string", "description": "Optional required substring that must appear in the file"},
+				"criterion": map[string]any{"type": "string", "description": "Optional exact acceptance criterion text satisfied by this file verification"},
 			},
 			"required": []string{"path"},
 		},
@@ -741,17 +948,14 @@ func (t *verifyFileTool) Definition() provider.ToolDef {
 }
 func (t *verifyFileTool) Execute(ctx context.Context, tc ToolContext, argsJSON string) (ToolResult, error) {
 	var args struct {
-		Path     string `json:"path"`
-		Contains string `json:"contains"`
+		Path      string `json:"path"`
+		Contains  string `json:"contains"`
+		Criterion string `json:"criterion"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
-	p, err := resolveSafePath(t.ws, args.Path)
-	if err != nil {
-		return ToolResult{}, err
-	}
-	b, err := os.ReadFile(p)
+	b, p, err := readWorkspaceFile(t.ws, args.Path)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("verification failed: %w", err)
 	}
@@ -763,12 +967,59 @@ func (t *verifyFileTool) Execute(ctx context.Context, tc ToolContext, argsJSON s
 	}
 	sum := sha256.Sum256(b)
 	digest := hex.EncodeToString(sum[:])
+
 	var artIDs []string
-	if tc.Store != nil {
-		art, aerr := tc.Store.RegisterExistingArtifact(ctx, tc.TaskID, tc.RunID, "", filepath.Base(p), "verification", p, digest, int64(len(b)), "text/plain; charset=utf-8", true)
-		if aerr == nil {
-			artIDs = append(artIDs, art.ID)
+	if tc.Store != nil && tc.TaskID != "" {
+		task, terr := tc.Store.GetTask(ctx, tc.TaskID)
+		if terr != nil {
+			return ToolResult{}, fmt.Errorf("verification failed: load task: %w", terr)
 		}
+		criteria := domain.ParseAcceptanceCriteria(task.AcceptanceCriteria)
+		if len(criteria) > 0 {
+			matched, ok := domain.MatchAcceptanceCriterion(task.AcceptanceCriteria, args.Criterion)
+			if !ok {
+				if art, aerr := tc.Store.RegisterExistingArtifact(ctx, tc.TaskID, tc.RunID, "", filepath.Base(p), "file", p, digest, int64(len(b)), "text/plain; charset=utf-8", false); aerr == nil {
+					artIDs = append(artIDs, art.ID)
+				}
+				reason := "omitted 'criterion'"
+				if strings.TrimSpace(args.Criterion) != "" {
+					reason = "provided 'criterion' did not exactly match any task acceptance criterion"
+				}
+				return ToolResult{
+					Output:      fmt.Sprintf("CHECKED %s (%d bytes, sha256=%s), recorded as ordinary unverified artifact only: %s; re-run verify_file with the exact acceptance criterion text to satisfy it.", args.Path, len(b), digest[:12], reason),
+					ArtifactIDs: artIDs,
+					Verified:    false,
+				}, nil
+			}
+			art, aerr := tc.Store.RegisterExistingArtifact(ctx, tc.TaskID, tc.RunID, "", filepath.Base(p), "verification", p, digest, int64(len(b)), "text/plain; charset=utf-8", true)
+			if aerr != nil {
+				return ToolResult{}, fmt.Errorf("verification failed: record artifact: %w", aerr)
+			}
+			artIDs = append(artIDs, art.ID)
+			if _, eerr := tc.Store.RecordCompletionEvidence(ctx, store.RecordCompletionEvidenceInput{
+				TaskID:               tc.TaskID,
+				RunID:                tc.RunID,
+				CriterionFingerprint: matched.Fingerprint,
+				CriterionText:        matched.Text,
+				ArtifactID:           art.ID,
+				ArtifactPath:         art.Path,
+				ArtifactSHA256:       art.SHA256,
+				EvidenceKind:         "verify_file",
+			}); eerr != nil {
+				return ToolResult{}, fmt.Errorf("verification failed: record evidence: %w", eerr)
+			}
+			return ToolResult{
+				Output:      fmt.Sprintf("VERIFIED %s (%d bytes, sha256=%s) — evidence bound to criterion: %s", args.Path, len(b), digest[:12], matched.Text),
+				ArtifactIDs: artIDs,
+				Verified:    true,
+			}, nil
+		}
+
+		art, aerr := tc.Store.RegisterExistingArtifact(ctx, tc.TaskID, tc.RunID, "", filepath.Base(p), "verification", p, digest, int64(len(b)), "text/plain; charset=utf-8", true)
+		if aerr != nil {
+			return ToolResult{}, fmt.Errorf("verification failed: record artifact: %w", aerr)
+		}
+		artIDs = append(artIDs, art.ID)
 	}
 	return ToolResult{
 		Output:      fmt.Sprintf("VERIFIED %s (%d bytes, sha256=%s)", args.Path, len(b), digest[:12]),

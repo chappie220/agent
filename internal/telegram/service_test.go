@@ -544,6 +544,9 @@ func TestTelegramLongPollingAuthOwnershipAndIdempotency(t *testing.T) {
 	if taskA.SessionID != SessionIDForChat(chatA) {
 		t.Fatalf("expected task session %q, got %q", SessionIDForChat(chatA), taskA.SessionID)
 	}
+	if taskA.Mode != domain.TaskModeConversation {
+		t.Fatalf("expected plain text Telegram message to create conversation task, got mode=%q", taskA.Mode)
+	}
 	if taskA.IdempotencyKey != UpdateIdempotencyKey(chatA, 15) {
 		t.Fatalf("expected idempotency key %q, got %q", UpdateIdempotencyKey(chatA, 15), taskA.IdempotencyKey)
 	}
@@ -633,6 +636,19 @@ func TestTelegramLongPollingAuthOwnershipAndIdempotency(t *testing.T) {
 		list, lerr := st.ListTasks(context.Background(), SessionIDForChat(chatA))
 		return lerr == nil && len(list) == 2
 	})
+	chatATasks, err := st.ListTasks(context.Background(), SessionIDForChat(chatA))
+	if err != nil || len(chatATasks) != 2 {
+		t.Fatalf("expected 2 chat A tasks, got %d err=%v", len(chatATasks), err)
+	}
+	var explicitTask domain.Task
+	for _, tk := range chatATasks {
+		if tk.ID != taskA.ID {
+			explicitTask = tk
+		}
+	}
+	if explicitTask.Mode != domain.TaskModeExecution {
+		t.Fatalf("expected /task command to create execution task, got mode=%q (task=%+v)", explicitTask.Mode, explicitTask)
+	}
 
 	// All sent messages must be plain text (ParseMode == "") and bounded to Telegram limit.
 	for _, m := range fakeTG.SentMessages() {
@@ -687,6 +703,36 @@ func TestTelegramApprovalNotificationRoutingBindingAndExecution(t *testing.T) {
 							"function": map[string]any{
 								"name":      "exec_cmd",
 								"arguments": `{"command":"sh","args":["-c","echo tg-approved-ok"]}`,
+							},
+						}},
+					},
+				}},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id": "call_tg_write_1",
+							"function": map[string]any{
+								"name":      "file_write",
+								"arguments": `{"path":"tg_approved.txt","content":"tg-approved-ok\n"}`,
+							},
+						}},
+					},
+				}},
+			})
+		case 3:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id": "call_tg_verify_1",
+							"function": map[string]any{
+								"name":      "verify_file",
+								"arguments": `{"path":"tg_approved.txt","contains":"tg-approved-ok"}`,
 							},
 						}},
 					},
@@ -889,8 +935,20 @@ func TestTelegramApprovalNotificationRoutingBindingAndExecution(t *testing.T) {
 		t.Fatalf("expected approvalA consumed after execution, got status=%s err=%v", finalApr.Status, err)
 	}
 	invs, err := st.ListInvocations(context.Background(), approvalA.TaskID)
-	if err != nil || len(invs) != 1 || invs[0].Status != domain.InvocationSucceeded || !strings.Contains(invs[0].ResultJSON, "tg-approved-ok") {
-		t.Fatalf("expected single succeeded exec_cmd invocation, got %+v err=%v", invs, err)
+	if err != nil {
+		t.Fatalf("list invocations: %v", err)
+	}
+	execCount := 0
+	for _, inv := range invs {
+		if inv.ToolName == "exec_cmd" {
+			execCount++
+			if inv.Status != domain.InvocationSucceeded || !strings.Contains(inv.ResultJSON, "tg-approved-ok") {
+				t.Fatalf("unexpected exec_cmd invocation: %+v", inv)
+			}
+		}
+	}
+	if execCount != 1 {
+		t.Fatalf("expected single succeeded exec_cmd invocation, got count=%d invs=%+v", execCount, invs)
 	}
 }
 
@@ -997,4 +1055,92 @@ func TestTelegramRejectApprovalAndSendRetryBackoff(t *testing.T) {
 		}
 	}
 	logMu.Unlock()
+}
+
+func TestTelegramPlainTextConversationVsSlashTaskExecutionMode(t *testing.T) {
+	const (
+		token = "777888:FAKE_MODE_TOKEN_999"
+		chatA = int64(60001)
+	)
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "Plain text answer without tools."},
+			}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	cfg, st, rt := newTestEnv(t, mockLLM.URL)
+	cfg.TelegramBotToken = token
+	cfg.TelegramAllowedChatIDs = []int64{chatA}
+	cfg.TelegramEnabled = true
+
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("start runtime: %v", err)
+	}
+	defer rt.Stop()
+
+	fakeTG := newFakeTelegramServer(t, token)
+	defer fakeTG.Close()
+
+	svc := NewService(cfg, st, rt, Options{
+		ServerURL:          fakeTG.URL(),
+		PollTimeout:        1 * time.Second,
+		SendTimeout:        2 * time.Second,
+		SendMaxAttempts:    2,
+		SendRetryBaseDelay: 10 * time.Millisecond,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := svc.Start(ctx); err != nil {
+		t.Fatalf("start service: %v", err)
+	}
+	defer svc.Stop()
+
+	// 1. Plain text creates a conversation task that completes on valid non-empty assistant prose.
+	fakeTG.EnqueuePrivateMessage(301, chatA, "How does WAL work?")
+	var convTask domain.Task
+	waitUntil(t, 5*time.Second, "plain text conversation task completed", func() bool {
+		list, err := st.ListTasks(context.Background(), SessionIDForChat(chatA))
+		if err != nil || len(list) == 0 {
+			return false
+		}
+		for _, tk := range list {
+			if tk.IdempotencyKey == UpdateIdempotencyKey(chatA, 301) && tk.Status == domain.TaskCompleted {
+				convTask = tk
+				return true
+			}
+		}
+		return false
+	})
+	if convTask.Mode != domain.TaskModeConversation {
+		t.Fatalf("expected plain text message to create conversation task, got %q", convTask.Mode)
+	}
+
+	// 2. /task creates an execution task that must NOT complete from prose alone.
+	fakeTG.EnqueuePrivateMessage(302, chatA, "/task Generate verified status report")
+	var execTask domain.Task
+	waitUntil(t, 5*time.Second, "/task execution task rejected prose-only and reached terminal failed", func() bool {
+		list, err := st.ListTasks(context.Background(), SessionIDForChat(chatA))
+		if err != nil {
+			return false
+		}
+		for _, tk := range list {
+			if tk.IdempotencyKey == UpdateIdempotencyKey(chatA, 302) && (tk.Status == domain.TaskCompleted || tk.Status == domain.TaskFailed) {
+				execTask = tk
+				return true
+			}
+		}
+		return false
+	})
+	if execTask.Mode != domain.TaskModeExecution {
+		t.Fatalf("expected /task to create execution task, got %q", execTask.Mode)
+	}
+	if execTask.Status != domain.TaskFailed {
+		t.Fatalf("expected prose-only /task execution task to fail verification gate, got %s", execTask.Status)
+	}
 }

@@ -76,6 +76,36 @@ func TestAPIToolApprovalFlowSecretRedactionAndReplayProtection(t *testing.T) {
 					},
 				}},
 			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id": "call_write_after_apr",
+							"function": map[string]any{
+								"name":      "file_write",
+								"arguments": `{"path":"approved.txt","content":"approved-ok\n"}`,
+							},
+						}},
+					},
+				}},
+			})
+		case 3:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id": "call_verify_after_apr",
+							"function": map[string]any{
+								"name":      "verify_file",
+								"arguments": `{"path":"approved.txt","contains":"approved-ok"}`,
+							},
+						}},
+					},
+				}},
+			})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{{
@@ -409,7 +439,7 @@ func TestAPIToolApprovalRejectEndpoint(t *testing.T) {
 		return resp
 	}
 
-	createResp := doReq(http.MethodPost, "/api/tasks", `{"session_id":"default","title":"Run with `+titleSecret+`","goal":"Try high risk shell command"}`)
+	createResp := doReq(http.MethodPost, "/api/tasks", `{"session_id":"default","title":"Run with `+titleSecret+`","goal":"Try high risk shell command","budget":{"max_steps":2}}`)
 	var created struct {
 		Task domain.Task `json:"task"`
 	}

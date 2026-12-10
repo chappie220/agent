@@ -830,3 +830,90 @@ func TestM4DecisionsFractionalScoreBoundary(t *testing.T) {
 		t.Fatalf("expected out-of-range RawScore 5.1 to fail closed")
 	}
 }
+
+func TestExecCmdCommandLogNeverVerifiedAndVerifyFileCriterionBinding(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "agent.db"), filepath.Join(dir, "artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tr, err := NewRunner(st, filepath.Join(dir, "ws"), 2)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	tr.ConfigureReview(review.ModeFullAccess, nil, nil)
+
+	ctx := context.Background()
+	taskWithCrit, _, err := st.CreateTask(ctx, store.CreateTaskInput{
+		SessionID:          "tools-ev",
+		Goal:               "Produce and verify report.txt",
+		AcceptanceCriteria: "- report.txt exists\n- metrics.txt exists",
+	})
+	if err != nil {
+		t.Fatalf("create taskWithCrit: %v", err)
+	}
+	run1, _, err := st.StartRun(ctx, taskWithCrit.ID, taskWithCrit.Revision)
+	if err != nil {
+		t.Fatalf("start run1: %v", err)
+	}
+	tc := ToolContext{SessionID: taskWithCrit.SessionID, TaskID: taskWithCrit.ID, RunID: run1.ID}
+
+	// 1. Successful exit-0 exec_cmd creates an unverified command_log and never sets ToolResult.Verified=true.
+	_, execRes, err := tr.Run(ctx, tc, "act-exec-zero", "exec_cmd", `{"command":"sh","args":["-c","echo exit-zero-output"]}`)
+	if err != nil {
+		t.Fatalf("exec_cmd failed: %v", err)
+	}
+	if execRes.Verified {
+		t.Fatalf("expected exec_cmd ToolResult.Verified=false on exit 0")
+	}
+	if len(execRes.ArtifactIDs) != 1 {
+		t.Fatalf("expected 1 command_log artifact, got %v", execRes.ArtifactIDs)
+	}
+	logArt, err := st.GetArtifact(ctx, execRes.ArtifactIDs[0])
+	if err != nil || logArt.Kind != "command_log" || logArt.Verified {
+		t.Fatalf("expected unverified command_log artifact, got %+v err=%v", logArt, err)
+	}
+
+	// 2. Write report.txt, then verify_file without criterion or with mismatched criterion must NOT bind evidence.
+	if _, _, err := tr.Run(ctx, tc, "act-write-report", "file_write", `{"path":"report.txt","content":"summary ok\n"}`); err != nil {
+		t.Fatalf("file_write: %v", err)
+	}
+	_, omitRes, err := tr.Run(ctx, tc, "act-verify-omit", "verify_file", `{"path":"report.txt","contains":"summary ok"}`)
+	if err != nil || omitRes.Verified {
+		t.Fatalf("expected omitted-criterion verify_file to stay unverified (res=%+v err=%v)", omitRes, err)
+	}
+	_, misRes, err := tr.Run(ctx, tc, "act-verify-mismatch", "verify_file", `{"path":"report.txt","contains":"summary ok","criterion":"report.txt"}`)
+	if err != nil || misRes.Verified {
+		t.Fatalf("expected mismatched-criterion verify_file to stay unverified (res=%+v err=%v)", misRes, err)
+	}
+	if evs, err := st.ListCompletionEvidence(ctx, taskWithCrit.ID); err != nil || len(evs) != 0 {
+		t.Fatalf("expected 0 evidence rows before exact criterion match, got %+v err=%v", evs, err)
+	}
+
+	// 3. Exact normalized criterion match creates a verified artifact and binds one evidence row.
+	_, matchRes, err := tr.Run(ctx, tc, "act-verify-match", "verify_file", `{"path":"report.txt","contains":"summary ok","criterion":"report.txt exists"}`)
+	if err != nil || !matchRes.Verified || len(matchRes.ArtifactIDs) != 1 {
+		t.Fatalf("expected exact criterion verify_file to succeed and verify, got res=%+v err=%v", matchRes, err)
+	}
+	evs, err := st.ListCompletionEvidence(ctx, taskWithCrit.ID)
+	if err != nil || len(evs) != 1 || evs[0].CriterionText != "report.txt exists" || evs[0].ArtifactID != matchRes.ArtifactIDs[0] {
+		t.Fatalf("unexpected evidence ledger after exact verify_file: %+v err=%v", evs, err)
+	}
+
+	// 4. Backward compatibility: task without acceptance criteria still gets verified execution evidence from verify_file.
+	taskNoCrit, _, err := st.CreateTask(ctx, store.CreateTaskInput{SessionID: "tools-ev", Goal: "No criteria task"})
+	if err != nil {
+		t.Fatalf("create taskNoCrit: %v", err)
+	}
+	run2, _, err := st.StartRun(ctx, taskNoCrit.ID, taskNoCrit.Revision)
+	if err != nil {
+		t.Fatalf("start run2: %v", err)
+	}
+	tc2 := ToolContext{SessionID: taskNoCrit.SessionID, TaskID: taskNoCrit.ID, RunID: run2.ID}
+	_, noCritRes, err := tr.Run(ctx, tc2, "act-verify-nocrit", "verify_file", `{"path":"report.txt","contains":"summary ok"}`)
+	if err != nil || !noCritRes.Verified || len(noCritRes.ArtifactIDs) != 1 {
+		t.Fatalf("expected verify_file without task criteria to verify, got res=%+v err=%v", noCritRes, err)
+	}
+}

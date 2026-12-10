@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -210,7 +211,24 @@ func isLocalEndpoint(u string) bool {
 	return strings.HasPrefix(u, "http://127.0.0.1") || strings.HasPrefix(u, "http://localhost")
 }
 
+const (
+	maxNonStreamResponseBytes = 2 << 20
+	maxSSELineBytes           = 2 << 20
+	maxSSEStreamBytes         = 16 << 20
+)
+
 func decodeNonStreamJSON(r io.Reader) (CompletionResponse, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxNonStreamResponseBytes+1))
+	if err != nil {
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "failed to read provider response"}
+	}
+	if len(body) > maxNonStreamResponseBytes {
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "provider response exceeded maximum size"}
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "empty JSON response"}
+	}
+
 	var raw struct {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
@@ -227,11 +245,16 @@ func decodeNonStreamJSON(r io.Reader) (CompletionResponse, error) {
 		} `json:"choices"`
 		Usage Usage `json:"usage"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r, 2<<20)).Decode(&raw); err != nil {
-		return CompletionResponse{}, err
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&raw); err != nil {
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "malformed or truncated JSON response"}
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "malformed JSON response: unexpected trailing data"}
 	}
 	if len(raw.Choices) == 0 {
-		return CompletionResponse{}, fmt.Errorf("empty choices in provider response")
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "incomplete response: missing choices"}
 	}
 	c := raw.Choices[0]
 	out := CompletionResponse{
@@ -246,18 +269,22 @@ func decodeNonStreamJSON(r io.Reader) (CompletionResponse, error) {
 			Arguments: tc.Function.Arguments,
 		})
 	}
+	if err := validateCompletionResponse(out); err != nil {
+		return CompletionResponse{}, err
+	}
 	return out, nil
 }
 
 func decodeSSEStream(r io.Reader, onDelta func(string)) (CompletionResponse, error) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	limited := &io.LimitedReader{R: r, N: maxSSEStreamBytes + 1}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
 
 	var contentBuf strings.Builder
 	var finishReason string
 	var usage Usage
 	tcMap := map[int]*ToolCall{}
-	maxIdx := -1
+	sawDone := false
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -269,7 +296,11 @@ func decodeSSEStream(r io.Reader, onDelta func(string)) (CompletionResponse, err
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
+			sawDone = true
 			break
+		}
+		if data == "" {
+			return CompletionResponse{}, &ProviderError{Retryable: true, Message: "malformed JSON in SSE data frame"}
 		}
 		var chunk struct {
 			Choices []struct {
@@ -289,7 +320,7 @@ func decodeSSEStream(r io.Reader, onDelta func(string)) (CompletionResponse, err
 			Usage *Usage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue
+			return CompletionResponse{}, &ProviderError{Retryable: true, Message: "malformed JSON in SSE data frame"}
 		}
 		if chunk.Usage != nil {
 			usage = *chunk.Usage
@@ -306,13 +337,13 @@ func decodeSSEStream(r io.Reader, onDelta func(string)) (CompletionResponse, err
 				}
 			}
 			for _, tc := range ch.Delta.ToolCalls {
+				if tc.Index < 0 {
+					return CompletionResponse{}, &ProviderError{Retryable: true, Message: "malformed SSE data frame: invalid tool call index"}
+				}
 				entry, ok := tcMap[tc.Index]
 				if !ok {
 					entry = &ToolCall{}
 					tcMap[tc.Index] = entry
-					if tc.Index > maxIdx {
-						maxIdx = tc.Index
-					}
 				}
 				if tc.ID != "" {
 					entry.ID = tc.ID
@@ -327,24 +358,74 @@ func decodeSSEStream(r io.Reader, onDelta func(string)) (CompletionResponse, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return CompletionResponse{}, &ProviderError{Retryable: true, Message: err.Error()}
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "failed to read SSE stream"}
 	}
+	if limited.N <= 0 {
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "SSE stream exceeded maximum size"}
+	}
+	if !sawDone {
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "incomplete SSE stream: missing [DONE] terminator"}
+	}
+
 	out := CompletionResponse{
 		Content:      contentBuf.String(),
 		FinishReason: finishReason,
 		Usage:        usage,
 	}
-	for i := 0; i <= maxIdx; i++ {
-		if tc, ok := tcMap[i]; ok {
-			if tc.ID == "" {
-				tc.ID = fmt.Sprintf("call_%d", i)
-			}
-			out.ToolCalls = append(out.ToolCalls, *tc)
-		}
+	indices := make([]int, 0, len(tcMap))
+	for idx := range tcMap {
+		indices = append(indices, idx)
+	}
+	slices.Sort(indices)
+	for _, idx := range indices {
+		out.ToolCalls = append(out.ToolCalls, *tcMap[idx])
+	}
+	if err := validateCompletionResponse(out); err != nil {
+		return CompletionResponse{}, err
 	}
 	if out.Usage.TotalTokens == 0 {
 		out.Usage.CompletionTokens = int64(len(out.Content)/4 + 1)
 		out.Usage.TotalTokens = out.Usage.PromptTokens + out.Usage.CompletionTokens
 	}
 	return out, nil
+}
+
+func validateCompletionResponse(out CompletionResponse) error {
+	finishReason := strings.TrimSpace(out.FinishReason)
+	if finishReason == "" {
+		return &ProviderError{Retryable: true, Message: "incomplete response: missing finish_reason"}
+	}
+	switch finishReason {
+	case "stop", "tool_calls":
+	case "length", "content_filter":
+		return &ProviderError{Retryable: true, Message: "incomplete response: finish_reason was " + finishReason}
+	default:
+		return &ProviderError{Retryable: true, Message: "incomplete response: unsupported finish_reason"}
+	}
+
+	hasContent := strings.TrimSpace(out.Content) != ""
+	hasToolCalls := len(out.ToolCalls) > 0
+	if !hasContent && !hasToolCalls {
+		return &ProviderError{Retryable: true, Message: "incomplete response: empty content and no tool calls"}
+	}
+	if finishReason == "tool_calls" && !hasToolCalls {
+		return &ProviderError{Retryable: true, Message: "incomplete response: finish_reason tool_calls without tool calls"}
+	}
+
+	for _, tc := range out.ToolCalls {
+		if strings.TrimSpace(tc.ID) == "" {
+			return &ProviderError{Retryable: true, Message: "incomplete response: tool call missing id"}
+		}
+		if strings.TrimSpace(tc.Name) == "" {
+			return &ProviderError{Retryable: true, Message: "incomplete response: tool call missing name"}
+		}
+		args := strings.TrimSpace(tc.Arguments)
+		if args == "" {
+			return &ProviderError{Retryable: true, Message: "incomplete response: tool call missing arguments"}
+		}
+		if !json.Valid([]byte(args)) {
+			return &ProviderError{Retryable: true, Message: "incomplete response: tool call has invalid JSON arguments"}
+		}
+	}
+	return nil
 }

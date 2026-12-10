@@ -138,6 +138,7 @@ func TestMCPAndProgressiveSkillRuntimeToolLoop(t *testing.T) {
 
 	task, _, err := rt.SubmitGoal(ctx, SubmitGoalInput{
 		SessionID: "m3-rt",
+		Mode:      domain.TaskModeConversation,
 		Goal:      "Follow mcp-echo-guide skill and call fixture echo tool",
 	})
 	if err != nil {

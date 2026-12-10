@@ -87,6 +87,8 @@ func (s *Store) Close() error {
 
 func (s *Store) DB() *sql.DB { return s.db }
 
+func (s *Store) ArtifactsDir() string { return s.artifactsDir }
+
 func (s *Store) Subscribe() (int, <-chan domain.Event) {
 	s.subMu.Lock()
 	defer s.subMu.Unlock()
@@ -215,6 +217,7 @@ func (s *Store) ListSessions(ctx context.Context) ([]domain.Session, error) {
 type CreateTaskInput struct {
 	SessionID          string
 	ParentTaskID       string
+	Mode               domain.TaskMode
 	Title              string
 	Goal               string
 	Constraints        string
@@ -265,11 +268,17 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Task
 		in.NextStep = "Analyze goal and execute first step"
 	}
 
+	mode, err := domain.NormalizeTaskMode(string(in.Mode))
+	if err != nil {
+		return domain.Task{}, false, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+
 	now := time.Now().UTC()
 	task := domain.Task{
 		ID:                 "task_" + uuid.NewString()[:12],
 		SessionID:          in.SessionID,
 		ParentTaskID:       in.ParentTaskID,
+		Mode:               mode,
 		Title:              in.Title,
 		Goal:               in.Goal,
 		Constraints:        in.Constraints,
@@ -292,11 +301,11 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Task
 	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO tasks(
-			id, session_id, parent_task_id, title, goal, constraints, acceptance_criteria,
+			id, session_id, parent_task_id, mode, title, goal, constraints, acceptance_criteria,
 			next_step, status, revision, active_run_id, error_reason,
 			budget_json, usage_json, wakeup_json, idempotency_key, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', ?, ?, ?)`,
-		task.ID, task.SessionID, task.ParentTaskID, task.Title, task.Goal, task.Constraints,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', ?, ?, ?)`,
+		task.ID, task.SessionID, task.ParentTaskID, string(task.Mode), task.Title, task.Goal, task.Constraints,
 		task.AcceptanceCriteria, task.NextStep, string(task.Status), task.Revision,
 		string(budgetRaw), string(usageRaw), task.IdempotencyKey, nowStr(now), nowStr(now),
 	)
@@ -308,6 +317,7 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Task
 
 	ev, err := s.emitEventTx(tx, task.SessionID, task.ID, "", "task.created", map[string]any{
 		"task_id": task.ID,
+		"mode":    task.Mode,
 		"title":   task.Title,
 		"status":  task.Status,
 	})
@@ -333,15 +343,16 @@ func summarizeTitle(goal string) string {
 
 func scanTask(scanner interface{ Scan(dest ...any) error }) (domain.Task, error) {
 	var t domain.Task
-	var statusStr, budgetStr, usageStr, wakeupStr, cStr, uStr string
+	var modeStr, statusStr, budgetStr, usageStr, wakeupStr, cStr, uStr string
 	err := scanner.Scan(
-		&t.ID, &t.SessionID, &t.ParentTaskID, &t.Title, &t.Goal, &t.Constraints,
+		&t.ID, &t.SessionID, &t.ParentTaskID, &modeStr, &t.Title, &t.Goal, &t.Constraints,
 		&t.AcceptanceCriteria, &t.NextStep, &statusStr, &t.Revision, &t.ActiveRunID,
 		&t.ErrorReason, &budgetStr, &usageStr, &wakeupStr, &t.IdempotencyKey, &cStr, &uStr,
 	)
 	if err != nil {
 		return domain.Task{}, err
 	}
+	t.Mode = domain.DefaultTaskMode(domain.TaskMode(modeStr))
 	t.Status = domain.TaskStatus(statusStr)
 	_ = json.Unmarshal([]byte(budgetStr), &t.Budget)
 	_ = json.Unmarshal([]byte(usageStr), &t.Usage)
@@ -356,7 +367,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (domain.Task, error)
 	return t, nil
 }
 
-const taskCols = `id, session_id, parent_task_id, title, goal, constraints, acceptance_criteria, next_step, status, revision, active_run_id, error_reason, budget_json, usage_json, wakeup_json, idempotency_key, created_at, updated_at`
+const taskCols = `id, session_id, parent_task_id, mode, title, goal, constraints, acceptance_criteria, next_step, status, revision, active_run_id, error_reason, budget_json, usage_json, wakeup_json, idempotency_key, created_at, updated_at`
 
 func (s *Store) getTaskLocked(ctx context.Context, id string) (domain.Task, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+taskCols+` FROM tasks WHERE id = ?`, id)
@@ -490,13 +501,103 @@ func (s *Store) ListMessagesByTask(ctx context.Context, taskID string, limit int
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at
-		FROM messages WHERE task_id = ? ORDER BY created_at ASC LIMIT ?`, taskID, limit,
+		FROM (
+			SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at
+			FROM messages
+			WHERE task_id = ?
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?
+		) AS recent
+		ORDER BY created_at ASC, id ASC`, taskID, limit,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	out, firstCreatedAtRaw, err := scanMessagesWithFirstRaw(rows)
+	if err != nil {
+		return nil, err
+	}
+	return s.preserveLeadingToolPair(ctx, out, firstCreatedAtRaw)
+}
+
+// ListConversationMessagesBySession returns the newest bounded messages belonging to
+// conversation-mode tasks in sessionID, ordered chronologically (created_at ASC, id ASC).
+// Execution-mode tasks and other sessions are excluded, and if the window cutoff lands
+// inside an assistant tool-call / tool-result sequence, the preceding matching assistant
+// message and any earlier sibling tool results from that turn are prepended so the pair
+// remains complete.
+func (s *Store) ListConversationMessagesBySession(ctx context.Context, sessionID string, limit int) ([]domain.Message, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at
+		FROM (
+			SELECT m.id, m.session_id, m.task_id, m.role, m.content, m.tool_calls_json, m.tool_call_id, m.tool_name, m.created_at
+			FROM messages m
+			INNER JOIN tasks t ON t.id = m.task_id
+			WHERE m.session_id = ? AND t.session_id = ? AND t.mode = ?
+			ORDER BY m.created_at DESC, m.id DESC
+			LIMIT ?
+		) AS recent
+		ORDER BY created_at ASC, id ASC`,
+		sessionID, sessionID, string(domain.TaskModeConversation), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out, firstCreatedAtRaw, err := scanMessagesWithFirstRaw(rows)
+	if err != nil {
+		return nil, err
+	}
+	return s.preserveLeadingToolPair(ctx, out, firstCreatedAtRaw)
+}
+
+func scanMessagesWithFirstRaw(rows *sql.Rows) ([]domain.Message, string, error) {
 	var out []domain.Message
+	var firstCreatedAtRaw string
+	for rows.Next() {
+		var m domain.Message
+		var cStr string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.TaskID, &m.Role, &m.Content, &m.ToolCallsJSON, &m.ToolCallID, &m.ToolName, &cStr); err != nil {
+			return nil, "", err
+		}
+		if len(out) == 0 {
+			firstCreatedAtRaw = cStr
+		}
+		m.CreatedAt = parseTime(cStr)
+		out = append(out, m)
+	}
+	return out, firstCreatedAtRaw, rows.Err()
+}
+
+func (s *Store) preserveLeadingToolPair(ctx context.Context, msgs []domain.Message, firstCreatedAtRaw string) ([]domain.Message, error) {
+	if len(msgs) == 0 || msgs[0].Role != "tool" {
+		return msgs, nil
+	}
+	first := msgs[0]
+	if first.TaskID == "" || firstCreatedAtRaw == "" {
+		return trimLeadingOrphanTools(msgs), nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at
+		FROM messages
+		WHERE task_id = ? AND session_id = ?
+		  AND (created_at < ? OR (created_at = ? AND id < ?))
+		ORDER BY created_at DESC, id DESC
+		LIMIT 32`,
+		first.TaskID, first.SessionID, firstCreatedAtRaw, firstCreatedAtRaw, first.ID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var prefixRev []domain.Message
+	foundAssistant := false
 	for rows.Next() {
 		var m domain.Message
 		var cStr string
@@ -504,9 +605,37 @@ func (s *Store) ListMessagesByTask(ctx context.Context, taskID string, limit int
 			return nil, err
 		}
 		m.CreatedAt = parseTime(cStr)
-		out = append(out, m)
+		if m.Role == "tool" {
+			prefixRev = append(prefixRev, m)
+			continue
+		}
+		if m.Role == "assistant" && strings.TrimSpace(m.ToolCallsJSON) != "" {
+			prefixRev = append(prefixRev, m)
+			foundAssistant = true
+		}
+		break
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !foundAssistant {
+		return trimLeadingOrphanTools(msgs), nil
+	}
+
+	out := make([]domain.Message, 0, len(prefixRev)+len(msgs))
+	for i := len(prefixRev) - 1; i >= 0; i-- {
+		out = append(out, prefixRev[i])
+	}
+	out = append(out, msgs...)
+	return out, nil
+}
+
+func trimLeadingOrphanTools(msgs []domain.Message) []domain.Message {
+	i := 0
+	for i < len(msgs) && msgs[i].Role == "tool" {
+		i++
+	}
+	return msgs[i:]
 }
 
 func (s *Store) ListRuns(ctx context.Context, taskID string) ([]domain.Run, error) {

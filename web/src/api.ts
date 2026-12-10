@@ -10,6 +10,7 @@ import type {
   SnapshotResponse,
   Task,
   TaskDetailResponse,
+  TaskMode,
   ToolApproval,
   ToolReviewStatus,
 } from './types';
@@ -68,6 +69,7 @@ export function getSnapshot(sessionId = 'default'): Promise<SnapshotResponse> {
 
 export interface CreateTaskPayload {
   session_id: string;
+  mode?: TaskMode;
   goal: string;
   constraints?: string;
   acceptance_criteria?: string;

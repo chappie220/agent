@@ -121,7 +121,7 @@ func TestSubtaskSlotReleaseWakeupAndVerification(t *testing.T) {
 			case 1:
 				writeToolCallJSON(w, "child_write_1", "file_write", `{"path":"sub_draft.txt","content":"child verified payload\n"}`)
 			case 2:
-				writeToolCallJSON(w, "child_verify_1", "verify_file", `{"path":"sub_draft.txt","contains":"child verified payload"}`)
+				writeToolCallJSON(w, "child_verify_1", "verify_file", `{"path":"sub_draft.txt","contains":"child verified payload","criterion":"sub_draft.txt exists and verified"}`)
 			default:
 				writeFinalJSON(w, "Subtask completed sub_draft.txt.")
 			}
@@ -145,7 +145,7 @@ func TestSubtaskSlotReleaseWakeupAndVerification(t *testing.T) {
 		case 1:
 			writeToolCallJSON(w, "parent_write_final", "file_write", `{"path":"final_report.md","content":"Integrated: child verified payload\n"}`)
 		case 2:
-			writeToolCallJSON(w, "parent_verify_final", "verify_file", `{"path":"final_report.md","contains":"Integrated: child verified payload"}`)
+			writeToolCallJSON(w, "parent_verify_final", "verify_file", `{"path":"final_report.md","contains":"Integrated: child verified payload","criterion":"final_report.md exists and is verified"}`)
 		default:
 			writeFinalJSON(w, "Integrated child deliverable and verified final_report.md.")
 		}
@@ -232,7 +232,7 @@ func TestSubtaskFailureAndCancelWakeParent(t *testing.T) {
 				return
 			}
 			if !strings.Contains(allText, "[Subtask results]") {
-				writeToolCallJSON(w, "spawn_fail_child", "spawn_subtask", `{"title":"Failing child","goal":"Produce artifact","acceptance_criteria":"must be verified"}`)
+				writeToolCallJSON(w, "spawn_fail_child", "spawn_subtask", `{"title":"Failing child","goal":"Produce artifact","acceptance_criteria":"must be verified","max_steps":2}`)
 				return
 			}
 			if strings.Contains(allText, "status=failed") {
@@ -249,6 +249,7 @@ func TestSubtaskFailureAndCancelWakeParent(t *testing.T) {
 
 		parent, _, err := rt.SubmitGoal(context.Background(), SubmitGoalInput{
 			SessionID: "default",
+			Mode:      domain.TaskModeConversation,
 			Goal:      "Delegate and handle child failure",
 		})
 		if err != nil {
@@ -301,6 +302,7 @@ func TestSubtaskFailureAndCancelWakeParent(t *testing.T) {
 
 		parent, _, err := rt.SubmitGoal(context.Background(), SubmitGoalInput{
 			SessionID: "default",
+			Mode:      domain.TaskModeConversation,
 			Goal:      "Delegate cancellable child",
 		})
 		if err != nil {

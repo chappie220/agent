@@ -9,6 +9,8 @@ export type TaskStatus =
   | 'completed'
   | 'failed';
 
+export type TaskMode = 'conversation' | 'execution';
+
 export interface Session {
   id: string;
   title: string;
@@ -43,6 +45,7 @@ export interface Task {
   id: string;
   session_id: string;
   parent_task_id?: string;
+  mode?: TaskMode;
   title: string;
   goal: string;
   constraints?: string;
@@ -113,6 +116,19 @@ export interface Artifact {
   size_bytes: number;
   mime_type: string;
   verified: boolean;
+  created_at: string;
+}
+
+export interface CompletionEvidence {
+  id: string;
+  task_id: string;
+  run_id: string;
+  criterion_fingerprint: string;
+  criterion_text: string;
+  artifact_id: string;
+  artifact_path: string;
+  artifact_sha256: string;
+  evidence_kind: string;
   created_at: string;
 }
 
@@ -268,6 +284,7 @@ export interface TaskDetailResponse {
   steps: Step[];
   invocations: ToolInvocation[];
   artifacts: Artifact[];
+  evidence?: CompletionEvidence[];
   subtasks: Task[];
   approvals?: ToolApproval[];
 }

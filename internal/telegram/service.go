@@ -580,9 +580,14 @@ func (s *Service) dispatchCommand(ctx context.Context, chatID int64, sessionID s
 		if goal == "" {
 			return "Usage: /task <goal>", true
 		}
+		mode := domain.TaskModeExecution
+		if parsed.Kind == CommandGoal {
+			mode = domain.TaskModeConversation
+		}
 		_, _ = s.store.EnsureSession(ctx, sessionID, fmt.Sprintf("Telegram Chat %d", chatID))
 		task, dup, err := s.runtime.SubmitGoal(ctx, runtime.SubmitGoalInput{
 			SessionID:      sessionID,
+			Mode:           mode,
 			Goal:           goal,
 			IdempotencyKey: UpdateIdempotencyKey(chatID, updateID),
 		})
@@ -594,8 +599,8 @@ func (s *Service) dispatchCommand(ctx context.Context, chatID int64, sessionID s
 			return "", false
 		}
 		return fmt.Sprintf(
-			"Task created: %s\nStatus: %s\nTitle: %s\nUse /status %s to inspect progress.",
-			task.ID, task.Status, review.FormatSafeTaskTitle(task.Title), task.ID,
+			"Task created: %s\nMode: %s\nStatus: %s\nTitle: %s\nUse /status %s to inspect progress.",
+			task.ID, domain.DefaultTaskMode(task.Mode), task.Status, review.FormatSafeTaskTitle(task.Title), task.ID,
 		), true
 
 	case CommandTasks:
@@ -909,6 +914,7 @@ func (s *Service) latestAssistantOutput(ctx context.Context, taskID string) stri
 func (s *Service) formatTaskStatus(ctx context.Context, sessionID string, task domain.Task) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Task: %s\n", task.ID)
+	fmt.Fprintf(&sb, "Mode: %s\n", domain.DefaultTaskMode(task.Mode))
 	fmt.Fprintf(&sb, "Status: %s (rev %d)\n", task.Status, task.Revision)
 	fmt.Fprintf(&sb, "Title: %s\n", review.FormatSafeTaskTitle(task.Title))
 	if task.NextStep != "" {
@@ -1027,7 +1033,7 @@ func isPermanentTelegramError(err error) bool {
 func formatStartMessage(sessionID string) string {
 	return fmt.Sprintf(
 		"Connected to new-agent (private chat session: %s).\n"+
-			"Send any text or /task <goal> to create a durable task.\n"+
+			"Send plain text to start a conversation task, or /task <goal> to create an execution task.\n"+
 			"Send /help to see all task and approval commands.",
 		sessionID,
 	)
@@ -1036,7 +1042,8 @@ func formatStartMessage(sessionID string) string {
 func formatHelpMessage() string {
 	return strings.Join([]string{
 		"Available commands:",
-		"- <text> or /task <goal> : Create a new durable task in this chat",
+		"- <text> : Start a conversation task in this chat",
+		"- /task <goal> : Create an execution task in this chat",
 		"- /tasks : List recent tasks in this chat",
 		"- /status <id> : Inspect a task's status and latest output",
 		"- /pause <id> : Pause a task",
@@ -1062,7 +1069,7 @@ func formatTasksList(tasks []domain.Task) string {
 	fmt.Fprintf(&sb, "Tasks in this chat (%d shown of %d):\n", limit, len(tasks))
 	for i := 0; i < limit; i++ {
 		t := tasks[i]
-		fmt.Fprintf(&sb, "- %s [%s] %s\n", t.ID, t.Status, review.FormatSafeTaskTitle(t.Title))
+		fmt.Fprintf(&sb, "- %s [%s/%s] %s\n", t.ID, domain.DefaultTaskMode(t.Mode), t.Status, review.FormatSafeTaskTitle(t.Title))
 	}
 	sb.WriteString("Use /status <id> for details.")
 	return sb.String()

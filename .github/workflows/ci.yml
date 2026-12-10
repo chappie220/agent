@@ -49,6 +49,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate Raspberry Pi benchmark harness syntax
+        run: |
+          sh -n deploy/scripts/benchmark-pi5.sh
+          python3 - <<'PY'
+          import ast
+          import pathlib
+          import re
+
+          path = pathlib.Path("deploy/scripts/benchmark-pi5.sh")
+          source = path.read_text(encoding="utf-8")
+          embedded = re.findall(r"<<'PYEOF'\n(.*?)\nPYEOF", source, flags=re.S)
+          if len(embedded) != 2:
+              raise SystemExit(f"expected 2 embedded Python blocks, found {len(embedded)}")
+          for index, code in enumerate(embedded, start=1):
+              ast.parse(code, filename=f"{path}:python-block-{index}")
+          PY
+          sh deploy/scripts/benchmark-pi5.sh --dry-run
+
       - name: Download web dist
         uses: actions/download-artifact@v4
         with:

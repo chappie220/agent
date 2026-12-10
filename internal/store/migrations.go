@@ -260,6 +260,30 @@ CREATE INDEX IF NOT EXISTS idx_tool_approvals_binding
 	ON tool_approvals(task_id, action_id, tool_name, args_sha256, status);
 `,
 	},
+	{
+		version: 6,
+		name:    "completion_mode_and_evidence_ledger",
+		sql: `
+ALTER TABLE tasks ADD COLUMN mode TEXT NOT NULL DEFAULT 'execution';
+
+CREATE TABLE IF NOT EXISTS completion_evidence (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	run_id TEXT NOT NULL DEFAULT '',
+	criterion_fingerprint TEXT NOT NULL,
+	criterion_text TEXT NOT NULL,
+	artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+	artifact_path TEXT NOT NULL,
+	artifact_sha256 TEXT NOT NULL,
+	evidence_kind TEXT NOT NULL DEFAULT 'verify_file',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_completion_evidence_task
+	ON completion_evidence(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_completion_evidence_task_fp
+	ON completion_evidence(task_id, criterion_fingerprint, created_at);
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {

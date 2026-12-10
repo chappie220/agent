@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,8 +19,16 @@ import (
 // TestSchedulerCatchupPoliciesAndRestartIdempotency verifies both 'skip' and 'run_once'
 // catchup policies after simulated downtime, restart idempotency, and duplicate-trigger prevention.
 func TestSchedulerCatchupPoliciesAndRestartIdempotency(t *testing.T) {
+	var turn atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeFinalJSON(w, "Scheduled run complete.")
+		switch turn.Add(1) {
+		case 1:
+			writeToolCallJSON(w, "cron_write_1", "file_write", `{"path":"cron_catchup.txt","content":"catchup ok\n"}`)
+		case 2:
+			writeToolCallJSON(w, "cron_verify_1", "verify_file", `{"path":"cron_catchup.txt","contains":"catchup ok"}`)
+		default:
+			writeFinalJSON(w, "Scheduled run complete.")
+		}
 	}))
 	defer srv.Close()
 
@@ -173,8 +182,16 @@ func TestSchedulerCatchupPoliciesAndRestartIdempotency(t *testing.T) {
 // in the background via the non-busy-wait timer loop with zero HTTP/SSE clients connected,
 // and stops firing once disabled.
 func TestSchedulerBackgroundTimerWithoutClients(t *testing.T) {
+	var turn atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeFinalJSON(w, "Background timer task finished.")
+		switch turn.Add(1) {
+		case 1:
+			writeToolCallJSON(w, "bg_write_1", "file_write", `{"path":"bg_timer.txt","content":"timer ok\n"}`)
+		case 2:
+			writeToolCallJSON(w, "bg_verify_1", "verify_file", `{"path":"bg_timer.txt","contains":"timer ok"}`)
+		default:
+			writeFinalJSON(w, "Background timer task finished.")
+		}
 	}))
 	defer srv.Close()
 

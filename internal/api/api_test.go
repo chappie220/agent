@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -52,7 +54,7 @@ func TestAPIAuthTaskLifecycleAndSSE(t *testing.T) {
 							"id": "call_2",
 							"function": map[string]any{
 								"name":      "verify_file",
-								"arguments": `{"path":"hello.txt","contains":"hello from api e2e"}`,
+								"arguments": `{"path":"hello.txt","contains":"hello from api e2e","criterion":"hello.txt verified"}`,
 							},
 						}},
 					},
@@ -167,6 +169,9 @@ func TestAPIAuthTaskLifecycleAndSSE(t *testing.T) {
 	if r1.StatusCode != http.StatusCreated || created1.Duplicate || created1.Task.ID == "" {
 		t.Fatalf("create task 1 failed: status=%d body=%+v", r1.StatusCode, created1)
 	}
+	if created1.Task.Mode != domain.TaskModeExecution {
+		t.Fatalf("expected omitted mode to default to execution, got %q", created1.Task.Mode)
+	}
 
 	r2 := doAuthReq(http.MethodPost, ts.URL+"/api/tasks", createPayload)
 	var created2 struct {
@@ -182,9 +187,10 @@ func TestAPIAuthTaskLifecycleAndSSE(t *testing.T) {
 	// 4. Poll task detail until completed and verify artifact content endpoint.
 	deadline := time.Now().Add(5 * time.Second)
 	var detail struct {
-		Task      domain.Task       `json:"task"`
-		Artifacts []domain.Artifact `json:"artifacts"`
-		Steps     []domain.Step     `json:"steps"`
+		Task      domain.Task                 `json:"task"`
+		Artifacts []domain.Artifact           `json:"artifacts"`
+		Evidence  []domain.CompletionEvidence `json:"evidence"`
+		Steps     []domain.Step               `json:"steps"`
 	}
 	for time.Now().Before(deadline) {
 		rd := doAuthReq(http.MethodGet, ts.URL+"/api/tasks/"+created1.Task.ID, "")
@@ -198,8 +204,8 @@ func TestAPIAuthTaskLifecycleAndSSE(t *testing.T) {
 	if detail.Task.Status != domain.TaskCompleted {
 		t.Fatalf("expected completed task, got %s (err=%s)", detail.Task.Status, detail.Task.ErrorReason)
 	}
-	if len(detail.Artifacts) == 0 {
-		t.Fatalf("expected artifacts on completed task")
+	if len(detail.Artifacts) == 0 || len(detail.Evidence) != 1 {
+		t.Fatalf("expected artifacts and 1 completion evidence record on completed task, got artifacts=%d evidence=%d", len(detail.Artifacts), len(detail.Evidence))
 	}
 
 	// 5. Verify SSE catchup delivers sequenced events.
@@ -428,5 +434,228 @@ func TestAPISchedulesCRUDAndStructuredErrors(t *testing.T) {
 	_ = steerResp.Body.Close()
 	if steerResp.StatusCode != http.StatusConflict || errResp.Code != "invalid_transition" {
 		t.Fatalf("expected structured 409 invalid_transition, got status=%d body=%+v", steerResp.StatusCode, errResp)
+	}
+}
+
+func TestAPITaskModeValidationAndConversationCompletion(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "Direct conversational answer."},
+			}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "workspace")
+	artDir := filepath.Join(dir, "artifacts")
+	st, err := store.Open(filepath.Join(dir, "agent.db"), artDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tr, err := tools.NewRunner(st, wsDir, 1)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	cfg := config.Config{
+		AppName:         "new-agent",
+		DataDir:         dir,
+		WorkspaceDir:    wsDir,
+		ArtifactsDir:    artDir,
+		MaxAgentTurns:   2,
+		MaxHeavyTools:   1,
+		PairingCode:     "mode-pair-code",
+		AuthSecret:      "mode-secret-key",
+		DefaultProvider: "openai-compatible",
+		DefaultBaseURL:  mockLLM.URL,
+		DefaultModel:    "fixture-model",
+	}
+	rt := runtime.New(cfg, st, tr)
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("start runtime: %v", err)
+	}
+	defer rt.Stop()
+
+	srv, err := NewServer(cfg, st, rt, fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("<!doctype html><html><body>ok</body></html>")},
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pairResp, err := http.Post(ts.URL+"/api/auth/pair", "application/json", bytes.NewBufferString(`{"pairing_code":"mode-pair-code"}`))
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	var pairBody struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairBody)
+	_ = pairResp.Body.Close()
+
+	doReq := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, bytes.NewBufferString(body))
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+pairBody.Token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do req %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Invalid mode returns 400 invalid_input.
+	badMode := doReq(http.MethodPost, "/api/tasks", `{"session_id":"default","mode":"bogus","goal":"hello"}`)
+	var errResp struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(badMode.Body).Decode(&errResp)
+	_ = badMode.Body.Close()
+	if badMode.StatusCode != http.StatusBadRequest || errResp.Code != "invalid_input" {
+		t.Fatalf("expected 400 invalid_input for bad mode, got status=%d code=%q", badMode.StatusCode, errResp.Code)
+	}
+
+	// 2. Explicit conversation mode persists and completes on direct assistant text.
+	convResp := doReq(http.MethodPost, "/api/tasks", `{"session_id":"default","mode":"conversation","goal":"Say hello"}`)
+	var created struct {
+		Task domain.Task `json:"task"`
+	}
+	_ = json.NewDecoder(convResp.Body).Decode(&created)
+	_ = convResp.Body.Close()
+	if convResp.StatusCode != http.StatusCreated || created.Task.Mode != domain.TaskModeConversation {
+		t.Fatalf("expected conversation task created, got status=%d task=%+v", convResp.StatusCode, created.Task)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var detail struct {
+		Task     domain.Task                 `json:"task"`
+		Evidence []domain.CompletionEvidence `json:"evidence"`
+	}
+	for time.Now().Before(deadline) {
+		rd := doReq(http.MethodGet, "/api/tasks/"+created.Task.ID, "")
+		_ = json.NewDecoder(rd.Body).Decode(&detail)
+		_ = rd.Body.Close()
+		if detail.Task.Status == domain.TaskCompleted || detail.Task.Status == domain.TaskFailed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if detail.Task.Status != domain.TaskCompleted || detail.Task.Mode != domain.TaskModeConversation {
+		t.Fatalf("expected conversation task completed, got status=%s mode=%s err=%s", detail.Task.Status, detail.Task.Mode, detail.Task.ErrorReason)
+	}
+}
+
+func TestAPIArtifactContentRejectsSymlinkEscape(t *testing.T) {
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "workspace")
+	artDir := filepath.Join(dir, "artifacts")
+	outsideDir := filepath.Join(dir, "outside")
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o750); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	outsideSecret := filepath.Join(outsideDir, "secret.env")
+	if err := os.WriteFile(outsideSecret, []byte("TOP_SECRET_API_KEY=sk-never-serve"), 0o640); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+	normalFile := filepath.Join(wsDir, "report.txt")
+	if err := os.WriteFile(normalFile, []byte("safe workspace content"), 0o640); err != nil {
+		t.Fatalf("write normal file: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(dir, "agent.db"), artDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	tr, err := tools.NewRunner(st, wsDir, 1)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	cfg := config.Config{
+		AppName:      "new-agent",
+		DataDir:      dir,
+		WorkspaceDir: wsDir,
+		ArtifactsDir: artDir,
+		PairingCode:  "art-pair-code",
+		AuthSecret:   "art-secret-key",
+	}
+	rt := runtime.New(cfg, st, tr)
+	srv, err := NewServer(cfg, st, rt, fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("<!doctype html><html><body>ok</body></html>")},
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pairResp, err := http.Post(ts.URL+"/api/auth/pair", "application/json", bytes.NewBufferString(`{"pairing_code":"art-pair-code"}`))
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	var pairBody struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairBody)
+	_ = pairResp.Body.Close()
+
+	ctx := context.Background()
+	task, _, err := st.CreateTask(ctx, store.CreateTaskInput{SessionID: "default", Goal: "Artifact download test"})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	art, err := st.RegisterExistingArtifact(ctx, task.ID, "run_1", "", "report.txt", "file", normalFile, "", 0, "text/plain", false)
+	if err != nil {
+		t.Fatalf("register normal artifact: %v", err)
+	}
+
+	getArt := func(artID string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/artifacts/"+artID+"/content", nil)
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+pairBody.Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do req: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, string(b)
+	}
+
+	// 1. Valid workspace artifact downloads normally.
+	code, body := getArt(art.ID)
+	if code != http.StatusOK || body != "safe workspace content" {
+		t.Fatalf("expected 200 safe workspace content, got status=%d body=%q", code, body)
+	}
+
+	// 2. Replace registered workspace file with a symlink pointing outside workspace -> must return 403 and never leak secret.
+	if err := os.Remove(normalFile); err != nil {
+		t.Fatalf("remove normal file: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, normalFile); err != nil {
+		t.Fatalf("create escaping symlink: %v", err)
+	}
+	code, body = getArt(art.ID)
+	if code != http.StatusForbidden || strings.Contains(body, "TOP_SECRET_API_KEY") {
+		t.Fatalf("expected 403 Forbidden without leaking secret, got status=%d body=%q", code, body)
 	}
 }

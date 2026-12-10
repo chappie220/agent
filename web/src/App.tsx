@@ -28,6 +28,7 @@ import type {
   SkillSummary,
   Task,
   TaskDetailResponse,
+  TaskMode,
   ToolApproval,
   ToolReviewStatus,
 } from './types';
@@ -76,6 +77,7 @@ export function App() {
   const [schedBusy, setSchedBusy] = useState(false);
 
   // New goal form state
+  const [taskMode, setTaskMode] = useState<TaskMode>('execution');
   const [goal, setGoal] = useState('');
   const [acceptance, setAcceptance] = useState('');
   const [constraints, setConstraints] = useState('');
@@ -240,6 +242,7 @@ export function App() {
         'run.started',
         'step.recorded',
         'artifact.created',
+        'evidence.recorded',
         'message.appended',
         'schedule.created',
         'schedule.updated',
@@ -311,6 +314,7 @@ export function App() {
     try {
       const res = await createTask({
         session_id: 'default',
+        mode: taskMode,
         goal: goal.trim(),
         acceptance_criteria: acceptance.trim() || undefined,
         constraints: constraints.trim() || undefined,
@@ -939,6 +943,22 @@ export function App() {
             <h2>New Persistent Goal</h2>
             <form onSubmit={handleCreateTask} className="field" style={{ gap: '0.65rem' }}>
               <div className="field">
+                <label htmlFor="task-mode-select">Task Mode</label>
+                <select
+                  id="task-mode-select"
+                  className="input"
+                  value={taskMode}
+                  onChange={(e) => setTaskMode(e.target.value as TaskMode)}
+                >
+                  <option value="execution">
+                    execution (requires verified artifact evidence to complete)
+                  </option>
+                  <option value="conversation">
+                    conversation (may complete on final assistant reply)
+                  </option>
+                </select>
+              </div>
+              <div className="field">
                 <label htmlFor="goal-input">Goal</label>
                 <textarea
                   id="goal-input"
@@ -951,14 +971,15 @@ export function App() {
               </div>
               <div className="field">
                 <label htmlFor="acceptance-input">
-                  Acceptance Criteria (optional; requires verified artifact when set)
+                  Acceptance Criteria (optional; one per line — each requires verified artifact
+                  evidence in execution mode)
                 </label>
-                <input
+                <textarea
                   id="acceptance-input"
-                  className="input"
+                  className="textarea"
                   value={acceptance}
                   onChange={(e) => setAcceptance(e.target.value)}
-                  placeholder="e.g. report.md exists and contains summary"
+                  placeholder="e.g.&#10;- report.md exists and contains summary&#10;- checklist.txt exists"
                 />
               </div>
               <div className="field">
@@ -995,7 +1016,10 @@ export function App() {
                   >
                     <div className="task-head">
                       <strong>{t.title}</strong>
-                      <span className={`badge ${t.status}`}>{t.status}</span>
+                      <div className="row">
+                        <span className="status-pill">{t.mode ?? 'execution'}</span>
+                        <span className={`badge ${t.status}`}>{t.status}</span>
+                      </div>
                     </div>
                     <div className="muted">
                       {t.parent_task_id ? `subtask of ${t.parent_task_id} · ` : ''}
@@ -1032,7 +1056,10 @@ export function App() {
               <>
                 <div className="task-head">
                   <strong>{activeTask.title}</strong>
-                  <span className={`badge ${activeTask.status}`}>{activeTask.status}</span>
+                  <div className="row">
+                    <span className="status-pill">{activeTask.mode ?? 'execution'}</span>
+                    <span className={`badge ${activeTask.status}`}>{activeTask.status}</span>
+                  </div>
                 </div>
                 <div className="muted mono">
                   {activeTask.id} · rev {activeTask.revision} · steps {activeTask.usage.steps}/
@@ -1194,6 +1221,25 @@ export function App() {
                               </button>
                             </div>
                           )}
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {taskDetail && taskDetail.evidence && taskDetail.evidence.length > 0 && (
+                  <>
+                    <h3>Completion Evidence ({taskDetail.evidence.length})</h3>
+                    <div className="artifact-list">
+                      {taskDetail.evidence.map((ev) => (
+                        <div key={ev.id} className="artifact-row">
+                          <div className="task-head">
+                            <strong>{ev.criterion_text}</strong>
+                            <span className="badge completed">{ev.evidence_kind}</span>
+                          </div>
+                          <div className="muted mono">
+                            artifact={ev.artifact_id} · sha256:{ev.artifact_sha256.slice(0, 12)}
+                          </div>
                         </div>
                       ))}
                     </div>

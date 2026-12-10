@@ -19,6 +19,13 @@ const (
 	TaskFailed           TaskStatus = "failed"
 )
 
+type TaskMode string
+
+const (
+	TaskModeConversation TaskMode = "conversation"
+	TaskModeExecution    TaskMode = "execution"
+)
+
 type RunStatus string
 
 const (
@@ -76,6 +83,7 @@ type Task struct {
 	ID                 string           `json:"id"`
 	SessionID          string           `json:"session_id"`
 	ParentTaskID       string           `json:"parent_task_id,omitempty"`
+	Mode               TaskMode         `json:"mode"`
 	Title              string           `json:"title"`
 	Goal               string           `json:"goal"`
 	Constraints        string           `json:"constraints,omitempty"`
@@ -148,6 +156,25 @@ type Artifact struct {
 	MimeType  string    `json:"mime_type"`
 	Verified  bool      `json:"verified"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+type CriterionSpec struct {
+	Index       int    `json:"index"`
+	Text        string `json:"text"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+type CompletionEvidence struct {
+	ID                   string    `json:"id"`
+	TaskID               string    `json:"task_id"`
+	RunID                string    `json:"run_id"`
+	CriterionFingerprint string    `json:"criterion_fingerprint"`
+	CriterionText        string    `json:"criterion_text"`
+	ArtifactID           string    `json:"artifact_id"`
+	ArtifactPath         string    `json:"artifact_path"`
+	ArtifactSHA256       string    `json:"artifact_sha256"`
+	EvidenceKind         string    `json:"evidence_kind"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 type Event struct {

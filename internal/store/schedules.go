@@ -470,6 +470,7 @@ func (s *Store) TriggerScheduleRun(
 	task := domain.Task{
 		ID:                 "task_" + uuid.NewString()[:12],
 		SessionID:          sc.SessionID,
+		Mode:               domain.TaskModeExecution,
 		Title:              sc.Title,
 		Goal:               sc.Goal,
 		Constraints:        sc.Constraints,
@@ -487,11 +488,11 @@ func (s *Store) TriggerScheduleRun(
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO tasks(
-			id, session_id, parent_task_id, title, goal, constraints, acceptance_criteria,
+			id, session_id, parent_task_id, mode, title, goal, constraints, acceptance_criteria,
 			next_step, status, revision, active_run_id, error_reason,
 			budget_json, usage_json, wakeup_json, idempotency_key, created_at, updated_at
-		) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', ?, ?, ?)`,
-		task.ID, task.SessionID, task.Title, task.Goal, task.Constraints,
+		) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', ?, ?, ?)`,
+		task.ID, task.SessionID, string(task.Mode), task.Title, task.Goal, task.Constraints,
 		task.AcceptanceCriteria, task.NextStep, string(task.Status), task.Revision,
 		string(budgetRaw), string(usageRaw), task.IdempotencyKey, nowStr(trigUTC), nowStr(trigUTC),
 	)

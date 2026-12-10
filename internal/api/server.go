@@ -360,6 +360,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SessionID          string            `json:"session_id"`
 		ParentTaskID       string            `json:"parent_task_id"`
+		Mode               string            `json:"mode"`
 		Title              string            `json:"title"`
 		Goal               string            `json:"goal"`
 		Constraints        string            `json:"constraints"`
@@ -375,9 +376,15 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "goal is required")
 		return
 	}
+	mode, err := domain.NormalizeTaskMode(req.Mode)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_input", err.Error())
+		return
+	}
 	task, dup, err := s.runtime.SubmitGoal(r.Context(), runtime.SubmitGoalInput{
 		SessionID:          req.SessionID,
 		ParentTaskID:       req.ParentTaskID,
+		Mode:               mode,
 		Title:              req.Title,
 		Goal:               req.Goal,
 		Constraints:        req.Constraints,
@@ -386,7 +393,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey:     req.IdempotencyKey,
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeMappedError(w, err, http.StatusBadRequest)
 		return
 	}
 	status := http.StatusCreated
@@ -431,6 +438,11 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	evidence, err := s.store.ListCompletionEvidence(ctx, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	subtasks, err := s.store.ListChildTasks(ctx, id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -456,6 +468,9 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	if artifacts == nil {
 		artifacts = []domain.Artifact{}
 	}
+	if evidence == nil {
+		evidence = []domain.CompletionEvidence{}
+	}
 	if subtasks == nil {
 		subtasks = []domain.Task{}
 	}
@@ -468,6 +483,7 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		"steps":       steps,
 		"invocations": invocations,
 		"artifacts":   artifacts,
+		"evidence":    evidence,
 		"subtasks":    subtasks,
 		"approvals":   approvals,
 	})
@@ -608,13 +624,13 @@ func (s *Server) handleGetArtifactContent(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !s.isAllowedArtifactPath(art.Path) {
-		writeError(w, http.StatusForbidden, "artifact path outside allowed directories")
-		return
-	}
-	f, err := os.Open(art.Path)
+	f, err := s.openArtifactFile(art.Path)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "artifact file missing on disk")
+		if errors.Is(err, fs.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "artifact file missing on disk")
+			return
+		}
+		writeError(w, http.StatusForbidden, "artifact path outside allowed directories")
 		return
 	}
 	defer f.Close()
@@ -845,25 +861,83 @@ func (s *Server) allowPairAttempt(ip string) bool {
 	return true
 }
 
-func (s *Server) isAllowedArtifactPath(p string) bool {
-	absPath, err := filepath.Abs(p)
-	if err != nil {
-		return false
+func (s *Server) allowedArtifactRoots() []string {
+	candidates := []string{s.cfg.WorkspaceDir, s.cfg.ArtifactsDir}
+	if s.store != nil {
+		candidates = append(candidates, s.store.ArtifactsDir())
 	}
-	for _, root := range []string{s.cfg.WorkspaceDir, s.cfg.ArtifactsDir} {
-		if root == "" {
+	seen := make(map[string]struct{}, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, root := range candidates {
+		trimmed := strings.TrimSpace(root)
+		if trimmed == "" {
 			continue
 		}
-		absRoot, err := filepath.Abs(root)
+		absRoot, err := filepath.Abs(trimmed)
 		if err != nil {
 			continue
 		}
-		rel, err := filepath.Rel(absRoot, absPath)
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return true
+		if _, dup := seen[absRoot]; dup {
+			continue
+		}
+		seen[absRoot] = struct{}{}
+		out = append(out, absRoot)
+	}
+	return out
+}
+
+// openArtifactFile opens rawPath strictly through os.Root confined to configured
+// workspace or artifacts directories so symlinks escaping allowed roots are rejected.
+func (s *Server) openArtifactFile(rawPath string) (*os.File, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return nil, fs.ErrPermission
+	}
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		return nil, fs.ErrPermission
+	}
+	for _, absRoot := range s.allowedArtifactRoots() {
+		rel, ok := relPathInsideRoot(absRoot, absPath)
+		if !ok {
+			continue
+		}
+		root, rerr := os.OpenRoot(absRoot)
+		if rerr != nil {
+			if errors.Is(rerr, fs.ErrNotExist) {
+				return nil, fs.ErrNotExist
+			}
+			return nil, fs.ErrPermission
+		}
+		f, oerr := root.Open(rel)
+		_ = root.Close()
+		if oerr != nil {
+			if errors.Is(oerr, fs.ErrNotExist) {
+				return nil, fs.ErrNotExist
+			}
+			return nil, fs.ErrPermission
+		}
+		info, serr := f.Stat()
+		if serr != nil || !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, fs.ErrPermission
+		}
+		return f, nil
+	}
+	return nil, fs.ErrPermission
+}
+
+func relPathInsideRoot(absRoot, absTarget string) (string, bool) {
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return rel, true
+	}
+	if realRoot, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
+		relReal, rerr2 := filepath.Rel(realRoot, absTarget)
+		if rerr2 == nil && relReal != "" && relReal != "." && relReal != ".." && !strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+			return relReal, true
 		}
 	}
-	return false
+	return "", false
 }
 
 func ensureSettingSecret(ctx context.Context, st *store.Store, key, override string, randBytes int) (string, error) {

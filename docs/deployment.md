@@ -164,6 +164,42 @@ Telegram integration is **disabled by default** and never blocks application sta
 - **Cross-chat & cross-session ownership checks:** Every task read/control and approval read/decision verifies that the referenced task or approval belongs to `telegram:<chat_id>`.
 - **Event notifications:** The Telegram service subscribes to Store events and sends pending approval alerts (with secret-redacted summary and `/approve <id>` / `/reject <id>` syntax) and terminal top-level task completion/failure notices **only** to the owning allowlisted chat, without noisy intermediate updates.
 
-### Validation Status (Pending Remote CI & Live Bot Test)
+### Validation Status (Remote CI Passed; Live Bot Test Pending)
 
-> **Not Live-Verified:** Telegram integration changes are **pending remote GitHub Actions CI verification** (fake-transport unit/integration tests) and **have not been tested with a real Telegram BotFather token or live Telegram Bot API**. Do not treat Telegram integration as live or production-verified until both remote CI and an authorized live bot test succeed.
+> **Not Live-Verified:** Telegram integration's fake-transport tests and ARM64 build passed in GitHub Actions runs `48473999655` and `48474227150`; it has **not** been tested with a real Telegram BotFather token or live Telegram Bot API. Do not treat the integration as live or production-verified until an authorized live bot test succeeds.
+
+## 10. Raspberry Pi 5 (2GB ARM64) Resource & Performance Benchmark
+
+Use `deploy/scripts/benchmark-pi5.sh` to measure peak RSS (`VmHWM` / sampled `VmRSS`), wall time, per-task latency (`min`/`p50`/`p95`/`max`), and throughput of a **prebuilt** `new-agent-linux-arm64` binary on a 2GB Raspberry Pi 5 without compiling on the host or requiring live LLM credentials.
+
+> **Synthetic vs. Real Target Distinction:** The default `--workload synthetic` mode runs an isolated local Python OpenAI-compatible SSE mock server and measures local binary startup, HTTP/SSE decoding, SQLite WAL persistence, `file_write` + `verify_file` completion-evidence overhead, and peak memory footprint only. It does **not** measure real external LLM latency, token generation speed, or production network behavior. Physical Raspberry Pi 5 hardware has **not** yet been benchmarked.
+
+### Running on a Raspberry Pi 5 (ARM64)
+
+1. Download the `new-agent-linux-arm64` artifact from a passing GitHub Actions run onto the Pi 5 and mark it executable:
+   ```sh
+   chmod +x ./new-agent-linux-arm64
+   ```
+2. Preview the benchmark configuration with `--dry-run`:
+   ```sh
+   sh deploy/scripts/benchmark-pi5.sh --dry-run --binary ./new-agent-linux-arm64
+   ```
+3. Run the default synthetic benchmark (no API keys required; executes mixed `conversation` and `execution` tasks with `verify_file` criteria):
+   ```sh
+   sh deploy/scripts/benchmark-pi5.sh \
+     --binary ./new-agent-linux-arm64 \
+     --tasks 20 \
+     --concurrency 2 \
+     --output pi5-synthetic-bench.json
+   ```
+4. *(Optional, requires explicit authorization and real credentials)* Run against a live OpenAI-compatible provider:
+   ```sh
+   NEW_AGENT_API_KEY="sk-..." sh deploy/scripts/benchmark-pi5.sh \
+     --binary ./new-agent-linux-arm64 \
+     --workload live \
+     --provider-url https://api.openai.com/v1 \
+     --model gpt-6-luna \
+     --tasks 4 \
+     --concurrency 1 \
+     --output pi5-live-bench.json
+   ```

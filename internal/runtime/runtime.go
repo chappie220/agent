@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +36,7 @@ type ProviderFactory func(domain.ProviderConfig) provider.Provider
 type SubmitGoalInput struct {
 	SessionID          string
 	ParentTaskID       string
+	Mode               domain.TaskMode
 	Title              string
 	Goal               string
 	Constraints        string
@@ -352,7 +356,11 @@ func (r *Runtime) Enqueue(taskID string) {
 func (r *Runtime) SubmitGoal(ctx context.Context, in SubmitGoalInput) (domain.Task, bool, error) {
 	goal := strings.TrimSpace(in.Goal)
 	if goal == "" {
-		return domain.Task{}, false, fmt.Errorf("goal is required")
+		return domain.Task{}, false, fmt.Errorf("%w: goal is required", store.ErrInvalidInput)
+	}
+	mode, err := domain.NormalizeTaskMode(string(in.Mode))
+	if err != nil {
+		return domain.Task{}, false, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
 	}
 	if in.SessionID == "" {
 		in.SessionID = "default"
@@ -360,6 +368,7 @@ func (r *Runtime) SubmitGoal(ctx context.Context, in SubmitGoalInput) (domain.Ta
 	task, dup, err := r.store.CreateTask(ctx, store.CreateTaskInput{
 		SessionID:          in.SessionID,
 		ParentTaskID:       in.ParentTaskID,
+		Mode:               mode,
 		Title:              strings.TrimSpace(in.Title),
 		Goal:               goal,
 		Constraints:        strings.TrimSpace(in.Constraints),
@@ -571,7 +580,7 @@ func (r *Runtime) executeTask(taskID string) {
 	usage := task.Usage
 	baseDurationMs := task.Usage.DurationMs
 	currentRev := task.Revision
-	verificationNudged := false
+	lastVerificationBlocker := ""
 	lastFailSig := ""
 	repeatFailCount := 0
 	startedAt := time.Now()
@@ -580,17 +589,8 @@ func (r *Runtime) executeTask(taskID string) {
 		if runCtx.Err() != nil {
 			return
 		}
-		if usage.Steps >= task.Budget.MaxSteps || usage.ToolCalls >= task.Budget.MaxToolCalls || (usage.TokensIn+usage.TokensOut) >= task.Budget.MaxTokens {
-			reason := fmt.Sprintf("budget exhausted (steps=%d/%d, tool_calls=%d/%d, tokens=%d/%d)",
-				usage.Steps, task.Budget.MaxSteps,
-				usage.ToolCalls, task.Budget.MaxToolCalls,
-				usage.TokensIn+usage.TokensOut, task.Budget.MaxTokens,
-			)
-			_, _ = r.store.AddStep(context.Background(), task.ID, run.ID, "finalize", "Budget exhausted", "failed", reason, "")
-			_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), task.ID, run.ID, currentRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
-			if wokenParentID != "" {
-				r.Enqueue(wokenParentID)
-			}
+		if isBudgetExhausted(usage, task.Budget) {
+			r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, lastVerificationBlocker)
 			return
 		}
 
@@ -746,31 +746,28 @@ func (r *Runtime) executeTask(taskID string) {
 			return
 		}
 
-		if strings.TrimSpace(task.AcceptanceCriteria) != "" {
-			hasVerified, verr := r.hasVerifiedArtifact(runCtx, task.ID)
+		if domain.DefaultTaskMode(task.Mode) == domain.TaskModeExecution {
+			evCheck, verr := r.evaluateExecutionCompletion(runCtx, task)
 			if verr != nil {
-				r.failRun(task.ID, run.ID, currentRev, "Artifact verification query failed", verr.Error(), usage)
+				r.failRun(task.ID, run.ID, currentRev, "Completion evidence verification failed", verr.Error(), usage)
 				return
 			}
-			if !hasVerified {
-				if !verificationNudged && usage.Steps < task.Budget.MaxSteps {
-					verificationNudged = true
-					_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "verify", "Verification evidence missing", "failed", "Acceptance criteria require at least one verified artifact before completion.", "Run verify_file or verification command")
-					_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "user", "Verification gate: acceptance criteria are set, but no verified artifact has been recorded yet. Please verify the deliverable with verify_file or exec_cmd before completing.", "", "", "")
-					updated, uerr := r.store.UpdateTaskFromRun(runCtx, task.ID, run.ID, currentRev, domain.TaskRunning, "Verify deliverable artifact to satisfy acceptance criteria", "", usage, nil)
-					if uerr != nil {
-						return
-					}
-					currentRev = updated.Revision
-					continue
+			if !evCheck.Satisfied {
+				lastVerificationBlocker = evCheck.Summary
+				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "verify", "Verification evidence missing", "failed", evCheck.Summary, evCheck.NextStep)
+				if isBudgetExhausted(usage, task.Budget) {
+					r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, lastVerificationBlocker)
+					return
 				}
-				reason := "acceptance criteria not verified: no verified artifact evidence recorded"
-				_, _ = r.store.AddStep(context.Background(), task.ID, run.ID, "verify", "Acceptance verification failed", "failed", reason, "")
-				_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), task.ID, run.ID, currentRev, domain.TaskFailed, "Provide verified artifact or steer task", reason, usage, nil)
-				if wokenParentID != "" {
-					r.Enqueue(wokenParentID)
+				if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "user", evCheck.Feedback, "", "", ""); err != nil {
+					return
 				}
-				return
+				updated, uerr := r.store.UpdateTaskFromRun(runCtx, task.ID, run.ID, currentRev, domain.TaskRunning, evCheck.NextStep, "", usage, nil)
+				if uerr != nil {
+					return
+				}
+				currentRev = updated.Revision
+				continue
 			}
 		}
 
@@ -783,6 +780,26 @@ func (r *Runtime) executeTask(taskID string) {
 	}
 }
 
+func isBudgetExhausted(usage domain.TaskUsage, budget domain.TaskBudget) bool {
+	return usage.Steps >= budget.MaxSteps || usage.ToolCalls >= budget.MaxToolCalls || (usage.TokensIn+usage.TokensOut) >= budget.MaxTokens
+}
+
+func (r *Runtime) failBudgetExhausted(taskID, runID string, expectedRev int64, usage domain.TaskUsage, budget domain.TaskBudget, verificationBlocker string) {
+	reason := fmt.Sprintf("budget exhausted (steps=%d/%d, tool_calls=%d/%d, tokens=%d/%d)",
+		usage.Steps, budget.MaxSteps,
+		usage.ToolCalls, budget.MaxToolCalls,
+		usage.TokensIn+usage.TokensOut, budget.MaxTokens,
+	)
+	if strings.TrimSpace(verificationBlocker) != "" {
+		reason += "; completion blocked by unsatisfied verification evidence: " + strings.TrimSpace(verificationBlocker)
+	}
+	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", "Budget exhausted", "failed", reason, "")
+	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
+	if wokenParentID != "" {
+		r.Enqueue(wokenParentID)
+	}
+}
+
 func (r *Runtime) failRun(taskID, runID string, expectedRev int64, title, reason string, usage domain.TaskUsage) {
 	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", title, "failed", reason, "Inspect error and resume or steer task")
 	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", reason, usage, nil)
@@ -791,17 +808,201 @@ func (r *Runtime) failRun(taskID, runID string, expectedRev int64, title, reason
 	}
 }
 
-func (r *Runtime) hasVerifiedArtifact(ctx context.Context, taskID string) (bool, error) {
-	arts, err := r.store.ListArtifacts(ctx, taskID)
+type executionCompletionCheck struct {
+	Satisfied bool
+	Summary   string
+	NextStep  string
+	Feedback  string
+}
+
+func (r *Runtime) evaluateExecutionCompletion(ctx context.Context, task domain.Task) (executionCompletionCheck, error) {
+	artifacts, err := r.store.ListArtifacts(ctx, task.ID)
 	if err != nil {
-		return false, err
+		return executionCompletionCheck{}, err
 	}
-	for _, a := range arts {
-		if a.Verified {
-			return true, nil
+	criteria := domain.ParseAcceptanceCriteria(task.AcceptanceCriteria)
+	if len(criteria) > 0 {
+		evidences, err := r.store.ListCompletionEvidence(ctx, task.ID)
+		if err != nil {
+			return executionCompletionCheck{}, err
+		}
+		artByID := make(map[string]domain.Artifact, len(artifacts))
+		for _, a := range artifacts {
+			artByID[a.ID] = a
+		}
+		evByFP := make(map[string][]domain.CompletionEvidence, len(evidences))
+		for _, ev := range evidences {
+			evByFP[ev.CriterionFingerprint] = append(evByFP[ev.CriterionFingerprint], ev)
+		}
+
+		var unsatisfied []string
+		for _, crit := range criteria {
+			list := evByFP[crit.Fingerprint]
+			satisfied := false
+			sawStale := false
+			for i := len(list) - 1; i >= 0; i-- {
+				ev := list[i]
+				if ev.TaskID != task.ID || ev.CriterionFingerprint != crit.Fingerprint || domain.CriterionFingerprint(ev.CriterionText) != crit.Fingerprint {
+					continue
+				}
+				art, ok := artByID[ev.ArtifactID]
+				if !ok || art.TaskID != task.ID || !art.Verified || art.Kind == "command_log" {
+					continue
+				}
+				if art.Path == "" || art.SHA256 == "" || art.Path != ev.ArtifactPath || art.SHA256 != ev.ArtifactSHA256 {
+					continue
+				}
+				if r.artifactFileMatchesSHA256(art.Path, ev.ArtifactSHA256) {
+					satisfied = true
+					break
+				}
+				sawStale = true
+			}
+			if !satisfied {
+				if sawStale {
+					unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [stale: verified file changed or missing on disk; re-run verify_file]", crit.Index, crit.Text))
+				} else {
+					unsatisfied = append(unsatisfied, fmt.Sprintf("%d. %s [missing: call verify_file with exact criterion text]", crit.Index, crit.Text))
+				}
+			}
+		}
+
+		if len(unsatisfied) == 0 {
+			return executionCompletionCheck{Satisfied: true}, nil
+		}
+
+		summary := fmt.Sprintf("%d of %d acceptance criteria lack valid current evidence: %s",
+			len(unsatisfied), len(criteria), strings.Join(unsatisfied, "; "))
+		nextStep := "Record valid verify_file evidence for each unsatisfied acceptance criterion"
+		feedback := strings.Join([]string{
+			"Verification gate: execution task cannot complete until every acceptance criterion has valid current evidence matching a stored verified artifact and on-disk SHA-256 hash.",
+			"Unsatisfied criteria:",
+			strings.Join(unsatisfied, "\n"),
+			"Call verify_file with the exact criterion text in 'criterion' (plus 'path' and optional 'contains') for each file-verifiable criterion. Command logs from exec_cmd are never completion evidence solely because exit status is 0. Never fabricate or claim unsupported test/external-action evidence; if a criterion cannot be verified with available tools, leave it unsatisfied and explain the blocker truthfully.",
+		}, "\n")
+		return executionCompletionCheck{
+			Satisfied: false,
+			Summary:   summary,
+			NextStep:  nextStep,
+			Feedback:  feedback,
+		}, nil
+	}
+
+	// Execution task with no explicit acceptance criteria: still cannot complete from prose alone.
+	sawCommandLog := false
+	sawStaleVerified := false
+	for i := len(artifacts) - 1; i >= 0; i-- {
+		a := artifacts[i]
+		if a.Kind == "command_log" {
+			sawCommandLog = true
+			continue
+		}
+		if !a.Verified || a.Path == "" || a.SHA256 == "" {
+			continue
+		}
+		if r.artifactFileMatchesSHA256(a.Path, a.SHA256) {
+			return executionCompletionCheck{Satisfied: true}, nil
+		}
+		sawStaleVerified = true
+	}
+
+	var summary string
+	switch {
+	case sawStaleVerified:
+		summary = "execution task requires current verified non-command-log artifact evidence; previously verified file changed or is missing on disk"
+	case sawCommandLog:
+		summary = "execution task cannot complete from prose or exec_cmd command_log artifacts alone; no explicit verified non-command-log artifact recorded"
+	default:
+		summary = "execution task cannot complete from prose alone; at least one explicit verified non-command-log artifact is required"
+	}
+	nextStep := "Verify deliverable artifact with verify_file before completing"
+	feedback := "Verification gate: " + summary + ". Run verify_file on your workspace deliverable to record explicit verified artifact evidence before completing. Never claim unsupported test/external-action evidence; if verification is unsupported, explain the blocker truthfully."
+	return executionCompletionCheck{
+		Satisfied: false,
+		Summary:   summary,
+		NextStep:  nextStep,
+		Feedback:  feedback,
+	}, nil
+}
+
+func (r *Runtime) allowedArtifactRoots() []string {
+	candidates := []string{r.cfg.WorkspaceDir, r.cfg.ArtifactsDir}
+	if r.store != nil {
+		candidates = append(candidates, r.store.ArtifactsDir())
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, root := range candidates {
+		trimmed := strings.TrimSpace(root)
+		if trimmed == "" {
+			continue
+		}
+		absRoot, err := filepath.Abs(trimmed)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[absRoot]; dup {
+			continue
+		}
+		seen[absRoot] = struct{}{}
+		out = append(out, absRoot)
+	}
+	return out
+}
+
+// artifactFileMatchesSHA256 opens rawPath strictly through os.Root confined to the
+// workspace or artifacts directories, verifies it is a regular file, and streams
+// its bytes through SHA-256 without loading the entire file into memory.
+func (r *Runtime) artifactFileMatchesSHA256(rawPath, expectedSHA string) bool {
+	if strings.TrimSpace(rawPath) == "" || strings.TrimSpace(expectedSHA) == "" {
+		return false
+	}
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		return false
+	}
+	for _, absRoot := range r.allowedArtifactRoots() {
+		rel, ok := relPathInsideRoot(absRoot, absPath)
+		if !ok {
+			continue
+		}
+		root, rerr := os.OpenRoot(absRoot)
+		if rerr != nil {
+			return false
+		}
+		f, oerr := root.Open(rel)
+		_ = root.Close()
+		if oerr != nil {
+			return false
+		}
+		info, serr := f.Stat()
+		if serr != nil || !info.Mode().IsRegular() {
+			_ = f.Close()
+			return false
+		}
+		h := sha256.New()
+		_, cerr := io.Copy(h, f)
+		_ = f.Close()
+		if cerr != nil {
+			return false
+		}
+		return hex.EncodeToString(h.Sum(nil)) == expectedSHA
+	}
+	return false
+}
+
+func relPathInsideRoot(absRoot, absTarget string) (string, bool) {
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err == nil && rel != "" && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return rel, true
+	}
+	if realRoot, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
+		relReal, rerr2 := filepath.Rel(realRoot, absTarget)
+		if rerr2 == nil && relReal != "" && relReal != "." && relReal != ".." && !strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+			return relReal, true
 		}
 	}
-	return false, nil
+	return "", false
 }
 
 func callProviderWithRetry(ctx context.Context, prov provider.Provider, req provider.CompletionRequest) (provider.CompletionResponse, error) {
