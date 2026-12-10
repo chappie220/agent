@@ -1,6 +1,6 @@
 # Project Checkpoint — new-agent
 
-Updated: 2026-12-10 (M3 vertical slice implemented; pending remote GitHub Actions CI; no local build/test/browser runs)  
+Updated: 2026-12-10 (M3 commit aa383f7329d22f3e0d3ee3a7d3d2b48e7e95457e; CI run 48450457163: web build passed, go vet failed on chromedp API mismatch; compatibility fix applied locally and awaits repush/retest; no local build/test/browser runs)  
 Host: Alpine Linux v3.24.4 (`aarch64`, `6.18.64-0-rpi`, 1984 MiB RAM, ~496 MiB exec ceiling)  
 Toolchains present on host (not invoked for compilation/tests/browser per user override): `go1.26.11 linux/arm64`, `node v24.22.3`, `npm 11.12.1`, `sqlite3 3.53.4`, `chromium 158.0.8127.36`
 

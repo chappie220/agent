@@ -259,17 +259,16 @@ func (t *Tool) Execute(ctx context.Context, tc tools.ToolContext, argsJSON strin
 	browserCtx, cancelBrowser := chromedp.NewContext(allocCtx)
 	defer cancelBrowser()
 
-	var title, finalURL, pageText string
-	var shotBuf []byte
-
-	cdpTasks := chromedp.Tasks{
+	if err := chromedp.Do(browserCtx,
 		chromedp.Navigate(targetURL.String()),
-		chromedp.WaitReady("body", chromedp.ByQuery),
-		chromedp.Location(&finalURL),
+		chromedp.WaitReady("body"),
+	); err != nil {
+		return tools.ToolResult{Heavy: true}, fmt.Errorf("browser navigate failed: %w", err)
 	}
 
-	if err := chromedp.Run(browserCtx, cdpTasks); err != nil {
-		return tools.ToolResult{Heavy: true}, fmt.Errorf("browser navigate failed: %w", err)
+	finalURL, err := chromedp.Run(browserCtx, chromedp.Location())
+	if err != nil {
+		return tools.ToolResult{Heavy: true}, fmt.Errorf("read browser location: %w", err)
 	}
 
 	// Re-validate final URL after navigation to defeat HTTP redirects into private/loopback hosts.
@@ -277,34 +276,45 @@ func (t *Tool) Execute(ctx context.Context, tc tools.ToolContext, argsJSON strin
 		return tools.ToolResult{Heavy: true}, fmt.Errorf("redirect target rejected: %w", err)
 	}
 
-	var followTasks chromedp.Tasks
 	for _, act := range actions {
+		var actionErr error
 		switch act.Type {
 		case "wait_visible":
-			followTasks = append(followTasks, chromedp.WaitVisible(act.Selector, chromedp.ByQuery))
+			actionErr = chromedp.Do(browserCtx, chromedp.WaitVisible(act.Selector))
 		case "type":
-			followTasks = append(followTasks,
-				chromedp.WaitVisible(act.Selector, chromedp.ByQuery),
-				chromedp.SendKeys(act.Selector, act.Text, chromedp.ByQuery),
+			actionErr = chromedp.Do(browserCtx,
+				chromedp.WaitVisible(act.Selector),
+				chromedp.SendKeys(act.Selector, act.Text),
 			)
 		case "click":
-			followTasks = append(followTasks,
-				chromedp.WaitVisible(act.Selector, chromedp.ByQuery),
-				chromedp.Click(act.Selector, chromedp.ByQuery),
+			actionErr = chromedp.Do(browserCtx,
+				chromedp.WaitVisible(act.Selector),
+				chromedp.Click(act.Selector),
 			)
 		}
-	}
-	followTasks = append(followTasks,
-		chromedp.Location(&finalURL),
-		chromedp.Title(&title),
-		chromedp.Text(readSelector, &pageText, chromedp.ByQuery),
-	)
-	if wantScreenshot {
-		followTasks = append(followTasks, chromedp.CaptureScreenshot(&shotBuf))
+		if actionErr != nil {
+			return tools.ToolResult{Heavy: true}, fmt.Errorf("browser action %q failed: %w", act.Type, actionErr)
+		}
 	}
 
-	if err := chromedp.Run(browserCtx, followTasks); err != nil {
-		return tools.ToolResult{Heavy: true}, fmt.Errorf("browser interaction failed: %w", err)
+	finalURL, err = chromedp.Run(browserCtx, chromedp.Location())
+	if err != nil {
+		return tools.ToolResult{Heavy: true}, fmt.Errorf("read final browser location: %w", err)
+	}
+	title, err := chromedp.Run(browserCtx, chromedp.Title())
+	if err != nil {
+		return tools.ToolResult{Heavy: true}, fmt.Errorf("read browser title: %w", err)
+	}
+	pageText, err := chromedp.Run(browserCtx, chromedp.Text(readSelector))
+	if err != nil {
+		return tools.ToolResult{Heavy: true}, fmt.Errorf("read browser text: %w", err)
+	}
+	var shotBuf []byte
+	if wantScreenshot {
+		shotBuf, err = chromedp.Run(browserCtx, chromedp.CaptureScreenshot())
+		if err != nil {
+			return tools.ToolResult{Heavy: true}, fmt.Errorf("capture browser screenshot: %w", err)
+		}
 	}
 
 	if _, err := ValidateURL(runCtx, finalURL, t.testAllowedOrigins); err != nil {
