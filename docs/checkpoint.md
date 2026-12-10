@@ -1,6 +1,6 @@
 # Project Checkpoint — new-agent
 
-Updated: 2026-12-10 (M4 tool execution review & human approval vertical slice implemented in working tree; NOT compiled/tested locally per user override; pending remote GitHub Actions CI and live OpenAI API credential validation; M3 committed as 20253245472abba4f661eb1c30b3c9b6f97e51b5 with Actions run 48451612263 passing)  
+Updated: 2026-12-10 (M4 tool execution review & human approval slice committed as 1e20c01de2227a0fdf16c0ce34da4657ca639a70; GitHub Actions run 48457177082 passed all jobs; no local compile/test per user override; live OpenAI API credential validation remains outstanding; M3 committed as 20253245472abba4f661eb1c30b3c9b6f97e51b5 with Actions run 48451612263 passing)  
 Host: Alpine Linux v3.24.4 (`aarch64`, `6.18.64-0-rpi`, 1984 MiB RAM, ~496 MiB exec ceiling)  
 Toolchains present on host (not invoked for compilation/tests/browser per user override): `go1.26.11 linux/arm64`, `node v24.22.3`, `npm 11.12.1`, `sqlite3 3.53.4`, `chromium 158.0.8127.36`
 
@@ -17,7 +17,7 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - [x] **M2**: Parent-child subtask lifecycle, persistent cron scheduler, recovery/event/cancel boundaries & deterministic tests (**passed remote CI on commit `e249a704cc6287330bfce7c253902e5f0da30a2f`, run `48447559648`; no local build/test**).
 - [x] **M3 software vertical slice** *(final code + dependency lockfiles verified on commit 20253245472abba4f661eb1c30b3c9b6f97e51b5, full Actions run 48451612263 passed. First run 48450457163 caught a chromedp API mismatch, fixed before passing runs 48450744822 and 48451612263. V1 NOT complete: live targets/deployment and browser egress hardening remain)*:
   - Implemented in this turn: Persona CRUD/active uniqueness/import-export, SQLite Memory CRUD/bounded Chinese search/correction/soft-delete, Progressive Skills metadata/on-demand body/versioning/failure counter/rollback/dir-sync, official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk v1.8.0`) stdio client + deterministic MCP fixture, `chromedp` (`github.com/chromedp/chromedp v0.24.1`) SSRF-guarded browser tool + CI headless Chrome test, Web UI panels, and Alpine OpenRC / Debian ARM64 systemd / WAL backup-restore deployment docs.
-- [ ] **M4 tool execution review & approval gate** *(code, tests, UI, and docs implemented in working tree; NOT compiled or executed locally; pending remote GitHub Actions CI verification and live OpenAI Responses API credential validation; V1 remains INCOMPLETE)*:
+- [x] **M4 tool execution review & approval gate software slice** *(commit `1e20c01de2227a0fdf16c0ce34da4657ca639a70`, GitHub Actions run `48457177082` passed; no local build/test; live OpenAI Responses API credential validation remains outstanding; V1 remains INCOMPLETE)*:
   - Mandatory central gate inside `tools.Runner.Run` for `exec_cmd` and `browser_interact` only (preserving M1-M3 behavior and `ActionID` idempotency).
   - Direct OpenAI Responses API (`https://api.openai.com/v1/responses`, `store: false`, `tools: []`, strict JSON schema `risk_score` integer `0..100` + bounded `reason`, env-only key/model, fail-closed on any config/API/timeout/refusal/schema error).
   - Risk threshold semantics: `<= 60` auto-allows exact payload; `> 60` persists a pending approval bound to `(TaskID, ActionID, ToolName, SHA-256(argsJSON))` and waits up to 5 minutes (default deny on timeout/cancel/restart; single-use approval executes exact payload once without a second review; no replay or mutated args).
@@ -45,7 +45,7 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - `web/src/types.ts`, `web/src/api.ts`, `web/src/App.tsx`, `web/src/styles.css`: Added pending approval banner with 5-minute countdown and Approve Once / Reject controls, SSE listeners for `tool.review` and `tool.approval.*`, task inspector approval history, and read-only Tool Review status/disclosure card in Settings.
 - `deploy/systemd/new-agent.env.example`, `deploy/openrc/new-agent.confd`, `docs/deployment.md`: Documented M4 env vars, fixed OpenAI endpoint, `<=60` vs `>60` threshold, 5-minute default-deny approval flow, dangerous `full_access` bypass warning, OpenAI data-disclosure notice, and non-sandbox/estimate disclaimer.
 
-## M4 Tests Added (Code Only — Not Executed Locally; Pending Remote CI)
+## M4 Tests Added (Passed in GitHub Actions run 48457177082; Not Executed Locally)
 
 - `internal/review`:
   - `TestOpenAIReviewerRequestShapeRedactionAndValidScores`
@@ -133,10 +133,17 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
    - Headless Chrome setup + `NEW_AGENT_RUN_BROWSER_TEST=1 go test -v -race -run TestBrowserRealHeadlessNavigateClickScreenshot ./internal/browser`
    - Linux ARM64 cross-builds (`dist/new-agent-linux-arm64` and `dist/mcp-fixture-linux-arm64`).
 
+## M4 Remote GitHub Actions CI Results
+
+- Exact head commit: `1e20c01de2227a0fdf16c0ce34da4657ca639a70`; run `48457177082` completed with conclusion `success`.
+- `web-build`: frontend typecheck and Vite production build passed; `web-dist` artifact uploaded.
+- `Go Test & ARM64 Build`: `go mod tidy`, `go vet ./...`, `go test -v -race ./...`, headless Chrome test against local `httptest`, Linux ARM64 binaries for `new-agent` and `mcp-fixture`, and artifact upload all passed.
+- These are GitHub-hosted CI results. No compilation, tests, frontend build, or browser was run locally. CI does not validate credentials or a live call to OpenAI.
+
 ## Explicit Unverified / Blocked Real-Target Items (V1 NOT Complete)
 
-1. **Live LLM Provider & Live OpenAI Reviewer**: No real `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` / `NEW_AGENT_REVIEW_API_KEY` configured or validated against live endpoints (including `https://api.openai.com/v1/responses` for M4 review); only deterministic mock/fixture providers and fake HTTP test servers are tested in CI.
-2. **M4 Remote CI Execution Pending**: M4 code, tests, and Web UI changes were statically authored without local compile/test execution per user override; remote GitHub Actions CI (`web-build`, `go vet`, `go test -race ./...`, headless Chrome test, ARM64 build) has not yet been run on the M4 diff.
+1. **Live LLM Provider**: No real `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` has been configured or validated against a live model-provider endpoint; CI uses deterministic mock/fixture providers.
+2. **Live OpenAI Reviewer Integration**: The M4 reviewer passed deterministic fake-server tests in GitHub Actions, but no real `NEW_AGENT_REVIEW_API_KEY` / `OPENAI_API_KEY` has been configured and no live Responses API call has been validated. The model-dependent risk score and its behavior against real prompts remain unverified.
 3. **Real User MCP Servers**: Real user MCP servers are **not authorized or configured**. `internal/mcp/fixture.go` (`cmd/mcp-fixture`) is strictly a deterministic local protocol test fixture, **not** a third-party production integration.
 4. **Real External Browser Targets**: CI validates real headless Chrome only against a local `httptest` interactive page via test-only origin injection; live external public websites have not been tested.
 5. **Real Hardware & Service Deployment**: Alpine OpenRC (`deploy/openrc/*`), Debian ARM64 systemd (`deploy/systemd/*`), logrotate, WAL backup/restore (`deploy/scripts/backup-restore.sh`), Raspberry Pi 5 runtime execution, and ARM64 memory/latency benchmarks have **not** been tested on physical hardware.
@@ -144,7 +151,6 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 
 ## Next Step
 
-1. Publish M4 diff and run GitHub Actions CI (`web-build`, `go vet`, `go test -race ./...`, headless Chrome test, ARM64 build) via parent workflow.
-2. Validate live OpenAI Responses API reviewer integration (`NEW_AGENT_REVIEW_API_KEY` + `NEW_AGENT_REVIEW_MODEL`) and live LLM provider credentials once authorized/available.
-3. Harden the browser's actual outbound network path against subresource SSRF and DNS rebinding, with tests in GitHub Actions only.
-4. Validate Raspberry Pi 5 / Debian ARM64 service deployment, backup/restore, and resource/performance baselines on real target hardware. V1 remains incomplete.
+1. Validate live OpenAI Responses API reviewer integration (`NEW_AGENT_REVIEW_API_KEY` + `NEW_AGENT_REVIEW_MODEL`) and the live LLM provider once authorized credentials are available.
+2. Harden the browser's actual outbound network path against subresource SSRF and DNS rebinding, with tests in GitHub Actions only.
+3. Validate Raspberry Pi 5 / Debian ARM64 service deployment, backup/restore, and resource/performance baselines on real target hardware. V1 remains incomplete.
