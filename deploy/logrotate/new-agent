@@ -1,0 +1,14 @@
+# Example /etc/logrotate.d/new-agent (primarily for Alpine OpenRC file logs;
+# Debian systemd journald handles rotation via /etc/systemd/journald.conf).
+# UNTESTED ON LIVE HOST.
+
+/var/log/new-agent/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0640 newagent newagent
+}

@@ -1,0 +1,304 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+)
+
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+var migrations = []migration{
+	{
+		version: 1,
+		name:    "initial_core_schema",
+		sql: `
+CREATE TABLE IF NOT EXISTS sessions (
+	id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	parent_task_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	goal TEXT NOT NULL,
+	constraints TEXT NOT NULL DEFAULT '',
+	acceptance_criteria TEXT NOT NULL DEFAULT '',
+	next_step TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	revision INTEGER NOT NULL DEFAULT 1,
+	active_run_id TEXT NOT NULL DEFAULT '',
+	error_reason TEXT NOT NULL DEFAULT '',
+	budget_json TEXT NOT NULL,
+	usage_json TEXT NOT NULL,
+	wakeup_json TEXT NOT NULL DEFAULT '',
+	idempotency_key TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency
+	ON tasks(session_id, idempotency_key) WHERE idempotency_key != '';
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS runs (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	session_id TEXT NOT NULL,
+	attempt_no INTEGER NOT NULL,
+	revision INTEGER NOT NULL,
+	status TEXT NOT NULL,
+	error TEXT NOT NULL DEFAULT '',
+	started_at TEXT NOT NULL,
+	finished_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, attempt_no);
+
+CREATE TABLE IF NOT EXISTS steps (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	seq INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	title TEXT NOT NULL,
+	status TEXT NOT NULL,
+	summary TEXT NOT NULL DEFAULT '',
+	next_step TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_steps_task ON steps(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS tool_invocations (
+	id TEXT PRIMARY KEY,
+	action_id TEXT NOT NULL,
+	attempt_id TEXT NOT NULL,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+	step_id TEXT NOT NULL DEFAULT '',
+	tool_name TEXT NOT NULL,
+	args_json TEXT NOT NULL,
+	status TEXT NOT NULL,
+	result_json TEXT NOT NULL DEFAULT '',
+	error TEXT NOT NULL DEFAULT '',
+	artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+	reconcile_key TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invocations_action_attempt
+	ON tool_invocations(action_id, attempt_id);
+CREATE INDEX IF NOT EXISTS idx_invocations_task ON tool_invocations(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+	id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	run_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	path TEXT NOT NULL,
+	sha256 TEXT NOT NULL,
+	size_bytes INTEGER NOT NULL,
+	mime_type TEXT NOT NULL,
+	verified INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_task ON artifacts(task_id, created_at);
+
+CREATE TABLE IF NOT EXISTS events (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_id TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL DEFAULT '',
+	run_id TEXT NOT NULL DEFAULT '',
+	type TEXT NOT NULL,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session ON events(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS messages (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	task_id TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL,
+	content TEXT NOT NULL,
+	tool_calls_json TEXT NOT NULL DEFAULT '',
+	tool_call_id TEXT NOT NULL DEFAULT '',
+	tool_name TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+`,
+	},
+	{
+		version: 2,
+		name:    "persona_memory_skills_schedules",
+		sql: `
+CREATE TABLE IF NOT EXISTS personas (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	identity TEXT NOT NULL DEFAULT '',
+	background TEXT NOT NULL DEFAULT '',
+	speaking_style TEXT NOT NULL DEFAULT '',
+	relationship TEXT NOT NULL DEFAULT '',
+	current_scene TEXT NOT NULL DEFAULT '',
+	preferences TEXT NOT NULL DEFAULT '',
+	example_dialogue TEXT NOT NULL DEFAULT '',
+	active INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+	id TEXT PRIMARY KEY,
+	category TEXT NOT NULL,
+	scope TEXT NOT NULL DEFAULT 'global',
+	key_name TEXT NOT NULL DEFAULT '',
+	content TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 1,
+	superseded_by TEXT NOT NULL DEFAULT '',
+	deleted INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(deleted, category, updated_at);
+
+CREATE TABLE IF NOT EXISTS skills (
+	name TEXT PRIMARY KEY,
+	description TEXT NOT NULL,
+	version INTEGER NOT NULL DEFAULT 1,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	failure_count INTEGER NOT NULL DEFAULT 0,
+	source_path TEXT NOT NULL DEFAULT '',
+	body_markdown TEXT NOT NULL DEFAULT '',
+	previous_body TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	title TEXT NOT NULL,
+	cron_expr TEXT NOT NULL,
+	goal TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	catchup_policy TEXT NOT NULL DEFAULT 'skip',
+	last_run_at TEXT NOT NULL DEFAULT '',
+	next_run_at TEXT NOT NULL DEFAULT '',
+	last_task_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+`,
+	},
+	{
+		version: 3,
+		name:    "m2_subtask_and_schedule_indexes",
+		sql: `
+ALTER TABLE schedules ADD COLUMN constraints TEXT NOT NULL DEFAULT '';
+ALTER TABLE schedules ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_schedules_enabled_next ON schedules(enabled, next_run_at);
+`,
+	},
+	{
+		version: 4,
+		name:    "m3_persona_memory_skills_indexes",
+		sql: `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_personas_single_active
+	ON personas(active) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS idx_memories_scope_key
+	ON memories(scope, key_name, deleted, superseded_by);
+CREATE INDEX IF NOT EXISTS idx_skills_enabled
+	ON skills(enabled, name);
+`,
+	},
+	{
+		version: 5,
+		name:    "m4_tool_approvals",
+		sql: `
+CREATE TABLE IF NOT EXISTS tool_approvals (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL DEFAULT '',
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	run_id TEXT NOT NULL DEFAULT '',
+	step_id TEXT NOT NULL DEFAULT '',
+	action_id TEXT NOT NULL,
+	tool_name TEXT NOT NULL,
+	args_sha256 TEXT NOT NULL,
+	args_summary TEXT NOT NULL DEFAULT '',
+	task_title TEXT NOT NULL DEFAULT '',
+	risk_score INTEGER NOT NULL,
+	review_reason TEXT NOT NULL DEFAULT '',
+	review_model TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL,
+	decision_note TEXT NOT NULL DEFAULT '',
+	expires_at TEXT NOT NULL,
+	decided_at TEXT NOT NULL DEFAULT '',
+	consumed_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_approvals_status_expires
+	ON tool_approvals(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_tool_approvals_task
+	ON tool_approvals(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_tool_approvals_binding
+	ON tool_approvals(task_id, action_id, tool_name, args_sha256, status);
+`,
+	},
+}
+
+func applyMigrations(db *sql.DB) error {
+	if _, err := db.Exec(`
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		);
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	for _, m := range migrations {
+		var exists int
+		if err := db.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, m.version).Scan(&exists); err != nil {
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+		if exists > 0 {
+			continue
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin migration %d: %w", m.version, err)
+		}
+		if _, err := tx.Exec(m.sql); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, datetime('now'))`,
+			m.version, m.name,
+		); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %d: %w", m.version, err)
+		}
+	}
+	return nil
+}

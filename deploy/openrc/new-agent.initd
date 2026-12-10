@@ -1,0 +1,37 @@
+#!/sbin/openrc-run
+# Example Alpine Linux OpenRC service for new-agent.
+# UNTESTED ON LIVE HOST — review paths, user, and permissions before installing to /etc/init.d/new-agent.
+
+name="new-agent"
+description="Persistent personal task-execution agent"
+
+: "${NEW_AGENT_USER:=newagent}"
+: "${NEW_AGENT_GROUP:=newagent}"
+: "${NEW_AGENT_BIN:=/usr/local/bin/new-agent}"
+: "${NEW_AGENT_ENV_FILE:=/etc/new-agent/new-agent.env}"
+: "${NEW_AGENT_LOG_DIR:=/var/log/new-agent}"
+: "${NEW_AGENT_DATA_DIR:=/var/lib/new-agent/data}"
+: "${NEW_AGENT_WORKSPACE_DIR:=/var/lib/new-agent/workspace}"
+
+command="${NEW_AGENT_BIN}"
+command_user="${NEW_AGENT_USER}:${NEW_AGENT_GROUP}"
+supervisor="supervise-daemon"
+supervise_daemon_args="--respawn-delay 5 --respawn-max 10 --stdout ${NEW_AGENT_LOG_DIR}/new-agent.log --stderr ${NEW_AGENT_LOG_DIR}/new-agent.log"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+depend() {
+	need net localmount
+	after firewall
+}
+
+start_pre() {
+	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_LOG_DIR}"
+	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_DATA_DIR}"
+	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_WORKSPACE_DIR}"
+	if [ -r "${NEW_AGENT_ENV_FILE}" ]; then
+		set -a
+		# shellcheck disable=SC1090
+		. "${NEW_AGENT_ENV_FILE}"
+		set +a
+	fi
+}

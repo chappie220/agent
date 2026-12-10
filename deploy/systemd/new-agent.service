@@ -1,0 +1,39 @@
+# Example Debian ARM64 systemd unit for new-agent.
+# UNTESTED ON LIVE HARDWARE — inspect paths and install to /etc/systemd/system/new-agent.service.
+
+[Unit]
+Description=new-agent Persistent Personal Agent
+Documentation=file:///usr/local/share/doc/new-agent/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=newagent
+Group=newagent
+WorkingDirectory=/var/lib/new-agent
+EnvironmentFile=-/etc/new-agent/new-agent.env
+ExecStart=/usr/local/bin/new-agent
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Resource caps suitable for Raspberry Pi / low-RAM ARM64 hosts
+MemoryHigh=384M
+MemoryMax=512M
+TasksMax=128
+LimitNOFILE=4096
+
+# Hardening (adjust ReadWritePaths if custom workspace/data paths are used)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/new-agent /var/log/new-agent
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=new-agent
+
+[Install]
+WantedBy=multi-user.target
