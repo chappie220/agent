@@ -119,15 +119,16 @@ verify_snapshot() {
 	fi
 
 	expected_db_sum="$(awk '
-		/^[[:space:]]*$/ { next }
+		/^[ \t]*$/ { next }
 		{
-			if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) {
+			hash = tolower(substr($0, 1, 64))
+			sep = substr($0, 65, 2)
+			name = substr($0, 67)
+			if (length(hash) != 64 || hash !~ /^[0-9a-f]+$/ || sep != "  " || name == "" || name ~ /[ \t\r\n]/) {
 				printf("malformed manifest line %d\n", NR) > "/dev/stderr"
 				exit 2
 			}
-			hash = tolower(substr($0, 1, 64))
-			name = substr($0, 67)
-			if (name == "" || name == "." || name == ".." || name == "SHA256SUMS" || index(name, "/") > 0 || index(name, "\\") > 0) {
+			if (name == "." || name == ".." || name == "SHA256SUMS" || index(name, "/") > 0 || index(name, "\\") > 0) {
 				printf("unsafe manifest filename %s on line %d\n", name, NR) > "/dev/stderr"
 				exit 2
 			}

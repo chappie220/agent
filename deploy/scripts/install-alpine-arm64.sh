@@ -90,16 +90,17 @@ verify_checksum() {
 	rel_target="${target_path#./}"
 	base="$(basename "$target_path")"
 	expected="$(awk -v rel="$rel_target" -v b="$base" '
-		/^[[:space:]]*$/ { next }
+		/^[ \t]*$/ { next }
 		{
-			if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) {
+			h = tolower(substr($0, 1, 64))
+			sep = substr($0, 65, 2)
+			f = substr($0, 67)
+			if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || sep != "  " || f == "" || f ~ /[ \t\r\n]/) {
 				printf("error: malformed checksum line %d\n", NR) > "/dev/stderr"
 				exit 2
 			}
-			h = tolower(substr($0, 1, 64))
-			f = substr($0, 67)
 			sub(/^\.\//, "", f)
-			if (f == "" || f ~ /^\// || f ~ /(^|\/)\.\.(\/|$)/) {
+			if (f == "" || substr(f, 1, 1) == "/" || f == ".." || substr(f, 1, 3) == "../" || index(f, "/../") > 0 || (length(f) >= 3 && substr(f, length(f) - 2) == "/..")) {
 				printf("error: unsafe path %s on checksum line %d\n", f, NR) > "/dev/stderr"
 				exit 2
 			}

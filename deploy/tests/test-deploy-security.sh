@@ -22,9 +22,22 @@ fail() {
 }
 
 test_openrc_env_validation() {
-	# Load validate_env_file from deploy/openrc/new-agent.initd without running OpenRC.
+	# Load validate_env_file & check_maintenance_lock from deploy/openrc/new-agent.initd
+	# without running OpenRC; provide RC_SVCNAME (which OpenRC sets at runtime) and restore it.
+	if [ "${RC_SVCNAME+set}" = "set" ]; then
+		saved_rc_svcname="$RC_SVCNAME"
+		had_rc_svcname=1
+	else
+		had_rc_svcname=0
+	fi
+	RC_SVCNAME="new-agent"
 	# shellcheck disable=SC1091
 	. "${REPO_ROOT}/deploy/openrc/new-agent.initd"
+	if [ "$had_rc_svcname" -eq 1 ]; then
+		RC_SVCNAME="$saved_rc_svcname"
+	else
+		unset RC_SVCNAME
+	fi
 
 	env_dir="${TMP_ROOT}/etc-new-agent"
 	mkdir -p "$env_dir"
@@ -256,7 +269,7 @@ SHIM
 			sha256sum "$rel"
 		done > SHA256SUMS
 		LC_ALL=C find . -type f ! -path './SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort > "${TMP_ROOT}/b_actual.files"
-		awk '{ if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) exit 2; print substr($0, 67) }' SHA256SUMS | LC_ALL=C sort > "${TMP_ROOT}/b_manifest.files"
+		awk '{ h = substr($0, 1, 64); f = substr($0, 67); if (length(h) != 64 || h !~ /^[0-9a-fA-F]+$/ || substr($0, 65, 2) != "  " || f == "" || f ~ /[ \t\r\n]/) exit 2; print f }' SHA256SUMS | LC_ALL=C sort > "${TMP_ROOT}/b_manifest.files"
 		diff -u "${TMP_ROOT}/b_actual.files" "${TMP_ROOT}/b_manifest.files" >/dev/null
 		sha256sum -c SHA256SUMS >/dev/null
 		sh "${REPO_ROOT}/deploy/scripts/install-alpine-arm64.sh" --allow-non-arm64 --dry-run >/dev/null

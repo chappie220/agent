@@ -191,7 +191,7 @@ jobs:
           (
             cd "$TMP_VERIFY/new-agent-ci-linux-arm64"
             LC_ALL=C find . -type f ! -path './SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort > "${TMP_VERIFY}/actual.files"
-            awk '{ if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) exit 2; f = substr($0, 67); if (f ~ /^\// || f ~ /(^|\/)\.\.(\/|$)/) exit 3; print f }' SHA256SUMS | LC_ALL=C sort > "${TMP_VERIFY}/manifest.files"
+            awk '{ h = substr($0, 1, 64); f = substr($0, 67); if (length(h) != 64 || h !~ /^[0-9a-fA-F]+$/ || substr($0, 65, 2) != "  " || f == "" || f ~ /[ \t\r\n]/) exit 2; if (substr(f, 1, 1) == "/" || f == ".." || substr(f, 1, 3) == "../" || index(f, "/../") > 0 || (length(f) >= 3 && substr(f, length(f) - 2) == "/..")) exit 3; print f }' SHA256SUMS | LC_ALL=C sort > "${TMP_VERIFY}/manifest.files"
             diff -u "${TMP_VERIFY}/actual.files" "${TMP_VERIFY}/manifest.files"
             sha256sum -c SHA256SUMS
             sh deploy/scripts/install-alpine-arm64.sh --allow-non-arm64 --dry-run

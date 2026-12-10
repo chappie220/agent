@@ -17,7 +17,7 @@ command="${NEW_AGENT_BIN}"
 command_user="${NEW_AGENT_USER}:${NEW_AGENT_GROUP}"
 supervisor="supervise-daemon"
 supervise_daemon_args="--respawn-delay 5 --respawn-max 10 --stdout ${NEW_AGENT_LOG_DIR}/new-agent.log --stderr ${NEW_AGENT_LOG_DIR}/new-agent.log"
-pidfile="/run/${RC_SVCNAME}.pid"
+pidfile="/run/${RC_SVCNAME:-new-agent}.pid"
 
 depend() {
 	need net localmount
