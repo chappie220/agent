@@ -154,6 +154,56 @@ export interface Schedule {
   updated_at: string;
 }
 
+export interface AgentPersona {
+  id: string;
+  name: string;
+  identity: string;
+  background: string;
+  speaking_style: string;
+  relationship: string;
+  current_scene: string;
+  preferences: string;
+  example_dialogue: string;
+  active: boolean;
+  updated_at: string;
+}
+
+export interface Memory {
+  id: string;
+  category: string;
+  scope: string;
+  key: string;
+  content: string;
+  source?: string;
+  version: number;
+  superseded_by?: string;
+  deleted: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  version: number;
+  enabled: boolean;
+  failure_count: number;
+  source_path?: string;
+  updated_at: string;
+}
+
+export interface Skill extends SkillSummary {
+  body_markdown: string;
+  previous_body?: string;
+}
+
+export interface MCPServerStatus {
+  name: string;
+  command: string;
+  connected: boolean;
+  tool_names: string[];
+}
+
 export interface SnapshotResponse {
   app_name: string;
   session_id: string;
@@ -162,6 +212,11 @@ export interface SnapshotResponse {
   tasks: Task[];
   messages: Message[];
   schedules: Schedule[];
+  active_persona?: AgentPersona | null;
+  personas?: AgentPersona[];
+  memories?: Memory[];
+  skills?: SkillSummary[];
+  mcp_servers?: MCPServerStatus[];
   provider: ProviderConfig;
 }
 

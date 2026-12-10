@@ -1,0 +1,425 @@
+package api
+
+import (
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/local/new-agent/internal/domain"
+	"github.com/local/new-agent/internal/store"
+)
+
+// --- Personas ---
+
+func (s *Server) handleListPersonas(w http.ResponseWriter, r *http.Request) {
+	personas, err := s.store.ListPersonas(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if personas == nil {
+		personas = []domain.AgentPersona{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"personas": personas})
+}
+
+func (s *Server) handleCreatePersona(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID              string `json:"id"`
+		Name            string `json:"name"`
+		Identity        string `json:"identity"`
+		Background      string `json:"background"`
+		SpeakingStyle   string `json:"speaking_style"`
+		Relationship    string `json:"relationship"`
+		CurrentScene    string `json:"current_scene"`
+		Preferences     string `json:"preferences"`
+		ExampleDialogue string `json:"example_dialogue"`
+		Active          bool   `json:"active"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	p, err := s.store.CreatePersona(r.Context(), store.CreatePersonaInput{
+		ID:              req.ID,
+		Name:            req.Name,
+		Identity:        req.Identity,
+		Background:      req.Background,
+		SpeakingStyle:   req.SpeakingStyle,
+		Relationship:    req.Relationship,
+		CurrentScene:    req.CurrentScene,
+		Preferences:     req.Preferences,
+		ExampleDialogue: req.ExampleDialogue,
+		Active:          req.Active,
+	})
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"persona": p})
+}
+
+func (s *Server) handleGetPersona(w http.ResponseWriter, r *http.Request) {
+	p, err := s.store.GetPersona(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
+}
+
+func (s *Server) handleUpdatePersona(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name            *string `json:"name"`
+		Identity        *string `json:"identity"`
+		Background      *string `json:"background"`
+		SpeakingStyle   *string `json:"speaking_style"`
+		Relationship    *string `json:"relationship"`
+		CurrentScene    *string `json:"current_scene"`
+		Preferences     *string `json:"preferences"`
+		ExampleDialogue *string `json:"example_dialogue"`
+		Active          *bool   `json:"active"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	p, err := s.store.UpdatePersona(r.Context(), r.PathValue("id"), store.UpdatePersonaInput{
+		Name:            req.Name,
+		Identity:        req.Identity,
+		Background:      req.Background,
+		SpeakingStyle:   req.SpeakingStyle,
+		Relationship:    req.Relationship,
+		CurrentScene:    req.CurrentScene,
+		Preferences:     req.Preferences,
+		ExampleDialogue: req.ExampleDialogue,
+		Active:          req.Active,
+	})
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
+}
+
+func (s *Server) handleActivatePersona(w http.ResponseWriter, r *http.Request) {
+	p, err := s.store.ActivatePersona(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"persona": p})
+}
+
+func (s *Server) handleDeletePersona(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeletePersona(r.Context(), id); err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (s *Server) handleExportPersonas(w http.ResponseWriter, r *http.Request) {
+	raw, err := s.store.ExportPersonasJSON(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="personas-export.json"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) handleImportPersonas(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodySize))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_body", err.Error())
+		return
+	}
+	imported, err := s.store.ImportPersonasJSON(r.Context(), raw)
+	if err != nil {
+		writeMappedError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"imported": len(imported),
+		"personas": imported,
+	})
+}
+
+// --- Memories ---
+
+func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	category := strings.TrimSpace(r.URL.Query().Get("category"))
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	includeDeleted := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleted")), "true")
+	includeSuperseded := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_superseded")), "true")
+
+	limit := 0
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			limit = n
+		}
+	}
+
+	var mems []domain.Memory
+	var err error
+	if q != "" {
+		mems, err = s.store.SearchMemories(r.Context(), store.MemorySearchInput{
+			Query:    q,
+			Scope:    scope,
+			Category: category,
+			Limit:    limit,
+		})
+	} else {
+		mems, err = s.store.ListMemories(r.Context(), store.MemoryFilter{
+			Category:          category,
+			Scope:             scope,
+			IncludeDeleted:    includeDeleted,
+			IncludeSuperseded: includeSuperseded,
+			Limit:             limit,
+		})
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if mems == nil {
+		mems = []domain.Memory{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"memories": mems})
+}
+
+func (s *Server) handleCreateMemory(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Category           string `json:"category"`
+		Scope              string `json:"scope"`
+		Key                string `json:"key"`
+		Content            string `json:"content"`
+		Source             string `json:"source"`
+		ReplaceExistingKey bool   `json:"replace_existing_key"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	m, err := s.store.CreateMemory(r.Context(), store.CreateMemoryInput{
+		Category:           req.Category,
+		Scope:              req.Scope,
+		Key:                req.Key,
+		Content:            req.Content,
+		Source:             req.Source,
+		ReplaceExistingKey: req.ReplaceExistingKey,
+	})
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"memory": m})
+}
+
+func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request) {
+	m, err := s.store.GetMemory(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"memory": m})
+}
+
+func (s *Server) handleCorrectMemory(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Content string `json:"content"`
+		Source  string `json:"source"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	m, err := s.store.CorrectMemory(r.Context(), r.PathValue("id"), req.Content, req.Source)
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"memory": m})
+}
+
+func (s *Server) handleDeleteMemory(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.DeleteMemory(r.Context(), id); err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+// --- Skills ---
+
+func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
+	enabledOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("enabled")), "true")
+	skills, err := s.store.ListSkillSummaries(r.Context(), enabledOnly)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if skills == nil {
+		skills = []domain.SkillSummary{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skills": skills})
+}
+
+func (s *Server) handleCreateSkill(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name         string `json:"name"`
+		Description  string `json:"description"`
+		Enabled      *bool  `json:"enabled"`
+		SourcePath   string `json:"source_path"`
+		BodyMarkdown string `json:"body_markdown"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	sk, err := s.store.CreateSkill(r.Context(), store.CreateSkillInput{
+		Name:         req.Name,
+		Description:  req.Description,
+		Enabled:      req.Enabled,
+		SourcePath:   req.SourcePath,
+		BodyMarkdown: req.BodyMarkdown,
+	})
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"skill": sk})
+}
+
+func (s *Server) handleGetSkill(w http.ResponseWriter, r *http.Request) {
+	sk, err := s.store.GetSkill(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skill": sk})
+}
+
+func (s *Server) handleUpdateSkill(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Description   *string `json:"description"`
+		Enabled       *bool   `json:"enabled"`
+		SourcePath    *string `json:"source_path"`
+		BodyMarkdown  *string `json:"body_markdown"`
+		ResetFailures bool    `json:"reset_failures"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	sk, err := s.store.UpdateSkill(r.Context(), r.PathValue("name"), store.UpdateSkillInput{
+		Description:   req.Description,
+		Enabled:       req.Enabled,
+		SourcePath:    req.SourcePath,
+		BodyMarkdown:  req.BodyMarkdown,
+		ResetFailures: req.ResetFailures,
+	})
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skill": sk})
+}
+
+func (s *Server) handleRollbackSkill(w http.ResponseWriter, r *http.Request) {
+	sk, err := s.store.RollbackSkill(r.Context(), r.PathValue("name"))
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skill": sk})
+}
+
+func (s *Server) handleRecordSkillFailure(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Reason           string `json:"reason"`
+		DisableThreshold int    `json:"disable_threshold"`
+	}
+	_ = decodeJSON(r, &req)
+	sk, err := s.store.RecordSkillFailure(r.Context(), r.PathValue("name"), req.Reason, req.DisableThreshold)
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skill": sk})
+}
+
+func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.store.DeleteSkill(r.Context(), name); err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "name": name})
+}
+
+func (s *Server) handleSyncSkills(w http.ResponseWriter, r *http.Request) {
+	skills, err := s.store.SyncSkillsFromDir(r.Context(), s.cfg.SkillsDir)
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	if skills == nil {
+		skills = []domain.SkillSummary{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skills": skills})
+}
+
+// --- MCP Servers ---
+
+func (s *Server) handleListMCPServers(w http.ResponseWriter, r *http.Request) {
+	cfgs, err := s.runtime.ListMCPServerConfigs(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configs":  cfgs,
+		"statuses": s.runtime.MCPStatuses(),
+	})
+}
+
+func (s *Server) handleUpsertMCPServer(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Config     domain.MCPServerConfig `json:"config"`
+		ConnectNow bool                   `json:"connect_now"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	cfg, toolsList, err := s.runtime.UpsertMCPServerConfig(r.Context(), req.Config, req.ConnectNow)
+	if err != nil {
+		writeMappedError(w, err, http.StatusBadRequest)
+		return
+	}
+	if toolsList == nil {
+		toolsList = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":     cfg,
+		"tool_names": toolsList,
+	})
+}
+
+func (s *Server) handleDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.runtime.DeleteMCPServerConfig(r.Context(), name); err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "name": name})
+}

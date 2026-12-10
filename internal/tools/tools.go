@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/local/new-agent/internal/domain"
@@ -50,6 +52,7 @@ type Tool interface {
 type Runner struct {
 	store          *store.Store
 	workspaceDir   string
+	mu             sync.RWMutex
 	tools          map[string]Tool
 	heavySemaphore chan struct{}
 }
@@ -82,21 +85,40 @@ func NewRunner(st *store.Store, workspaceDir string, maxHeavy int) (*Runner, err
 
 func (r *Runner) Register(t Tool) {
 	def := t.Definition()
+	r.mu.Lock()
 	r.tools[def.Name] = t
+	r.mu.Unlock()
+}
+
+func (r *Runner) UnregisterPrefix(prefix string) {
+	r.mu.Lock()
+	for name := range r.tools {
+		if strings.HasPrefix(name, prefix) {
+			delete(r.tools, name)
+		}
+	}
+	r.mu.Unlock()
 }
 
 func (r *Runner) Definitions() []provider.ToolDef {
+	r.mu.RLock()
 	defs := make([]provider.ToolDef, 0, len(r.tools))
 	for _, t := range r.tools {
 		defs = append(defs, t.Definition())
 	}
+	r.mu.RUnlock()
+	sort.Slice(defs, func(i, j int) bool {
+		return defs[i].Name < defs[j].Name
+	})
 	return defs
 }
 
 func (r *Runner) WorkspaceDir() string { return r.workspaceDir }
 
 func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, argsJSON string) (domain.ToolInvocation, ToolResult, error) {
+	r.mu.RLock()
 	t, ok := r.tools[toolName]
+	r.mu.RUnlock()
 	if !ok {
 		return domain.ToolInvocation{}, ToolResult{}, fmt.Errorf("unknown tool %q", toolName)
 	}

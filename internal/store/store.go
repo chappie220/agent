@@ -1351,6 +1351,26 @@ func (s *Store) LatestEventSeq(ctx context.Context) (int64, error) {
 	return seq, err
 }
 
+// RecordEvent persists a sequenced event in SQLite and broadcasts it post-commit.
+func (s *Store) RecordEvent(ctx context.Context, sessionID, taskID, runID, evType string, payload any) (domain.Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Event{}, err
+	}
+	ev, err := s.emitEventTx(tx, sessionID, taskID, runID, evType, payload)
+	if err != nil {
+		_ = tx.Rollback()
+		return domain.Event{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Event{}, err
+	}
+	s.broadcast(ev)
+	return ev, nil
+}
+
 func (s *Store) SetSetting(ctx context.Context, key string, val any) error {
 	raw, err := json.Marshal(val)
 	if err != nil {

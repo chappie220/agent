@@ -190,7 +190,55 @@ type AgentPersona struct {
 	CurrentScene    string    `json:"current_scene"`
 	Preferences     string    `json:"preferences"`
 	ExampleDialogue string    `json:"example_dialogue"`
+	Active          bool      `json:"active"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type Memory struct {
+	ID           string    `json:"id"`
+	Category     string    `json:"category"`
+	Scope        string    `json:"scope"`
+	Key          string    `json:"key"`
+	Content      string    `json:"content"`
+	Source       string    `json:"source,omitempty"`
+	Version      int       `json:"version"`
+	SupersededBy string    `json:"superseded_by,omitempty"`
+	Deleted      bool      `json:"deleted"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type SkillSummary struct {
+	Name         string    `json:"name"`
+	Description  string    `json:"description"`
+	Version      int       `json:"version"`
+	Enabled      bool      `json:"enabled"`
+	FailureCount int       `json:"failure_count"`
+	SourcePath   string    `json:"source_path,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type Skill struct {
+	Name         string    `json:"name"`
+	Description  string    `json:"description"`
+	Version      int       `json:"version"`
+	Enabled      bool      `json:"enabled"`
+	FailureCount int       `json:"failure_count"`
+	SourcePath   string    `json:"source_path,omitempty"`
+	BodyMarkdown string    `json:"body_markdown"`
+	PreviousBody string    `json:"previous_body,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type MCPServerConfig struct {
+	Name           string            `json:"name"`
+	Command        string            `json:"command"`
+	Args           []string          `json:"args,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	WorkDir        string            `json:"work_dir,omitempty"`
+	Enabled        bool              `json:"enabled"`
+	TimeoutSec     int               `json:"timeout_sec,omitempty"`
+	MaxOutputBytes int               `json:"max_output_bytes,omitempty"`
 }
 
 type CatchupPolicy string

@@ -16,16 +16,22 @@ import {
   updateSchedule,
 } from './api';
 import type {
+  AgentPersona,
   CatchupPolicy,
+  Memory,
   Message,
   ProviderConfig,
   Schedule,
   ServerEvent,
+  SkillSummary,
   Task,
   TaskDetailResponse,
 } from './types';
+import { PersonaPanel } from './PersonaPanel';
+import { MemoriesPanel } from './MemoriesPanel';
+import { SkillsPanel } from './SkillsPanel';
 
-type TopView = 'workspace' | 'schedules' | 'settings';
+type TopView = 'workspace' | 'persona' | 'memories' | 'skills' | 'schedules' | 'settings';
 type MobilePane = 'chat' | 'inspector';
 
 export function App() {
@@ -44,6 +50,10 @@ export function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
+  const [personas, setPersonas] = useState<AgentPersona[]>([]);
+  const [activePersona, setActivePersona] = useState<AgentPersona | null>(null);
+  const [memories, setMemories] = useState<Memory[]>([]);
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
   const selectedTaskIdRef = useRef<string>('');
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
@@ -102,6 +112,10 @@ export function App() {
       setTasks(snap.tasks);
       setMessages(snap.messages);
       setSchedules(snap.schedules ?? []);
+      setPersonas(snap.personas ?? []);
+      setActivePersona(snap.active_persona ?? null);
+      setMemories(snap.memories ?? []);
+      setSkills(snap.skills ?? []);
       setProvider(snap.provider);
       setProvBaseUrl((prev) => (prev === '' ? snap.provider.base_url : prev));
       setProvModel((prev) => (prev === '' ? snap.provider.model : prev));
@@ -211,6 +225,22 @@ export function App() {
         'schedule.deleted',
         'schedule.triggered',
         'schedule.skipped',
+        'persona.created',
+        'persona.updated',
+        'persona.activated',
+        'persona.deleted',
+        'persona.imported',
+        'memory.created',
+        'memory.corrected',
+        'memory.deleted',
+        'skill.created',
+        'skill.updated',
+        'skill.deleted',
+        'skill.rolled_back',
+        'skill.failed',
+        'skill.synced',
+        'mcp.tool_called',
+        'browser.interacted',
       ];
       for (const et of eventTypes) {
         es.addEventListener(et, handleEvent);
@@ -375,6 +405,10 @@ export function App() {
     setTasks([]);
     setMessages([]);
     setSchedules([]);
+    setPersonas([]);
+    setActivePersona(null);
+    setMemories([]);
+    setSkills([]);
     setTaskDetail(null);
   };
 
@@ -429,6 +463,11 @@ export function App() {
           <span className={`status-pill ${sseState === 'live' ? 'live' : 'warn'}`}>
             {sseState === 'live' ? `Live · #${latestSeq}` : sseState}
           </span>
+          {activePersona && (
+            <span className="status-pill" title="Active persona (tone/style only)">
+              Persona: {activePersona.name}
+            </span>
+          )}
         </div>
         <div className="nav-actions">
           <button
@@ -437,6 +476,27 @@ export function App() {
             onClick={() => setView('workspace')}
           >
             Tasks & Chat
+          </button>
+          <button
+            type="button"
+            className={`btn ${view === 'persona' ? 'btn-active' : ''}`}
+            onClick={() => setView('persona')}
+          >
+            Persona ({personas.length})
+          </button>
+          <button
+            type="button"
+            className={`btn ${view === 'memories' ? 'btn-active' : ''}`}
+            onClick={() => setView('memories')}
+          >
+            Memories ({memories.length})
+          </button>
+          <button
+            type="button"
+            className={`btn ${view === 'skills' ? 'btn-active' : ''}`}
+            onClick={() => setView('skills')}
+          >
+            Skills ({skills.length})
           </button>
           <button
             type="button"
@@ -464,7 +524,25 @@ export function App() {
         </div>
       )}
 
-      {view === 'schedules' ? (
+      {view === 'persona' ? (
+        <PersonaPanel
+          personas={personas}
+          onChanged={refreshSnapshot}
+          onError={setBannerError}
+        />
+      ) : view === 'memories' ? (
+        <MemoriesPanel
+          initialMemories={memories}
+          onChanged={refreshSnapshot}
+          onError={setBannerError}
+        />
+      ) : view === 'skills' ? (
+        <SkillsPanel
+          skills={skills}
+          onChanged={refreshSnapshot}
+          onError={setBannerError}
+        />
+      ) : view === 'schedules' ? (
         <main className="settings-wrap" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
           <form className="card" onSubmit={handleCreateSchedule}>
             <h2>New Recurring Schedule</h2>
@@ -907,6 +985,14 @@ export function App() {
                         <div className="muted mono">
                           {a.size_bytes} B · sha256:{a.sha256.slice(0, 12)}
                         </div>
+                        {a.mime_type.startsWith('image/') && (
+                          <img
+                            className="artifact-preview"
+                            src={artifactContentUrl(a.id)}
+                            alt={a.name}
+                            loading="lazy"
+                          />
+                        )}
                       </div>
                     ))}
                   </div>

@@ -102,6 +102,31 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/schedules/{id}", s.requireAuth(s.handleGetSchedule))
 	s.mux.HandleFunc("PATCH /api/schedules/{id}", s.requireAuth(s.handleUpdateSchedule))
 	s.mux.HandleFunc("DELETE /api/schedules/{id}", s.requireAuth(s.handleDeleteSchedule))
+	s.mux.HandleFunc("GET /api/personas", s.requireAuth(s.handleListPersonas))
+	s.mux.HandleFunc("POST /api/personas", s.requireAuth(s.handleCreatePersona))
+	s.mux.HandleFunc("GET /api/personas/export", s.requireAuth(s.handleExportPersonas))
+	s.mux.HandleFunc("POST /api/personas/import", s.requireAuth(s.handleImportPersonas))
+	s.mux.HandleFunc("GET /api/personas/{id}", s.requireAuth(s.handleGetPersona))
+	s.mux.HandleFunc("PUT /api/personas/{id}", s.requireAuth(s.handleUpdatePersona))
+	s.mux.HandleFunc("PATCH /api/personas/{id}", s.requireAuth(s.handleUpdatePersona))
+	s.mux.HandleFunc("POST /api/personas/{id}/activate", s.requireAuth(s.handleActivatePersona))
+	s.mux.HandleFunc("DELETE /api/personas/{id}", s.requireAuth(s.handleDeletePersona))
+	s.mux.HandleFunc("GET /api/memories", s.requireAuth(s.handleListOrSearchMemories))
+	s.mux.HandleFunc("POST /api/memories", s.requireAuth(s.handleCreateMemory))
+	s.mux.HandleFunc("GET /api/memories/{id}", s.requireAuth(s.handleGetMemory))
+	s.mux.HandleFunc("POST /api/memories/{id}/correct", s.requireAuth(s.handleCorrectMemory))
+	s.mux.HandleFunc("DELETE /api/memories/{id}", s.requireAuth(s.handleDeleteMemory))
+	s.mux.HandleFunc("GET /api/skills", s.requireAuth(s.handleListSkills))
+	s.mux.HandleFunc("POST /api/skills", s.requireAuth(s.handleCreateSkill))
+	s.mux.HandleFunc("POST /api/skills/sync", s.requireAuth(s.handleSyncSkills))
+	s.mux.HandleFunc("GET /api/skills/{name}", s.requireAuth(s.handleGetSkill))
+	s.mux.HandleFunc("PATCH /api/skills/{name}", s.requireAuth(s.handleUpdateSkill))
+	s.mux.HandleFunc("POST /api/skills/{name}/rollback", s.requireAuth(s.handleRollbackSkill))
+	s.mux.HandleFunc("POST /api/skills/{name}/failure", s.requireAuth(s.handleRecordSkillFailure))
+	s.mux.HandleFunc("DELETE /api/skills/{name}", s.requireAuth(s.handleDeleteSkill))
+	s.mux.HandleFunc("GET /api/mcp/servers", s.requireAuth(s.handleListMCPServers))
+	s.mux.HandleFunc("POST /api/mcp/servers", s.requireAuth(s.handleUpsertMCPServer))
+	s.mux.HandleFunc("DELETE /api/mcp/servers/{name}", s.requireAuth(s.handleDeleteMCPServer))
 	s.mux.HandleFunc("GET /api/artifacts/{id}", s.requireAuth(s.handleGetArtifact))
 	s.mux.HandleFunc("GET /api/artifacts/{id}/content", s.requireAuth(s.handleGetArtifactContent))
 	s.mux.HandleFunc("GET /api/settings/provider", s.requireAuth(s.handleGetProvider))
@@ -201,6 +226,29 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	personas, err := s.store.ListPersonas(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var activePersona *domain.AgentPersona
+	for i := range personas {
+		if personas[i].Active {
+			p := personas[i]
+			activePersona = &p
+			break
+		}
+	}
+	memories, err := s.store.ListMemories(ctx, store.MemoryFilter{Limit: 20})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	skills, err := s.store.ListSkillSummaries(ctx, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	latestSeq, err := s.store.LatestEventSeq(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -223,15 +271,29 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if schedules == nil {
 		schedules = []domain.Schedule{}
 	}
+	if personas == nil {
+		personas = []domain.AgentPersona{}
+	}
+	if memories == nil {
+		memories = []domain.Memory{}
+	}
+	if skills == nil {
+		skills = []domain.SkillSummary{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app_name":   s.cfg.AppName,
-		"session_id": sessionID,
-		"latest_seq": latestSeq,
-		"sessions":   sessions,
-		"tasks":      tasks,
-		"messages":   messages,
-		"schedules":  schedules,
-		"provider":   provCfg,
+		"app_name":       s.cfg.AppName,
+		"session_id":     sessionID,
+		"latest_seq":     latestSeq,
+		"sessions":       sessions,
+		"tasks":          tasks,
+		"messages":       messages,
+		"schedules":      schedules,
+		"active_persona": activePersona,
+		"personas":       personas,
+		"memories":       memories,
+		"skills":         skills,
+		"mcp_servers":    s.runtime.MCPStatuses(),
+		"provider":       provCfg,
 	})
 }
 

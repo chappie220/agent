@@ -11,9 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/local/new-agent/internal/browser"
 	"github.com/local/new-agent/internal/config"
 	contextbuilder "github.com/local/new-agent/internal/context"
 	"github.com/local/new-agent/internal/domain"
+	mcpclient "github.com/local/new-agent/internal/mcp"
 	"github.com/local/new-agent/internal/provider"
 	"github.com/local/new-agent/internal/store"
 	"github.com/local/new-agent/internal/tools"
@@ -43,6 +45,7 @@ type Runtime struct {
 	store      *store.Store
 	tools      *tools.Runner
 	ctxBuilder *contextbuilder.Builder
+	mcpMgr     *mcpclient.Manager
 
 	mu              sync.RWMutex
 	providerFactory ProviderFactory
@@ -65,6 +68,7 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		store:      st,
 		tools:      tr,
 		ctxBuilder: contextbuilder.New(st, cfg.AppName),
+		mcpMgr:     mcpclient.NewManager(st, cfg.MaxMCPServers),
 		providerFactory: func(pc domain.ProviderConfig) provider.Provider {
 			return provider.NewOpenAICompatible(pc.BaseURL, pc.APIKey)
 		},
@@ -77,6 +81,13 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 	}
 	if tr != nil {
 		tr.Register(&spawnSubtaskTool{store: st})
+		tr.Register(&loadSkillTool{store: st})
+		tr.Register(&memorySearchTool{store: st})
+		tr.Register(&memorySaveTool{store: st})
+		tr.Register(browser.NewTool(browser.Options{
+			ChromePath:    cfg.ChromePath,
+			MaxConcurrent: cfg.MaxHeavyTools,
+		}))
 	}
 	return r
 }
@@ -129,6 +140,18 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return fmt.Errorf("reconcile schedules: %w", err)
 	}
 
+	if r.cfg.SkillsDir != "" {
+		_, _ = r.store.SyncSkillsFromDir(ctx, r.cfg.SkillsDir)
+	}
+
+	if cfgs, cerr := r.ListMCPServerConfigs(ctx); cerr == nil {
+		for _, mc := range cfgs {
+			if mc.Enabled {
+				_, _ = r.ConnectMCPServer(ctx, mc)
+			}
+		}
+	}
+
 	workers := r.cfg.MaxAgentTurns
 	if workers <= 0 {
 		workers = 2
@@ -171,6 +194,20 @@ func (r *Runtime) Stop() {
 		fn()
 	}
 	r.wg.Wait()
+	if r.mcpMgr != nil {
+		_ = r.mcpMgr.Close()
+	}
+}
+
+func (r *Runtime) MCPStatuses() []mcpclient.ServerStatus {
+	if r.mcpMgr == nil {
+		return []mcpclient.ServerStatus{}
+	}
+	return r.mcpMgr.Statuses()
+}
+
+func (r *Runtime) validateMCPConfig(cfg domain.MCPServerConfig) (domain.MCPServerConfig, error) {
+	return mcpclient.ValidateServerConfig(cfg)
 }
 
 func (r *Runtime) Enqueue(taskID string) {

@@ -214,6 +214,18 @@ CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, created_at)
 CREATE INDEX IF NOT EXISTS idx_schedules_enabled_next ON schedules(enabled, next_run_at);
 `,
 	},
+	{
+		version: 4,
+		name:    "m3_persona_memory_skills_indexes",
+		sql: `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_personas_single_active
+	ON personas(active) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS idx_memories_scope_key
+	ON memories(scope, key_name, deleted, superseded_by);
+CREATE INDEX IF NOT EXISTS idx_skills_enabled
+	ON skills(enabled, name);
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {

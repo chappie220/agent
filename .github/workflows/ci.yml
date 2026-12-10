@@ -60,13 +60,38 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Sync pinned Go module checksums
+        run: go mod tidy
+
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run Go tests
+      - name: Run Go unit, store, API, and MCP fixture tests
         run: go test -v -race ./...
 
-      - name: Build Linux ARM64 binary
+      - name: Prepare headless Chrome on GitHub runner
+        id: chrome
+        run: |
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium-browser || command -v chromium || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
+            CHROME_BIN="$(command -v chromium-browser || command -v chromium || command -v google-chrome)"
+          fi
+          if [ -z "$CHROME_BIN" ]; then
+            echo "No Chrome/Chromium binary found on runner" >&2
+            exit 1
+          fi
+          "$CHROME_BIN" --version
+          echo "chrome_path=$CHROME_BIN" >> "$GITHUB_OUTPUT"
+
+      - name: Run real headless Chrome browser test (local httptest)
+        env:
+          NEW_AGENT_RUN_BROWSER_TEST: "1"
+          NEW_AGENT_CHROME_PATH: ${{ steps.chrome.outputs.chrome_path }}
+        run: go test -v -race -run TestBrowserRealHeadlessNavigateClickScreenshot ./internal/browser
+
+      - name: Build Linux ARM64 binaries
         env:
           CGO_ENABLED: "0"
           GOOS: linux
@@ -74,6 +99,7 @@ jobs:
         run: |
           mkdir -p dist
           go build -trimpath -ldflags="-s -w" -o dist/new-agent-linux-arm64 ./cmd/new-agent
+          go build -trimpath -ldflags="-s -w" -o dist/mcp-fixture-linux-arm64 ./cmd/mcp-fixture
 
       - name: Upload Linux ARM64 binary
         uses: actions/upload-artifact@v4

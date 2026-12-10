@@ -16,6 +16,8 @@ type Config struct {
 	SkillsDir       string
 	MaxAgentTurns   int
 	MaxHeavyTools   int
+	MaxMCPServers   int
+	ChromePath      string
 	PairingCode     string
 	AuthSecret      string
 	DefaultBaseURL  string
@@ -39,6 +41,8 @@ func Load() Config {
 		SkillsDir:       envOr("NEW_AGENT_SKILLS_DIR", filepath.Join(absData, "skills")),
 		MaxAgentTurns:   envInt("NEW_AGENT_MAX_TURNS", 2),
 		MaxHeavyTools:   envInt("NEW_AGENT_MAX_HEAVY_TOOLS", 1),
+		MaxMCPServers:   envInt("NEW_AGENT_MAX_MCP_SERVERS", 4),
+		ChromePath:      envOr("NEW_AGENT_CHROME_PATH", ""),
 		PairingCode:     envOr("NEW_AGENT_PAIRING_CODE", ""),
 		AuthSecret:      envOr("NEW_AGENT_AUTH_SECRET", ""),
 		DefaultProvider: envOr("NEW_AGENT_PROVIDER", "openai-compatible"),

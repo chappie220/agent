@@ -1,8 +1,12 @@
 import type {
+  AgentPersona,
   AuthStatusResponse,
   CatchupPolicy,
+  Memory,
   ProviderConfig,
   Schedule,
+  Skill,
+  SkillSummary,
   SnapshotResponse,
   Task,
   TaskDetailResponse,
@@ -158,6 +162,180 @@ export function deleteSchedule(
       method: 'DELETE',
     },
   );
+}
+
+// --- Personas ---
+
+export interface SavePersonaPayload {
+  name: string;
+  identity: string;
+  background: string;
+  speaking_style: string;
+  relationship: string;
+  current_scene: string;
+  preferences: string;
+  example_dialogue: string;
+  active?: boolean;
+}
+
+export function listPersonas(): Promise<{ personas: AgentPersona[] }> {
+  return request<{ personas: AgentPersona[] }>('/api/personas');
+}
+
+export function createPersona(payload: SavePersonaPayload): Promise<{ persona: AgentPersona }> {
+  return request<{ persona: AgentPersona }>('/api/personas', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePersona(
+  personaId: string,
+  payload: Partial<SavePersonaPayload>,
+): Promise<{ persona: AgentPersona }> {
+  return request<{ persona: AgentPersona }>(`/api/personas/${encodeURIComponent(personaId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function activatePersona(personaId: string): Promise<{ persona: AgentPersona }> {
+  return request<{ persona: AgentPersona }>(
+    `/api/personas/${encodeURIComponent(personaId)}/activate`,
+    { method: 'POST' },
+  );
+}
+
+export function deletePersona(personaId: string): Promise<{ deleted: boolean; id: string }> {
+  return request<{ deleted: boolean; id: string }>(
+    `/api/personas/${encodeURIComponent(personaId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function exportPersonasText(): Promise<string> {
+  const resp = await fetch('/api/personas/export', { credentials: 'same-origin' });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(text || `HTTP ${resp.status}`);
+  }
+  return text;
+}
+
+export function importPersonasText(
+  jsonText: string,
+): Promise<{ imported: number; personas: AgentPersona[] }> {
+  return request<{ imported: number; personas: AgentPersona[] }>('/api/personas/import', {
+    method: 'POST',
+    body: jsonText,
+  });
+}
+
+// --- Memories ---
+
+export interface CreateMemoryPayload {
+  category?: string;
+  scope?: string;
+  key?: string;
+  content: string;
+  source?: string;
+  replace_existing_key?: boolean;
+}
+
+export function listOrSearchMemories(params: {
+  q?: string;
+  category?: string;
+  scope?: string;
+  limit?: number;
+}): Promise<{ memories: Memory[] }> {
+  const sp = new URLSearchParams();
+  if (params.q) sp.set('q', params.q);
+  if (params.category) sp.set('category', params.category);
+  if (params.scope) sp.set('scope', params.scope);
+  if (params.limit) sp.set('limit', String(params.limit));
+  const qs = sp.toString();
+  return request<{ memories: Memory[] }>(`/api/memories${qs ? `?${qs}` : ''}`);
+}
+
+export function createMemory(payload: CreateMemoryPayload): Promise<{ memory: Memory }> {
+  return request<{ memory: Memory }>('/api/memories', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function correctMemory(
+  memoryId: string,
+  content: string,
+  source?: string,
+): Promise<{ memory: Memory }> {
+  return request<{ memory: Memory }>(`/api/memories/${encodeURIComponent(memoryId)}/correct`, {
+    method: 'POST',
+    body: JSON.stringify({ content, source }),
+  });
+}
+
+export function deleteMemory(memoryId: string): Promise<{ deleted: boolean; id: string }> {
+  return request<{ deleted: boolean; id: string }>(
+    `/api/memories/${encodeURIComponent(memoryId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+// --- Skills ---
+
+export interface CreateSkillPayload {
+  name: string;
+  description: string;
+  enabled?: boolean;
+  body_markdown: string;
+}
+
+export interface UpdateSkillPayload {
+  description?: string;
+  enabled?: boolean;
+  body_markdown?: string;
+  reset_failures?: boolean;
+}
+
+export function listSkills(): Promise<{ skills: SkillSummary[] }> {
+  return request<{ skills: SkillSummary[] }>('/api/skills');
+}
+
+export function getSkill(name: string): Promise<{ skill: Skill }> {
+  return request<{ skill: Skill }>(`/api/skills/${encodeURIComponent(name)}`);
+}
+
+export function createSkill(payload: CreateSkillPayload): Promise<{ skill: Skill }> {
+  return request<{ skill: Skill }>('/api/skills', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSkill(name: string, payload: UpdateSkillPayload): Promise<{ skill: Skill }> {
+  return request<{ skill: Skill }>(`/api/skills/${encodeURIComponent(name)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function rollbackSkill(name: string): Promise<{ skill: Skill }> {
+  return request<{ skill: Skill }>(`/api/skills/${encodeURIComponent(name)}/rollback`, {
+    method: 'POST',
+  });
+}
+
+export function syncSkills(): Promise<{ skills: SkillSummary[] }> {
+  return request<{ skills: SkillSummary[] }>('/api/skills/sync', {
+    method: 'POST',
+  });
+}
+
+export function deleteSkill(name: string): Promise<{ deleted: boolean; name: string }> {
+  return request<{ deleted: boolean; name: string }>(`/api/skills/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function artifactContentUrl(artifactId: string): string {
