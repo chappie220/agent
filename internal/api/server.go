@@ -97,6 +97,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/tasks", s.requireAuth(s.handleCreateTask))
 	s.mux.HandleFunc("GET /api/tasks/{id}", s.requireAuth(s.handleGetTask))
 	s.mux.HandleFunc("POST /api/tasks/{id}/control", s.requireAuth(s.handleControlTask))
+	s.mux.HandleFunc("GET /api/schedules", s.requireAuth(s.handleListSchedules))
+	s.mux.HandleFunc("POST /api/schedules", s.requireAuth(s.handleCreateSchedule))
+	s.mux.HandleFunc("GET /api/schedules/{id}", s.requireAuth(s.handleGetSchedule))
+	s.mux.HandleFunc("PATCH /api/schedules/{id}", s.requireAuth(s.handleUpdateSchedule))
+	s.mux.HandleFunc("DELETE /api/schedules/{id}", s.requireAuth(s.handleDeleteSchedule))
 	s.mux.HandleFunc("GET /api/artifacts/{id}", s.requireAuth(s.handleGetArtifact))
 	s.mux.HandleFunc("GET /api/artifacts/{id}/content", s.requireAuth(s.handleGetArtifactContent))
 	s.mux.HandleFunc("GET /api/settings/provider", s.requireAuth(s.handleGetProvider))
@@ -191,6 +196,11 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	schedules, err := s.store.ListSchedules(ctx, sessionID, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	latestSeq, err := s.store.LatestEventSeq(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -210,6 +220,9 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if messages == nil {
 		messages = []domain.Message{}
 	}
+	if schedules == nil {
+		schedules = []domain.Schedule{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"app_name":   s.cfg.AppName,
 		"session_id": sessionID,
@@ -217,6 +230,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		"sessions":   sessions,
 		"tasks":      tasks,
 		"messages":   messages,
+		"schedules":  schedules,
 		"provider":   provCfg,
 	})
 }
@@ -338,6 +352,11 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	subtasks, err := s.store.ListChildTasks(ctx, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if runs == nil {
 		runs = []domain.Run{}
 	}
@@ -350,12 +369,16 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	if artifacts == nil {
 		artifacts = []domain.Artifact{}
 	}
+	if subtasks == nil {
+		subtasks = []domain.Task{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"task":        task,
 		"runs":        runs,
 		"steps":       steps,
 		"invocations": invocations,
 		"artifacts":   artifacts,
+		"subtasks":    subtasks,
 	})
 }
 
@@ -366,19 +389,109 @@ func (s *Server) handleControlTask(w http.ResponseWriter, r *http.Request) {
 		Instruction string `json:"instruction"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
 	task, err := s.runtime.ControlTask(r.Context(), id, req.Action, req.Instruction)
-	if errors.Is(err, store.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "task not found")
-		return
-	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeMappedError(w, err, http.StatusBadRequest)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"task": task})
+}
+
+func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	enabledOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("enabled")), "true")
+	schedules, err := s.store.ListSchedules(r.Context(), sessionID, enabledOnly)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if schedules == nil {
+		schedules = []domain.Schedule{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schedules": schedules})
+}
+
+func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID          string `json:"session_id"`
+		Title              string `json:"title"`
+		CronExpr           string `json:"cron_expr"`
+		Goal               string `json:"goal"`
+		Constraints        string `json:"constraints"`
+		AcceptanceCriteria string `json:"acceptance_criteria"`
+		Enabled            *bool  `json:"enabled"`
+		CatchupPolicy      string `json:"catchup_policy"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	sc, err := s.runtime.CreateSchedule(r.Context(), runtime.CreateScheduleInput{
+		SessionID:          req.SessionID,
+		Title:              req.Title,
+		CronExpr:           req.CronExpr,
+		Goal:               req.Goal,
+		Constraints:        req.Constraints,
+		AcceptanceCriteria: req.AcceptanceCriteria,
+		Enabled:            req.Enabled,
+		CatchupPolicy:      req.CatchupPolicy,
+	})
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"schedule": sc})
+}
+
+func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request) {
+	sc, err := s.store.GetSchedule(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schedule": sc})
+}
+
+func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Title              *string `json:"title"`
+		CronExpr           *string `json:"cron_expr"`
+		Goal               *string `json:"goal"`
+		Constraints        *string `json:"constraints"`
+		AcceptanceCriteria *string `json:"acceptance_criteria"`
+		Enabled            *bool   `json:"enabled"`
+		CatchupPolicy      *string `json:"catchup_policy"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	sc, err := s.runtime.UpdateSchedule(r.Context(), r.PathValue("id"), runtime.UpdateScheduleInput{
+		Title:              req.Title,
+		CronExpr:           req.CronExpr,
+		Goal:               req.Goal,
+		Constraints:        req.Constraints,
+		AcceptanceCriteria: req.AcceptanceCriteria,
+		Enabled:            req.Enabled,
+		CatchupPolicy:      req.CatchupPolicy,
+	})
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"schedule": sc})
+}
+
+func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.runtime.DeleteSchedule(r.Context(), id); err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
 func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
@@ -708,6 +821,45 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"code":  code,
+		"error": msg,
+	})
+}
+
+func writeMappedError(w http.ResponseWriter, err error, fallbackStatus int) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeAPIError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, store.ErrInvalidInput):
+		writeAPIError(w, http.StatusBadRequest, "invalid_input", err.Error())
+	case errors.Is(err, store.ErrRevisionConflict):
+		writeAPIError(w, http.StatusConflict, "revision_conflict", err.Error())
+	case errors.Is(err, store.ErrInvalidTransition):
+		writeAPIError(w, http.StatusConflict, "invalid_transition", err.Error())
+	default:
+		writeError(w, fallbackStatus, err.Error())
+	}
+}
+
 func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"error": msg})
+	code := "error"
+	switch status {
+	case http.StatusBadRequest:
+		code = "bad_request"
+	case http.StatusUnauthorized:
+		code = "unauthorized"
+	case http.StatusForbidden:
+		code = "forbidden"
+	case http.StatusNotFound:
+		code = "not_found"
+	case http.StatusConflict:
+		code = "conflict"
+	case http.StatusTooManyRequests:
+		code = "rate_limited"
+	case http.StatusInternalServerError:
+		code = "internal_error"
+	}
+	writeAPIError(w, status, code, msg)
 }

@@ -46,19 +46,21 @@ type Runtime struct {
 
 	mu              sync.RWMutex
 	providerFactory ProviderFactory
+	nowFunc         func() time.Time
 	sessionLocks    map[string]*sync.Mutex
 	activeCancels   map[string]context.CancelFunc
 	queued          map[string]struct{}
 
-	queue      chan string
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
-	wg         sync.WaitGroup
-	started    bool
+	queue       chan string
+	schedNotify chan struct{}
+	rootCtx     context.Context
+	rootCancel  context.CancelFunc
+	wg          sync.WaitGroup
+	started     bool
 }
 
 func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
-	return &Runtime{
+	r := &Runtime{
 		cfg:        cfg,
 		store:      st,
 		tools:      tr,
@@ -66,11 +68,36 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		providerFactory: func(pc domain.ProviderConfig) provider.Provider {
 			return provider.NewOpenAICompatible(pc.BaseURL, pc.APIKey)
 		},
+		nowFunc:       func() time.Time { return time.Now().UTC() },
 		sessionLocks:  make(map[string]*sync.Mutex),
 		activeCancels: make(map[string]context.CancelFunc),
 		queued:        make(map[string]struct{}),
 		queue:         make(chan string, 256),
+		schedNotify:   make(chan struct{}, 1),
 	}
+	if tr != nil {
+		tr.Register(&spawnSubtaskTool{store: st})
+	}
+	return r
+}
+
+// SetClock overrides the runtime clock (useful for deterministic cron/scheduler tests).
+func (r *Runtime) SetClock(fn func() time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if fn != nil {
+		r.nowFunc = fn
+	}
+}
+
+func (r *Runtime) now() time.Time {
+	r.mu.RLock()
+	fn := r.nowFunc
+	r.mu.RUnlock()
+	if fn == nil {
+		return time.Now().UTC()
+	}
+	return fn().UTC()
 }
 
 // SetProviderFactory overrides how provider clients are created (useful for deterministic tests).
@@ -97,6 +124,11 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return fmt.Errorf("startup reconcile: %w", err)
 	}
 
+	schedTaskIDs, err := r.ReconcileSchedules(ctx)
+	if err != nil {
+		return fmt.Errorf("reconcile schedules: %w", err)
+	}
+
 	workers := r.cfg.MaxAgentTurns
 	if workers <= 0 {
 		workers = 2
@@ -106,7 +138,13 @@ func (r *Runtime) Start(ctx context.Context) error {
 		go r.workerLoop()
 	}
 
+	r.wg.Add(1)
+	go r.schedulerLoop()
+
 	for _, id := range resumedIDs {
+		r.Enqueue(id)
+	}
+	for _, id := range schedTaskIDs {
 		r.Enqueue(id)
 	}
 	return nil
@@ -204,16 +242,24 @@ func (r *Runtime) ControlTask(ctx context.Context, taskID, action, instruction s
 		r.cancelActiveTask(taskID)
 	}
 
-	task, err := r.store.ApplyUserControl(ctx, taskID, action, instruction)
+	res, err := r.store.ApplyUserControlDetailed(ctx, taskID, action, instruction)
 	if err != nil {
 		return domain.Task{}, err
+	}
+	task := res.Task
+
+	for _, cid := range res.CancelledChildIDs {
+		r.cancelActiveTask(cid)
 	}
 
 	if (action == "steer" || action == "resume") && instruction != "" {
 		_, _ = r.store.AppendMessage(ctx, task.SessionID, task.ID, "user", "[User control: "+action+"] "+instruction, "", "", "")
 	}
 
-	if task.Status == domain.TaskQueued || (action == "steer" && task.Status == domain.TaskRunning) {
+	if res.WokenParentID != "" {
+		r.Enqueue(res.WokenParentID)
+	}
+	if task.Status == domain.TaskQueued {
 		r.Enqueue(task.ID)
 	}
 	return task, nil
@@ -343,8 +389,13 @@ func (r *Runtime) executeTask(taskID string) {
 		return
 	}
 
-	// Single active writer per session.
-	sLock := r.sessionLock(task.SessionID)
+	// Single active writer per session for top-level tasks; isolated lane per subtask so
+	// parent/subtask trees and sibling subtasks never self-deadlock on the session lane.
+	laneKey := "session:" + task.SessionID
+	if task.ParentTaskID != "" {
+		laneKey = "subtask:" + task.ID
+	}
+	sLock := r.sessionLock(laneKey)
 	sLock.Lock()
 	defer sLock.Unlock()
 
@@ -389,7 +440,10 @@ func (r *Runtime) executeTask(taskID string) {
 				usage.TokensIn+usage.TokensOut, task.Budget.MaxTokens,
 			)
 			_, _ = r.store.AddStep(context.Background(), task.ID, run.ID, "finalize", "Budget exhausted", "failed", reason, "")
-			_, _ = r.store.UpdateTaskFromRun(context.Background(), task.ID, run.ID, currentRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
+			_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), task.ID, run.ID, currentRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
+			if wokenParentID != "" {
+				r.Enqueue(wokenParentID)
+			}
 			return
 		}
 
@@ -452,15 +506,17 @@ func (r *Runtime) executeTask(taskID string) {
 				return
 			}
 
+			var spawnedSubtaskIDs []string
 			for i, tc := range resp.ToolCalls {
 				if runCtx.Err() != nil {
 					return
 				}
 				actionID := stableActionID(task.ID, usage.Steps, i, tc.Name, tc.Arguments)
 				inv, toolRes, toolErr := r.tools.Run(runCtx, tools.ToolContext{
-					TaskID: task.ID,
-					RunID:  run.ID,
-					StepID: modelStep.ID,
+					SessionID: task.SessionID,
+					TaskID:    task.ID,
+					RunID:     run.ID,
+					StepID:    modelStep.ID,
 				}, actionID, tc.Name, tc.Arguments)
 				usage.ToolCalls++
 
@@ -475,7 +531,7 @@ func (r *Runtime) executeTask(taskID string) {
 					}
 					if inv.Status == domain.InvocationReconcilePending {
 						_, _ = r.store.AddStep(context.Background(), task.ID, run.ID, stepKind, "Tool requires reconciliation: "+tc.Name, "failed", toolErr.Error(), "Reconcile external side effect")
-						_, _ = r.store.UpdateTaskFromRun(context.Background(), task.ID, run.ID, currentRev, domain.TaskReconcilePending, "Reconcile interrupted tool invocation", toolErr.Error(), usage, &domain.WakeupCondition{Kind: "reconcile", RefID: inv.ActionID})
+						_, _, _ = r.store.UpdateTaskFromRunWithWakeup(context.Background(), task.ID, run.ID, currentRev, domain.TaskReconcilePending, "Reconcile interrupted tool invocation", toolErr.Error(), usage, &domain.WakeupCondition{Kind: "reconcile", RefID: inv.ActionID})
 						return
 					}
 
@@ -503,11 +559,31 @@ func (r *Runtime) executeTask(taskID string) {
 				lastFailSig = ""
 				repeatFailCount = 0
 
+				if toolRes.SubtaskID != "" {
+					spawnedSubtaskIDs = append(spawnedSubtaskIDs, toolRes.SubtaskID)
+				}
+
 				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Executed "+tc.Name, "completed", toolRes.Output, "Continue with tool observation")
 				_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", toolRes.Output, "", tc.ID, tc.Name)
 			}
 
-			updated, uerr := r.store.UpdateTaskFromRun(runCtx, task.ID, run.ID, currentRev, domain.TaskRunning, "Evaluate tool results and continue", "", usage, nil)
+			if len(spawnedSubtaskIDs) > 0 {
+				updated, parked, _, perr := r.store.ParkTaskForSubtasks(runCtx, task.ID, run.ID, currentRev, usage, spawnedSubtaskIDs)
+				if perr != nil {
+					return
+				}
+				for _, cid := range spawnedSubtaskIDs {
+					r.Enqueue(cid)
+				}
+				if parked {
+					// Release worker turn slot and lane lock while waiting on subtasks.
+					return
+				}
+				currentRev = updated.Revision
+				continue
+			}
+
+			updated, _, uerr := r.store.UpdateTaskFromRunWithWakeup(runCtx, task.ID, run.ID, currentRev, domain.TaskRunning, "Evaluate tool results and continue", "", usage, nil)
 			if uerr != nil {
 				return
 			}
@@ -540,20 +616,29 @@ func (r *Runtime) executeTask(taskID string) {
 				}
 				reason := "acceptance criteria not verified: no verified artifact evidence recorded"
 				_, _ = r.store.AddStep(context.Background(), task.ID, run.ID, "verify", "Acceptance verification failed", "failed", reason, "")
-				_, _ = r.store.UpdateTaskFromRun(context.Background(), task.ID, run.ID, currentRev, domain.TaskFailed, "Provide verified artifact or steer task", reason, usage, nil)
+				_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), task.ID, run.ID, currentRev, domain.TaskFailed, "Provide verified artifact or steer task", reason, usage, nil)
+				if wokenParentID != "" {
+					r.Enqueue(wokenParentID)
+				}
 				return
 			}
 		}
 
 		_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "finalize", "Task completed", "completed", resp.Content, "")
-		_, _ = r.store.UpdateTaskFromRun(runCtx, task.ID, run.ID, currentRev, domain.TaskCompleted, "Completed", "", usage, nil)
+		_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(runCtx, task.ID, run.ID, currentRev, domain.TaskCompleted, "Completed", "", usage, nil)
+		if wokenParentID != "" {
+			r.Enqueue(wokenParentID)
+		}
 		return
 	}
 }
 
 func (r *Runtime) failRun(taskID, runID string, expectedRev int64, title, reason string, usage domain.TaskUsage) {
 	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", title, "failed", reason, "Inspect error and resume or steer task")
-	_, _ = r.store.UpdateTaskFromRun(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", reason, usage, nil)
+	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", reason, usage, nil)
+	if wokenParentID != "" {
+		r.Enqueue(wokenParentID)
+	}
 }
 
 func (r *Runtime) hasVerifiedArtifact(ctx context.Context, taskID string) (bool, error) {

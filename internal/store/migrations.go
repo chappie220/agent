@@ -204,6 +204,16 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 `,
 	},
+	{
+		version: 3,
+		name:    "m2_subtask_and_schedule_indexes",
+		sql: `
+ALTER TABLE schedules ADD COLUMN constraints TEXT NOT NULL DEFAULT '';
+ALTER TABLE schedules ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_schedules_enabled_next ON schedules(enabled, next_run_at);
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {

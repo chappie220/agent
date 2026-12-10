@@ -3,7 +3,9 @@ import type { FormEvent } from 'react';
 import {
   artifactContentUrl,
   controlTask,
+  createSchedule,
   createTask,
+  deleteSchedule,
   getAuthStatus,
   getSnapshot,
   getTaskDetail,
@@ -11,16 +13,19 @@ import {
   makeIdempotencyKey,
   pairDevice,
   updateProvider,
+  updateSchedule,
 } from './api';
 import type {
+  CatchupPolicy,
   Message,
   ProviderConfig,
+  Schedule,
   ServerEvent,
   Task,
   TaskDetailResponse,
 } from './types';
 
-type TopView = 'workspace' | 'settings';
+type TopView = 'workspace' | 'schedules' | 'settings';
 type MobilePane = 'chat' | 'inspector';
 
 export function App() {
@@ -38,10 +43,19 @@ export function App() {
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
   const selectedTaskIdRef = useRef<string>('');
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
   const [bannerError, setBannerError] = useState('');
+
+  // Schedule form state
+  const [schedTitle, setSchedTitle] = useState('');
+  const [schedCron, setSchedCron] = useState('*/15 * * * *');
+  const [schedGoal, setSchedGoal] = useState('');
+  const [schedAcceptance, setSchedAcceptance] = useState('');
+  const [schedPolicy, setSchedPolicy] = useState<CatchupPolicy>('skip');
+  const [schedBusy, setSchedBusy] = useState(false);
 
   // New goal form state
   const [goal, setGoal] = useState('');
@@ -87,6 +101,7 @@ export function App() {
       latestSeqRef.current = snap.latest_seq;
       setTasks(snap.tasks);
       setMessages(snap.messages);
+      setSchedules(snap.schedules ?? []);
       setProvider(snap.provider);
       setProvBaseUrl((prev) => (prev === '' ? snap.provider.base_url : prev));
       setProvModel((prev) => (prev === '' ? snap.provider.model : prev));
@@ -184,10 +199,18 @@ export function App() {
         'task.updated',
         'task.control',
         'task.recovered',
+        'task.woken',
+        'subtask.waiting',
+        'subtask.finished',
         'run.started',
         'step.recorded',
         'artifact.created',
         'message.appended',
+        'schedule.created',
+        'schedule.updated',
+        'schedule.deleted',
+        'schedule.triggered',
+        'schedule.skipped',
       ];
       for (const et of eventTypes) {
         es.addEventListener(et, handleEvent);
@@ -292,11 +315,66 @@ export function App() {
     }
   };
 
+  const handleCreateSchedule = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!schedCron.trim() || !schedGoal.trim() || schedBusy) return;
+    setSchedBusy(true);
+    setBannerError('');
+    try {
+      await createSchedule({
+        session_id: 'default',
+        title: schedTitle.trim() || undefined,
+        cron_expr: schedCron.trim(),
+        goal: schedGoal.trim(),
+        acceptance_criteria: schedAcceptance.trim() || undefined,
+        catchup_policy: schedPolicy,
+        enabled: true,
+      });
+      setSchedTitle('');
+      setSchedGoal('');
+      setSchedAcceptance('');
+      await refreshSnapshot();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to create schedule');
+    } finally {
+      setSchedBusy(false);
+    }
+  };
+
+  const handleToggleSchedule = async (sc: Schedule) => {
+    if (schedBusy) return;
+    setSchedBusy(true);
+    setBannerError('');
+    try {
+      await updateSchedule(sc.id, { enabled: !sc.enabled });
+      await refreshSnapshot();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to update schedule');
+    } finally {
+      setSchedBusy(false);
+    }
+  };
+
+  const handleDeleteSchedule = async (scheduleId: string) => {
+    if (schedBusy) return;
+    setSchedBusy(true);
+    setBannerError('');
+    try {
+      await deleteSchedule(scheduleId);
+      await refreshSnapshot();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to delete schedule');
+    } finally {
+      setSchedBusy(false);
+    }
+  };
+
   const handleLogout = async () => {
     await logout();
     setAuthenticated(false);
     setTasks([]);
     setMessages([]);
+    setSchedules([]);
     setTaskDetail(null);
   };
 
@@ -362,6 +440,13 @@ export function App() {
           </button>
           <button
             type="button"
+            className={`btn ${view === 'schedules' ? 'btn-active' : ''}`}
+            onClick={() => setView('schedules')}
+          >
+            Schedules ({schedules.length})
+          </button>
+          <button
+            type="button"
             className={`btn ${view === 'settings' ? 'btn-active' : ''}`}
             onClick={() => setView('settings')}
           >
@@ -379,7 +464,137 @@ export function App() {
         </div>
       )}
 
-      {view === 'settings' ? (
+      {view === 'schedules' ? (
+        <main className="settings-wrap" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <form className="card" onSubmit={handleCreateSchedule}>
+            <h2>New Recurring Schedule</h2>
+            <p className="muted">
+              Standard 5-field cron (e.g. <span className="mono">*/15 * * * *</span>) or descriptor
+              (<span className="mono">@hourly</span>, <span className="mono">@every 5m</span>).
+              Runs persistently in the background even when no browser is open.
+            </p>
+            <div className="field">
+              <label htmlFor="sched-title">Title (optional)</label>
+              <input
+                id="sched-title"
+                className="input"
+                value={schedTitle}
+                onChange={(e) => setSchedTitle(e.target.value)}
+                placeholder="e.g. Hourly workspace health check"
+              />
+            </div>
+            <div className="row">
+              <div className="field" style={{ flex: 1, minWidth: '180px' }}>
+                <label htmlFor="sched-cron">Cron Expression</label>
+                <input
+                  id="sched-cron"
+                  className="input mono"
+                  value={schedCron}
+                  onChange={(e) => setSchedCron(e.target.value)}
+                  placeholder="*/15 * * * *"
+                  required
+                />
+              </div>
+              <div className="field" style={{ minWidth: '170px' }}>
+                <label htmlFor="sched-policy">Catchup Policy</label>
+                <select
+                  id="sched-policy"
+                  className="input"
+                  value={schedPolicy}
+                  onChange={(e) => setSchedPolicy(e.target.value as CatchupPolicy)}
+                >
+                  <option value="skip">skip (jump to next slot)</option>
+                  <option value="run_once">run_once (trigger once after downtime)</option>
+                </select>
+              </div>
+            </div>
+            <div className="field">
+              <label htmlFor="sched-goal">Goal</label>
+              <textarea
+                id="sched-goal"
+                className="textarea"
+                value={schedGoal}
+                onChange={(e) => setSchedGoal(e.target.value)}
+                placeholder="Describe the goal to execute when this schedule triggers..."
+                required
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="sched-acceptance">Acceptance Criteria (optional)</label>
+              <input
+                id="sched-acceptance"
+                className="input"
+                value={schedAcceptance}
+                onChange={(e) => setSchedAcceptance(e.target.value)}
+                placeholder="e.g. status.md verified"
+              />
+            </div>
+            <div className="row">
+              <button type="submit" className="btn btn-primary" disabled={schedBusy}>
+                {schedBusy ? 'Saving...' : 'Create Schedule'}
+              </button>
+            </div>
+          </form>
+
+          <section className="card">
+            <h2>Configured Schedules ({schedules.length})</h2>
+            {schedules.length === 0 ? (
+              <p className="muted">No schedules configured yet.</p>
+            ) : (
+              <div className="task-list">
+                {schedules.map((sc) => (
+                  <div key={sc.id} className="step-row">
+                    <div className="task-head">
+                      <strong>{sc.title}</strong>
+                      <span className={`badge ${sc.enabled ? 'completed' : 'paused'}`}>
+                        {sc.enabled ? 'enabled' : 'disabled'}
+                      </span>
+                    </div>
+                    <div className="muted mono">
+                      {sc.cron_expr} · policy={sc.catchup_policy} · {sc.id}
+                    </div>
+                    <div>{sc.goal}</div>
+                    <div className="muted mono">
+                      next: {sc.next_run_at ?? '—'} · last: {sc.last_run_at ?? 'never'}
+                    </div>
+                    <div className="row">
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={schedBusy}
+                        onClick={() => void handleToggleSchedule(sc)}
+                      >
+                        {sc.enabled ? 'Disable' : 'Enable'}
+                      </button>
+                      {sc.last_task_id && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setSelectedTaskId(sc.last_task_id ?? '');
+                            setView('workspace');
+                            setMobilePane('inspector');
+                          }}
+                        >
+                          Last Task ({sc.last_task_id})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        disabled={schedBusy}
+                        onClick={() => void handleDeleteSchedule(sc.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </main>
+      ) : view === 'settings' ? (
         <main className="settings-wrap">
           <form className="card" onSubmit={handleSaveProvider}>
             <h2>Provider Configuration</h2>
@@ -518,6 +733,7 @@ export function App() {
                       <span className={`badge ${t.status}`}>{t.status}</span>
                     </div>
                     <div className="muted">
+                      {t.parent_task_id ? `subtask of ${t.parent_task_id} · ` : ''}
                       {t.next_step || t.goal} · steps {t.usage.steps}/{t.budget.max_steps}
                     </div>
                   </button>
@@ -558,6 +774,24 @@ export function App() {
                   {activeTask.budget.max_steps} · tools {activeTask.usage.tool_calls}/
                   {activeTask.budget.max_tool_calls}
                 </div>
+                {activeTask.parent_task_id && (
+                  <div className="row">
+                    <span className="muted">Parent Task:</span>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => setSelectedTaskId(activeTask.parent_task_id ?? '')}
+                    >
+                      {activeTask.parent_task_id}
+                    </button>
+                  </div>
+                )}
+                {activeTask.wakeup && activeTask.wakeup.kind && (
+                  <div className="muted mono">
+                    waiting on {activeTask.wakeup.kind}
+                    {activeTask.wakeup.ref_id ? ` (${activeTask.wakeup.ref_id})` : ''}
+                  </div>
+                )}
                 <div>
                   <div className="muted">Goal</div>
                   <div>{activeTask.goal}</div>
@@ -625,6 +859,30 @@ export function App() {
                     Steer
                   </button>
                 </form>
+
+                {taskDetail && taskDetail.subtasks && taskDetail.subtasks.length > 0 && (
+                  <>
+                    <h3>Subtasks ({taskDetail.subtasks.length})</h3>
+                    <div className="task-list">
+                      {taskDetail.subtasks.map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          className="task-item"
+                          onClick={() => setSelectedTaskId(st.id)}
+                        >
+                          <div className="task-head">
+                            <strong>{st.title}</strong>
+                            <span className={`badge ${st.status}`}>{st.status}</span>
+                          </div>
+                          <div className="muted mono">
+                            {st.id} · {st.next_step || st.goal}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
 
                 <h3>Artifacts ({taskDetail?.artifacts.length ?? 0})</h3>
                 {!taskDetail || taskDetail.artifacts.length === 0 ? (

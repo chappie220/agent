@@ -192,3 +192,27 @@ type AgentPersona struct {
 	ExampleDialogue string    `json:"example_dialogue"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
+
+type CatchupPolicy string
+
+const (
+	CatchupSkip    CatchupPolicy = "skip"
+	CatchupRunOnce CatchupPolicy = "run_once"
+)
+
+type Schedule struct {
+	ID                 string        `json:"id"`
+	SessionID          string        `json:"session_id"`
+	Title              string        `json:"title"`
+	CronExpr           string        `json:"cron_expr"`
+	Goal               string        `json:"goal"`
+	Constraints        string        `json:"constraints,omitempty"`
+	AcceptanceCriteria string        `json:"acceptance_criteria,omitempty"`
+	Enabled            bool          `json:"enabled"`
+	CatchupPolicy      CatchupPolicy `json:"catchup_policy"`
+	LastRunAt          *time.Time    `json:"last_run_at,omitempty"`
+	NextRunAt          *time.Time    `json:"next_run_at,omitempty"`
+	LastTaskID         string        `json:"last_task_id,omitempty"`
+	CreatedAt          time.Time     `json:"created_at"`
+	UpdatedAt          time.Time     `json:"updated_at"`
+}

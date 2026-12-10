@@ -24,11 +24,13 @@ import (
 const MaxToolOutputBytes = 32 * 1024
 
 type ToolContext struct {
-	TaskID  string
-	RunID   string
-	StepID  string
-	Store   *store.Store
-	WorkDir string
+	SessionID string
+	TaskID    string
+	RunID     string
+	StepID    string
+	ActionID  string
+	Store     *store.Store
+	WorkDir   string
 }
 
 type ToolResult struct {
@@ -36,6 +38,7 @@ type ToolResult struct {
 	ArtifactIDs []string `json:"artifact_ids,omitempty"`
 	Verified    bool     `json:"verified,omitempty"`
 	Heavy       bool     `json:"heavy,omitempty"`
+	SubtaskID   string   `json:"subtask_id,omitempty"`
 }
 
 type Tool interface {
@@ -97,6 +100,7 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 	if !ok {
 		return domain.ToolInvocation{}, ToolResult{}, fmt.Errorf("unknown tool %q", toolName)
 	}
+	tc.ActionID = actionID
 	tc.Store = r.store
 	tc.WorkDir = r.workspaceDir
 

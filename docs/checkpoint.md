@@ -1,6 +1,6 @@
 # Project Checkpoint — new-agent
 
-Updated: 2026-12-10 (M1 fixture-backed CI verification passed; no local build/test)  
+Updated: 2026-12-10 (M2 vertical slice implemented; static audit only — pending remote CI verification)  
 Host: Alpine Linux v3.24.4 (`aarch64`, `6.18.64-0-rpi`, 1984 MiB RAM, ~496 MiB exec ceiling)  
 Toolchains present on host (not invoked for compilation/tests per user override): `go1.26.11 linux/arm64`, `node v24.22.3`, `npm 11.12.1`, `sqlite3 3.53.4`, `chromium 158.0.8127.36`
 
@@ -14,45 +14,66 @@ Toolchains present on host (not invoked for compilation/tests per user override)
 
 - [x] **M0**: Pinned reference repos (`Octopus-SI-OS@1329389`, `openclaw@92a58b6`, `hermes-agent@d294e7c`) and wrote `docs/reference-audit.md` (re-verified commit SHAs and key sampled paths directly against read-only checkouts on 2026-12-10).
 - [x] **M1**: Web goal → persistent task → configurable provider → tool execution → artifact verification → web display (**fixture-backed CI verified; live-provider credential validation remains outstanding**).
-  - **Code implemented**: context builder, persistent task runtime + completion verification gate, authenticated HTTP/SSE API + static asset serving, minimal responsive React/TypeScript/Vite web UI, embedded fallback assets, and GitHub Actions CI workflow.
   - **GitHub Actions**: run `48444548900` on commit `4ba4b0b6be96152e6ce7b92b8a3d35b90cb1e2f4` passed on 2026-12-10: frontend typecheck/build, `go vet ./...`, `go test -v -race ./...`, Linux ARM64 build, and artifact upload.
-- [ ] **M2**: Multi-step execution, subtasks, unified events, cron schedules, cancel/pause/resume, crash recovery & reconciliation.
+- [ ] **M2**: Parent-child subtask lifecycle, persistent cron scheduler, recovery/event/cancel boundaries & deterministic tests (**code & tests written on 2026-12-10; NOT yet compiled or executed — awaiting remote GitHub Actions CI verification**).
 - [ ] **M3**: Persona, memory (SQLite + Chinese search), progressive skills, MCP tool call, browser flow, responsive multi-device UI, ARM64 package & deployment/benchmarks.
 
-## Exact Files Changed in This Slice (2026-12-10)
+## Exact Files Changed in M2 Slice (2026-12-10)
 
 ### Edited
-- `internal/store/store.go`: Added `ListMessagesByTask` and `ListRuns` read helpers (preserving all existing methods and migrations).
-- `docs/checkpoint.md`: Updated with user override, exact file inventory, non-compiling audit record, blockers, and next step.
+- `internal/domain/models.go`: Added `CatchupPolicy` (`skip`, `run_once`) and `Schedule` domain models.
+- `internal/store/migrations.go`: Added migration v3 (`m2_subtask_and_schedule_indexes`) adding `constraints`/`acceptance_criteria` columns to `schedules` and indexes `idx_tasks_parent`, `idx_schedules_enabled_next`.
+- `internal/store/store.go`:
+  - Added typed sentinel errors (`ErrInvalidInput`, `ErrInvalidTransition`) and `ControlResult`.
+  - Added `ListChildTasks`, `UpdateTaskFromRunWithWakeup`, and `ParkTaskForSubtasks` (transactional SQLite parent `waiting` park and child-terminal `subtask.finished` / `task.woken` parent wakeup with UTF-8-safe summaries and FK-safe step recording).
+  - Added `ApplyUserControlDetailed` with parent-to-child cascade cancellation, child-cancel parent wakeup, clean superseding of active runs on `steer`, and strict terminal-state transition guards.
+  - Hardened `StartRun` to reject non-runnable statuses with `ErrInvalidTransition`.
+  - Fixed `ReconcileOnStartup` to broadcast events in FIFO order strictly post-commit, finalize `cancelling` tasks to `cancelled`, preserve `paused`/`cancelled` tasks without re-queuing, and wake `waiting` parents whose subtasks already reached terminal states before restart.
+- `internal/tools/tools.go`: Added `SessionID` and `ActionID` to `ToolContext` and `SubtaskID` to `ToolResult` so `spawn_subtask` replays preserve created child IDs from persisted `ToolInvocation.ResultJSON`.
+- `internal/context/builder.go`: Included `Parent Task ID` for subtasks and `## Subtasks` summary (status, error reason, verified artifacts) for parent tasks without mutating raw history.
+- `internal/runtime/runtime.go`:
+  - Registered built-in `spawn_subtask` tool; wired injectable clock (`SetClock`), startup `ReconcileSchedules`, and event-driven `schedulerLoop`.
+  - Isolated subtask execution lanes (`subtask:<taskID>`) from session lanes (`session:<sessionID>`) to prevent parent/child deadlocks.
+  - Parked parents into `TaskWaiting` after spawning subtasks (releasing both global turn slot and lane lock before enqueuing children) and re-enqueued woken parents on child completion/failure/cancellation.
+- `internal/api/server.go`: Added authenticated schedule endpoints (`GET/POST /api/schedules`, `GET/PATCH/DELETE /api/schedules/{id}`), included `schedules` in `GET /api/snapshot` and `subtasks` in `GET /api/tasks/{id}`, and returned structured boundary errors (`{"code": ..., "error": ...}`).
+- `internal/store/store_test.go`: Added `TestReconcileOnStartupPreservesPausedAndCancelled` and `TestScheduleStoreTriggerIdempotency` (**unexecuted locally**).
+- `internal/api/api_test.go`: Added `TestAPISchedulesCRUDAndStructuredErrors` (**unexecuted locally**).
+- `web/src/types.ts`, `web/src/api.ts`, `web/src/App.tsx`, `web/src/styles.css`: Added `Schedule` / `WakeupCondition` types, schedule CRUD API helpers, Schedules management view (create, list, enable/disable, delete, jump to `last_task_id`), parent/subtask navigation in Task Inspector, and M2 SSE event listeners.
+- `docs/checkpoint.md`: Updated checkpoint with M2 slice inventory, unexecuted test inventory, static audit results, and CI requirements.
 
 ### Added
-- `internal/context/builder.go`: Bounded model input builder assembling active task goal/constraints/acceptance criteria, recorded steps, artifact summaries, and paired tool-call/tool-result history without mutating raw messages.
-- `internal/runtime/runtime.go`: Persistent task scheduler/runner with startup reconciliation (`ReconcileOnStartup`), per-session writer serialization, bounded global turn workers (`MaxAgentTurns`), retryable provider backoff, deterministic action IDs for idempotent tool invocations, repeated-failure guard, revision fencing, evidence-based acceptance verification gate, and server-side provider config management (stripping `api_key` from public reads).
-- `internal/runtime/runtime_test.go`: Fixture-backed E2E tests (`TestM1GoalToVerifiedArtifactE2E`, `TestCompletionGateBlocksUnverifiedClaim`) using local OpenAI-compatible `httptest.Server` (passed in GitHub Actions run `48444548900`).
-- `internal/api/server.go`: Stdlib HTTP/SSE server with rate-limited pairing (`POST /api/auth/pair`), HMAC `HttpOnly` cookie / `Bearer` auth, `GET /api/snapshot`, `GET/POST /api/sessions`, `GET/POST /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks/{id}/control`, `GET /api/artifacts/{id}`, `GET /api/artifacts/{id}/content`, `GET/PUT /api/settings/provider`, sequenced `GET /api/events` SSE catchup + live stream, and embedded SPA static serving.
-- `internal/api/api_test.go`: End-to-end API test covering 401 enforcement, pairing, idempotent task submission, tool + verified artifact execution, SSE catchup, and provider secret redaction (passed in GitHub Actions run `48444548900`).
-- `web/embed.go` & `web/dist/index.html`: Go `//go:embed all:dist` wrapper with placeholder `index.html` so `go test ./...` works even before Vite output is copied into `web/dist`.
-- `cmd/new-agent/main.go`: Main daemon entrypoint wiring config, SQLite store, tool runner, runtime, embedded web UI, API server, and graceful SIGINT/SIGTERM shutdown.
-- `web/package.json`, `web/tsconfig.json`, `web/vite.config.ts`, `web/index.html`, `web/src/main.tsx`, `web/src/types.ts`, `web/src/api.ts`, `web/src/styles.css`, `web/src/App.tsx`: Minimal responsive React + TypeScript + Vite web UI supporting pairing, goal submission with idempotency keys, live SSE updates, task list/session feed, task inspector (pause/resume/cancel/steer, steps timeline, verified artifact links), and provider settings.
-- `.github/workflows/ci.yml`: GitHub Actions workflow (`web-build` running `npm install`, `npm run typecheck`, `npm run build` → `go-test-and-build` downloading `web/dist`, running `go vet ./...`, `go test -v -race ./...`, and cross-compiling `dist/new-agent-linux-arm64`).
-- `.gitignore`: Ignores local runtime data, SQLite WAL files, compiled `dist/`, `web/node_modules/`, and compiled Vite assets while keeping placeholder `web/dist/index.html`.
+- `internal/store/schedules.go`: Transactional SQLite CRUD, `AdvanceScheduleNextRun` (with `schedule.skipped` events), and atomic `TriggerScheduleRun` (creating Task + initial user Message + advancing `last_run_at`/`next_run_at`/`last_task_id` with deterministic slot idempotency key `schedule:<id>:<slot_unix>`).
+- `internal/runtime/subtask.go`: `spawn_subtask` tool with max nesting depth guard (`maxSubtaskDepth = 3`) and deterministic action-based idempotency key (`subtask:<action_id>`).
+- `internal/runtime/scheduler.go`: Persistent cron scheduler built on existing `github.com/robfig/cron/v3` dependency (`Minute|Hour|Dom|Month|Dow|Descriptor`), timer-driven non-busy-wait loop woken via `schedNotify`, and `ReconcileSchedules` / `ProcessDueSchedules` supporting `skip` and `run_once` catchup policies.
+- `internal/runtime/subtask_test.go`: Added `TestSubtaskSlotReleaseWakeupAndVerification`, `TestSubtaskFailureAndCancelWakeParent`, `TestSubtaskIdempotentReplayAndStaleRunFencing`, and `TestPauseAndCancelSurviveRestartWithoutRequeue` (**unexecuted locally**).
+- `internal/runtime/scheduler_test.go`: Added `TestSchedulerCatchupPoliciesAndRestartIdempotency` and `TestSchedulerBackgroundTimerWithoutClients` (**unexecuted locally**).
 
-## Verification Performed (Without Compiling)
+## Tests Written in M2 (NOT Executed Locally — Must Pass in Remote CI)
 
-- Verified `docs/reference-audit.md` pinned commit SHAs directly against read-only `.git/refs/heads/main` of `Octopus-SI-OS`, `openclaw`, and `hermes-agent`, and spot-checked sampled source files (`octopus-verifiers/src/lib.rs`, `openclaw/src/agents/lanes.ts`, `hermes-agent/agent/conversation_loop.py`) via `read_file`.
-- Validated JSON syntax of `web/package.json` and `web/tsconfig.json` via `python3 -c 'import json; ...'`.
-- Verified via read-only static script that every Go import across all `.go` files is stdlib, internal to `github.com/local/new-agent`, or already declared in `go.mod`/`go.sum` (`missing=[]` across all 14 `.go` files).
-- Cross-checked all frontend `/api/*` endpoint paths in `web/src/api.ts` and `web/src/App.tsx` against registered routes in `internal/api/server.go`, and hand-audited Go/TypeScript imports, method signatures, and DOM event listener typings (caught and fixed `duration_ms` accumulation bug in `runtime.go` and `EventListener` typing + SSE reconnect churn in `App.tsx`).
-- **CI verification**: GitHub Actions run `48444548900` completed successfully for commit `4ba4b0b6be96152e6ce7b92b8a3d35b90cb1e2f4`; all frontend and Go checks, ARM64 build, and artifact upload passed.
-- **Not verified**: no live third-party provider call, deployment on Raspberry Pi/Alpine, or runtime benchmark has been performed. No local compile/build/test commands were run, per mandatory override.
+- `internal/store`: `TestReconcileOnStartupPreservesPausedAndCancelled`, `TestScheduleStoreTriggerIdempotency`
+- `internal/runtime`: `TestSubtaskSlotReleaseWakeupAndVerification`, `TestSubtaskFailureAndCancelWakeParent`, `TestSubtaskIdempotentReplayAndStaleRunFencing`, `TestPauseAndCancelSurviveRestartWithoutRequeue`, `TestSchedulerCatchupPoliciesAndRestartIdempotency`, `TestSchedulerBackgroundTimerWithoutClients`
+- `internal/api`: `TestAPISchedulesCRUDAndStructuredErrors`
+
+(Existing M1 tests preserved unchanged: `TestStoreLifecycleAndFencing`, `TestM1GoalToVerifiedArtifactE2E`, `TestCompletionGateBlocksUnverifiedClaim`, `TestAPIAuthTaskLifecycleAndSSE`.)
+
+## Verification Performed (Static Only — Without Compiling)
+
+- Verified all 19 `.go` files import only stdlib, internal packages, or dependencies already declared in `go.mod`/`go.sum` (including `github.com/robfig/cron/v3 v3.0.1`, whose `parser.go` and `constantdelay.go` APIs were inspected directly in the module cache); zero missing or unused Go imports found.
+- Cross-checked SQL schema & queries: `taskCols` (18 cols) vs `scanTask` (18 args), `scheduleCols` (14 cols) vs `scanSchedule` (14 args), all `INSERT` column/value counts across `store.go` and `schedules.go`, and FK constraint safety (specifically ensuring `steps.run_id` references an existing `runs.id` when recording parent wakeup steps).
+- Cross-checked exported Go symbols across packages (`domain`, `store`, `tools`, `provider`, `context`, `runtime`, `api`) and verified all frontend `/api/*` paths in `web/src/api.ts` match registered routes in `internal/api/server.go`.
+- Verified `web/src/api.ts` and `web/src/App.tsx` have zero unused TypeScript imports and valid JSON in `web/package.json` / `web/tsconfig.json`.
+- **Not verified locally**: Zero `go build`/`go test`/`go vet`/`tsc`/`vite build` commands were run on this host per mandatory user override.
 
 ## Observed Blockers
 
-1. **Live provider credentials are absent**: no `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` is configured. M1 is fixture-verified in CI; validating against a real provider requires credentials supplied through the approved secret/configuration path.
-2. **M2/M3 remain unimplemented**: subtasks, scheduling, durable pause/resume and broader memory/tool/deployment work are still pending.
+1. **Local compilation/testing prohibited**: All M2 Go and TypeScript changes and the 9 new M2 tests have not yet been compiled or executed; they must be verified by GitHub Actions CI.
+2. **Live provider credentials are absent**: No `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` is configured; live-provider validation remains pending.
+3. **M3 remains unimplemented**: Persona, SQLite/Chinese memory, progressive skills, MCP, browser automation, and Raspberry Pi/Alpine deployment/benchmarks are out of scope for M2.
 
-## Next Step
+## Next Step & Required CI Verification Items
 
-1. Proceed to M2: explicit subtask delegation (`parent_task_id` wakeups without holding global turn slots), cron scheduler (`schedules` table + `robfig/cron/v3`), and restart/reconciliation tests.
-2. Run the required CI workflow after each meaningful M2 change; never compile or test locally.
-3. Validate a real provider and Raspberry Pi/Alpine deployment when credentials and target-device access are available.
+1. Commit and push M2 changes (handled by parent orchestration / authorized workflow) and run `.github/workflows/ci.yml`:
+   - `web-build`: `npm install`, `npm run typecheck` (`tsc --noEmit`), `npm run build` (`vite build`)
+   - `go-test-and-build`: `go vet ./...`, `go test -v -race ./...` (verifying all M1 + 9 new M2 tests pass with `-race` enabled), and `GOOS=linux GOARCH=arm64 go build`
+2. Fix any compiler/typecheck/race issues surfaced by CI before marking M2 verified.
+3. After M2 CI passes, proceed to M3 vertical slices or live-provider / Pi 5 validation as directed.

@@ -1,6 +1,8 @@
 import type {
   AuthStatusResponse,
+  CatchupPolicy,
   ProviderConfig,
+  Schedule,
   SnapshotResponse,
   Task,
   TaskDetailResponse,
@@ -105,6 +107,57 @@ export function updateProvider(
     method: 'PUT',
     body: JSON.stringify(payload),
   });
+}
+
+export interface CreateSchedulePayload {
+  session_id: string;
+  title?: string;
+  cron_expr: string;
+  goal: string;
+  constraints?: string;
+  acceptance_criteria?: string;
+  enabled?: boolean;
+  catchup_policy: CatchupPolicy;
+}
+
+export interface UpdateSchedulePayload {
+  title?: string;
+  cron_expr?: string;
+  goal?: string;
+  constraints?: string;
+  acceptance_criteria?: string;
+  enabled?: boolean;
+  catchup_policy?: CatchupPolicy;
+}
+
+export function createSchedule(
+  payload: CreateSchedulePayload,
+): Promise<{ schedule: Schedule }> {
+  return request<{ schedule: Schedule }>('/api/schedules', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSchedule(
+  scheduleId: string,
+  payload: UpdateSchedulePayload,
+): Promise<{ schedule: Schedule }> {
+  return request<{ schedule: Schedule }>(`/api/schedules/${encodeURIComponent(scheduleId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteSchedule(
+  scheduleId: string,
+): Promise<{ deleted: boolean; id: string }> {
+  return request<{ deleted: boolean; id: string }>(
+    `/api/schedules/${encodeURIComponent(scheduleId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
 }
 
 export function artifactContentUrl(artifactId: string): string {

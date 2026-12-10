@@ -32,6 +32,13 @@ export interface TaskUsage {
   duration_ms: number;
 }
 
+export interface WakeupCondition {
+  kind: string;
+  ref_id?: string;
+  wake_at?: string;
+  condition?: string;
+}
+
 export interface Task {
   id: string;
   session_id: string;
@@ -47,6 +54,7 @@ export interface Task {
   error_reason?: string;
   budget: TaskBudget;
   usage: TaskUsage;
+  wakeup?: WakeupCondition;
   idempotency_key?: string;
   created_at: string;
   updated_at: string;
@@ -127,6 +135,25 @@ export interface ProviderConfig {
   has_key: boolean;
 }
 
+export type CatchupPolicy = 'skip' | 'run_once';
+
+export interface Schedule {
+  id: string;
+  session_id: string;
+  title: string;
+  cron_expr: string;
+  goal: string;
+  constraints?: string;
+  acceptance_criteria?: string;
+  enabled: boolean;
+  catchup_policy: CatchupPolicy;
+  last_run_at?: string;
+  next_run_at?: string;
+  last_task_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SnapshotResponse {
   app_name: string;
   session_id: string;
@@ -134,6 +161,7 @@ export interface SnapshotResponse {
   sessions: Session[];
   tasks: Task[];
   messages: Message[];
+  schedules: Schedule[];
   provider: ProviderConfig;
 }
 
@@ -143,6 +171,7 @@ export interface TaskDetailResponse {
   steps: Step[];
   invocations: ToolInvocation[];
   artifacts: Artifact[];
+  subtasks: Task[];
 }
 
 export interface AuthStatusResponse {

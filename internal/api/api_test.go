@@ -236,3 +236,197 @@ func TestAPIAuthTaskLifecycleAndSSE(t *testing.T) {
 		t.Fatalf("provider secret leaked or has_key missing: %+v", provBody.Provider)
 	}
 }
+
+func TestAPISchedulesCRUDAndStructuredErrors(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "ok"},
+			}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "workspace")
+	artDir := filepath.Join(dir, "artifacts")
+	st, err := store.Open(filepath.Join(dir, "agent.db"), artDir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tr, err := tools.NewRunner(st, wsDir, 1)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	cfg := config.Config{
+		AppName:         "new-agent",
+		DataDir:         dir,
+		WorkspaceDir:    wsDir,
+		ArtifactsDir:    artDir,
+		MaxAgentTurns:   2,
+		MaxHeavyTools:   1,
+		PairingCode:     "sched-pair-code",
+		AuthSecret:      "sched-secret-key",
+		DefaultProvider: "openai-compatible",
+		DefaultBaseURL:  mockLLM.URL,
+		DefaultModel:    "fixture-model",
+	}
+	rt := runtime.New(cfg, st, tr)
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("start runtime: %v", err)
+	}
+	defer rt.Stop()
+
+	srv, err := NewServer(cfg, st, rt, fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("<!doctype html><html><body>ok</body></html>")},
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pairResp, err := http.Post(ts.URL+"/api/auth/pair", "application/json", bytes.NewBufferString(`{"pairing_code":"sched-pair-code"}`))
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	var pairBody struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairBody)
+	_ = pairResp.Body.Close()
+
+	doReq := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, bytes.NewBufferString(body))
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+pairBody.Token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do req %s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// 1. Invalid cron expression returns structured 400 error.
+	badCron := doReq(http.MethodPost, "/api/schedules", `{"cron_expr":"invalid cron","goal":"Check"}`)
+	var errResp struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(badCron.Body).Decode(&errResp)
+	_ = badCron.Body.Close()
+	if badCron.StatusCode != http.StatusBadRequest || errResp.Code != "invalid_input" || errResp.Error == "" {
+		t.Fatalf("expected structured 400 invalid_input, got status=%d body=%+v", badCron.StatusCode, errResp)
+	}
+
+	// 2. Invalid catchup policy returns structured 400 error.
+	badPol := doReq(http.MethodPost, "/api/schedules", `{"cron_expr":"*/5 * * * *","goal":"Check","catchup_policy":"bogus"}`)
+	errResp = struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}{}
+	_ = json.NewDecoder(badPol.Body).Decode(&errResp)
+	_ = badPol.Body.Close()
+	if badPol.StatusCode != http.StatusBadRequest || errResp.Code != "invalid_input" {
+		t.Fatalf("expected structured 400 invalid_input for bad policy, got status=%d body=%+v", badPol.StatusCode, errResp)
+	}
+
+	// 3. Create valid schedule.
+	createResp := doReq(http.MethodPost, "/api/schedules", `{"session_id":"default","title":"Periodic Audit","cron_expr":"*/10 * * * *","goal":"Audit workspace","catchup_policy":"run_once"}`)
+	var created struct {
+		Schedule domain.Schedule `json:"schedule"`
+	}
+	_ = json.NewDecoder(createResp.Body).Decode(&created)
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated || created.Schedule.ID == "" || !created.Schedule.Enabled || created.Schedule.NextRunAt == nil || created.Schedule.CatchupPolicy != domain.CatchupRunOnce {
+		t.Fatalf("unexpected create schedule response: status=%d body=%+v", createResp.StatusCode, created)
+	}
+
+	// 4. List schedules and check snapshot includes schedules.
+	listResp := doReq(http.MethodGet, "/api/schedules?session_id=default", "")
+	var listed struct {
+		Schedules []domain.Schedule `json:"schedules"`
+	}
+	_ = json.NewDecoder(listResp.Body).Decode(&listed)
+	_ = listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK || len(listed.Schedules) != 1 || listed.Schedules[0].ID != created.Schedule.ID {
+		t.Fatalf("unexpected list schedules: status=%d body=%+v", listResp.StatusCode, listed)
+	}
+
+	snapResp := doReq(http.MethodGet, "/api/snapshot?session_id=default", "")
+	var snap struct {
+		Schedules []domain.Schedule `json:"schedules"`
+	}
+	_ = json.NewDecoder(snapResp.Body).Decode(&snap)
+	_ = snapResp.Body.Close()
+	if snapResp.StatusCode != http.StatusOK || len(snap.Schedules) != 1 {
+		t.Fatalf("expected snapshot to include 1 schedule, got status=%d len=%d", snapResp.StatusCode, len(snap.Schedules))
+	}
+
+	// 5. Disable then re-enable schedule via PATCH.
+	disResp := doReq(http.MethodPatch, "/api/schedules/"+created.Schedule.ID, `{"enabled":false}`)
+	var disBody struct {
+		Schedule domain.Schedule `json:"schedule"`
+	}
+	_ = json.NewDecoder(disResp.Body).Decode(&disBody)
+	_ = disResp.Body.Close()
+	if disResp.StatusCode != http.StatusOK || disBody.Schedule.Enabled || disBody.Schedule.NextRunAt != nil {
+		t.Fatalf("expected disabled schedule with cleared next_run_at, got status=%d body=%+v", disResp.StatusCode, disBody)
+	}
+
+	enResp := doReq(http.MethodPatch, "/api/schedules/"+created.Schedule.ID, `{"enabled":true}`)
+	var enBody struct {
+		Schedule domain.Schedule `json:"schedule"`
+	}
+	_ = json.NewDecoder(enResp.Body).Decode(&enBody)
+	_ = enResp.Body.Close()
+	if enResp.StatusCode != http.StatusOK || !enBody.Schedule.Enabled || enBody.Schedule.NextRunAt == nil {
+		t.Fatalf("expected re-enabled schedule with recomputed next_run_at, got status=%d body=%+v", enResp.StatusCode, enBody)
+	}
+
+	// 6. Delete schedule and verify 404 structured error on subsequent GET.
+	delResp := doReq(http.MethodDelete, "/api/schedules/"+created.Schedule.ID, "")
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on delete schedule, got %d", delResp.StatusCode)
+	}
+	getDeleted := doReq(http.MethodGet, "/api/schedules/"+created.Schedule.ID, "")
+	errResp = struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}{}
+	_ = json.NewDecoder(getDeleted.Body).Decode(&errResp)
+	_ = getDeleted.Body.Close()
+	if getDeleted.StatusCode != http.StatusNotFound || errResp.Code != "not_found" {
+		t.Fatalf("expected structured 404 not_found, got status=%d body=%+v", getDeleted.StatusCode, errResp)
+	}
+
+	// 7. Boundary check: steering a cancelled task returns structured 409 invalid_transition.
+	tTask, _, err := st.CreateTask(context.Background(), store.CreateTaskInput{SessionID: "default", Goal: "Cancel then steer"})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	if _, err := rt.ControlTask(context.Background(), tTask.ID, "cancel", ""); err != nil {
+		t.Fatalf("cancel task: %v", err)
+	}
+	steerResp := doReq(http.MethodPost, "/api/tasks/"+tTask.ID+"/control", `{"action":"steer","instruction":"override"}`)
+	errResp = struct {
+		Code  string `json:"code"`
+		Error string `json:"error"`
+	}{}
+	_ = json.NewDecoder(steerResp.Body).Decode(&errResp)
+	_ = steerResp.Body.Close()
+	if steerResp.StatusCode != http.StatusConflict || errResp.Code != "invalid_transition" {
+		t.Fatalf("expected structured 409 invalid_transition, got status=%d body=%+v", steerResp.StatusCode, errResp)
+	}
+}
