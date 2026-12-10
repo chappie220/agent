@@ -311,8 +311,24 @@ func TestMemoryScopeCollisionPreventionAlphaVsSessionAlpha(t *testing.T) {
 	}
 	defer rt.Stop()
 
-	tcAlpha := tools.ToolContext{SessionID: "alpha", TaskID: "t-a", RunID: "r-a"}
-	tcPrefixed := tools.ToolContext{SessionID: "session:alpha", TaskID: "t-p", RunID: "r-p"}
+	taskAlpha, _, err := st.CreateTask(ctx, store.CreateTaskInput{SessionID: "alpha", Goal: "Memory ACL alpha"})
+	if err != nil {
+		t.Fatalf("create alpha task: %v", err)
+	}
+	runAlpha, _, err := st.StartRun(ctx, taskAlpha.ID, taskAlpha.Revision)
+	if err != nil {
+		t.Fatalf("start alpha run: %v", err)
+	}
+	taskPrefixed, _, err := st.CreateTask(ctx, store.CreateTaskInput{SessionID: "session:alpha", Goal: "Memory ACL prefixed session"})
+	if err != nil {
+		t.Fatalf("create session:alpha task: %v", err)
+	}
+	runPrefixed, _, err := st.StartRun(ctx, taskPrefixed.ID, taskPrefixed.Revision)
+	if err != nil {
+		t.Fatalf("start session:alpha run: %v", err)
+	}
+	tcAlpha := tools.ToolContext{SessionID: "alpha", TaskID: taskAlpha.ID, RunID: runAlpha.ID}
+	tcPrefixed := tools.ToolContext{SessionID: "session:alpha", TaskID: taskPrefixed.ID, RunID: runPrefixed.ID}
 
 	_, resA, err := tr.Run(ctx, tcAlpha, "col-save-alpha", "memory_save", `{"content":"ALPHA_ONLY_COLLISION_TOKEN deploy key"}`)
 	if err != nil {
