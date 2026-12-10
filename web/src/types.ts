@@ -1,0 +1,161 @@
+export type TaskStatus =
+  | 'queued'
+  | 'running'
+  | 'waiting'
+  | 'paused'
+  | 'cancelling'
+  | 'cancelled'
+  | 'reconcile_pending'
+  | 'completed'
+  | 'failed';
+
+export interface Session {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskBudget {
+  max_steps: number;
+  max_tool_calls: number;
+  max_tokens: number;
+  max_cost_usd: number;
+}
+
+export interface TaskUsage {
+  steps: number;
+  tool_calls: number;
+  tokens_in: number;
+  tokens_out: number;
+  cost_usd: number;
+  duration_ms: number;
+}
+
+export interface Task {
+  id: string;
+  session_id: string;
+  parent_task_id?: string;
+  title: string;
+  goal: string;
+  constraints?: string;
+  acceptance_criteria?: string;
+  next_step?: string;
+  status: TaskStatus;
+  revision: number;
+  active_run_id?: string;
+  error_reason?: string;
+  budget: TaskBudget;
+  usage: TaskUsage;
+  idempotency_key?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Run {
+  id: string;
+  task_id: string;
+  session_id: string;
+  attempt_no: number;
+  revision: number;
+  status: string;
+  error?: string;
+  started_at: string;
+  finished_at?: string;
+}
+
+export interface Step {
+  id: string;
+  task_id: string;
+  run_id: string;
+  seq: number;
+  kind: string;
+  title: string;
+  status: string;
+  summary?: string;
+  next_step?: string;
+  created_at: string;
+}
+
+export interface ToolInvocation {
+  id: string;
+  action_id: string;
+  attempt_id: string;
+  task_id: string;
+  run_id: string;
+  step_id?: string;
+  tool_name: string;
+  args_json: string;
+  status: string;
+  result_json?: string;
+  error?: string;
+  artifact_ids?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Artifact {
+  id: string;
+  task_id: string;
+  run_id: string;
+  name: string;
+  kind: string;
+  path: string;
+  sha256: string;
+  size_bytes: number;
+  mime_type: string;
+  verified: boolean;
+  created_at: string;
+}
+
+export interface Message {
+  id: string;
+  session_id: string;
+  task_id?: string;
+  role: 'system' | 'user' | 'assistant' | 'tool' | string;
+  content: string;
+  tool_calls_json?: string;
+  tool_call_id?: string;
+  tool_name?: string;
+  created_at: string;
+}
+
+export interface ProviderConfig {
+  name: string;
+  base_url: string;
+  model: string;
+  has_key: boolean;
+}
+
+export interface SnapshotResponse {
+  app_name: string;
+  session_id: string;
+  latest_seq: number;
+  sessions: Session[];
+  tasks: Task[];
+  messages: Message[];
+  provider: ProviderConfig;
+}
+
+export interface TaskDetailResponse {
+  task: Task;
+  runs: Run[];
+  steps: Step[];
+  invocations: ToolInvocation[];
+  artifacts: Artifact[];
+}
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  app_name: string;
+}
+
+export interface ServerEvent {
+  seq: number;
+  session_id?: string;
+  task_id?: string;
+  run_id?: string;
+  type: string;
+  payload: unknown;
+  created_at: string;
+}
