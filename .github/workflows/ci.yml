@@ -63,6 +63,15 @@ jobs:
       - name: Sync pinned Go module checksums
         run: go mod tidy
 
+      - name: Upload resolved Go module lockfiles
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-module-lockfiles
+          path: |
+            go.mod
+            go.sum
+          retention-days: 1
+
       - name: Run go vet
         run: go vet ./...
 
