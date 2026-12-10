@@ -33,9 +33,10 @@ type CreateToolApprovalInput struct {
 }
 
 type ToolApprovalFilter struct {
-	Status string
-	TaskID string
-	Limit  int
+	Status    string
+	TaskID    string
+	SessionID string
+	Limit     int
 }
 
 func scanToolApproval(scanner interface{ Scan(dest ...any) error }) (domain.ToolApproval, error) {
@@ -166,6 +167,10 @@ func (s *Store) ListToolApprovals(ctx context.Context, filter ToolApprovalFilter
 	if tid := strings.TrimSpace(filter.TaskID); tid != "" {
 		conds = append(conds, "task_id = ?")
 		args = append(args, tid)
+	}
+	if sid := strings.TrimSpace(filter.SessionID); sid != "" {
+		conds = append(conds, "session_id = ?")
+		args = append(args, sid)
 	}
 	q := `SELECT ` + toolApprovalCols + ` FROM tool_approvals`
 	if len(conds) > 0 {

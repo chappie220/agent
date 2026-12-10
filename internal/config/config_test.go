@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestLoadModelDefaultsAndOverrides(t *testing.T) {
 	t.Run("defaults_to_gpt_6_luna", func(t *testing.T) {
@@ -53,4 +56,97 @@ func TestLoadModelDefaultsAndOverrides(t *testing.T) {
 			t.Fatalf("expected raw NEW_AGENT_REVIEW_MODEL override preserved for reviewer fail-closed check, got %q", cfg2.ReviewModel)
 		}
 	})
+}
+
+func TestLoadTelegramConfigAndAllowlistParsing(t *testing.T) {
+	t.Run("disabled_when_unset", func(t *testing.T) {
+		t.Setenv("NEW_AGENT_TELEGRAM_BOT_TOKEN", "")
+		t.Setenv("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS", "")
+
+		cfg := Load()
+		if cfg.TelegramEnabled || cfg.TelegramConfigError != "" || len(cfg.TelegramAllowedChatIDs) != 0 {
+			t.Fatalf("expected Telegram disabled cleanly when unset, got enabled=%v err=%q ids=%v",
+				cfg.TelegramEnabled, cfg.TelegramConfigError, cfg.TelegramAllowedChatIDs)
+		}
+	})
+
+	t.Run("disabled_when_only_token_set", func(t *testing.T) {
+		const secretToken = "123456:SECRET_TELEGRAM_TOKEN_ONLY"
+		t.Setenv("NEW_AGENT_TELEGRAM_BOT_TOKEN", secretToken)
+		t.Setenv("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS", "")
+
+		cfg := Load()
+		if cfg.TelegramEnabled || cfg.TelegramConfigError == "" {
+			t.Fatalf("expected Telegram disabled with config error when allowlist missing, got enabled=%v err=%q",
+				cfg.TelegramEnabled, cfg.TelegramConfigError)
+		}
+		if strings.Contains(cfg.TelegramConfigError, secretToken) {
+			t.Fatalf("TelegramConfigError must never expose bot token: %q", cfg.TelegramConfigError)
+		}
+	})
+
+	t.Run("disabled_when_only_allowlist_set", func(t *testing.T) {
+		t.Setenv("NEW_AGENT_TELEGRAM_BOT_TOKEN", "")
+		t.Setenv("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS", "111222333")
+
+		cfg := Load()
+		if cfg.TelegramEnabled || cfg.TelegramConfigError == "" {
+			t.Fatalf("expected Telegram disabled with config error when token missing, got enabled=%v err=%q",
+				cfg.TelegramEnabled, cfg.TelegramConfigError)
+		}
+	})
+
+	t.Run("enabled_with_valid_token_and_allowlist_dedup", func(t *testing.T) {
+		t.Setenv("NEW_AGENT_TELEGRAM_BOT_TOKEN", "123456:VALID_TEST_TOKEN")
+		t.Setenv("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS", " 10001, 20002 ,10001 ")
+
+		cfg := Load()
+		if !cfg.TelegramEnabled || cfg.TelegramConfigError != "" {
+			t.Fatalf("expected Telegram enabled, got enabled=%v err=%q", cfg.TelegramEnabled, cfg.TelegramConfigError)
+		}
+		if len(cfg.TelegramAllowedChatIDs) != 2 || cfg.TelegramAllowedChatIDs[0] != 10001 || cfg.TelegramAllowedChatIDs[1] != 20002 {
+			t.Fatalf("unexpected parsed allowlist: %v", cfg.TelegramAllowedChatIDs)
+		}
+	})
+
+	t.Run("rejects_malformed_token_without_echoing_secret", func(t *testing.T) {
+		const badToken = "123456:bad/token?leak=secret999"
+		t.Setenv("NEW_AGENT_TELEGRAM_BOT_TOKEN", badToken)
+		t.Setenv("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS", "10001")
+
+		cfg := Load()
+		if cfg.TelegramEnabled || cfg.TelegramConfigError == "" {
+			t.Fatalf("expected malformed token rejected")
+		}
+		if strings.Contains(cfg.TelegramConfigError, "secret999") || strings.Contains(cfg.TelegramConfigError, badToken) {
+			t.Fatalf("TelegramConfigError leaked token: %q", cfg.TelegramConfigError)
+		}
+	})
+
+	badAllowlists := []string{
+		"",
+		"   ",
+		"123,",
+		",123",
+		"123,,456",
+		"0",
+		"-1001234567890",
+		"+12345",
+		"abc",
+		"123,group_chat",
+		"123 456",
+	}
+	for _, raw := range badAllowlists {
+		t.Run("invalid_allowlist_"+raw, func(t *testing.T) {
+			if _, err := ParseTelegramAllowedChatIDs(raw); err == nil {
+				t.Fatalf("expected ParseTelegramAllowedChatIDs(%q) to fail", raw)
+			}
+			t.Setenv("NEW_AGENT_TELEGRAM_BOT_TOKEN", "123456:VALID_TEST_TOKEN")
+			t.Setenv("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS", raw)
+			cfg := Load()
+			if cfg.TelegramEnabled {
+				t.Fatalf("expected Load() to fail closed for invalid allowlist %q", raw)
+			}
+		})
+	}
 }

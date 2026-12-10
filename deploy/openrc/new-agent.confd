@@ -1,7 +1,7 @@
 # Example /etc/conf.d/new-agent for Alpine Linux OpenRC (UNTESTED ON LIVE HOST).
-# Store secrets such as NEW_AGENT_API_KEY, NEW_AGENT_REVIEW_API_KEY, and
-# NEW_AGENT_PAIRING_CODE in /etc/new-agent/new-agent.env with chmod 0600 owned
-# by newagent:newagent.
+# Store secrets such as NEW_AGENT_API_KEY, NEW_AGENT_REVIEW_API_KEY,
+# NEW_AGENT_TELEGRAM_BOT_TOKEN, and NEW_AGENT_PAIRING_CODE in
+# /etc/new-agent/new-agent.env with chmod 0600 owned by newagent:newagent.
 
 NEW_AGENT_USER="newagent"
 NEW_AGENT_GROUP="newagent"

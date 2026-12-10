@@ -138,3 +138,32 @@ NEW_AGENT_TOOL_REVIEW_MODE=full_access
 - **External Data Disclosure (OpenAI):** In `review` mode, bounded task title/goal/constraints, tool name, and redacted proposed arguments for `exec_cmd` and `browser_interact` are sent to the OpenAI Decisions API (`https://api.openai.com/v1/decisions`). **Do not put secrets, passwords, API keys, or private tokens in shell commands or URLs**—best-effort pattern redaction is applied before sending and logging, but it cannot detect arbitrary secret formats.
 - **Not a Security Sandbox or Guarantee:** The `0..100` risk score (`score * 20`) is an **uncalibrated model estimate**, not a calibrated probability, formal security boundary, or guarantee. `exec_cmd` and `browser_interact` still require host/OS/container isolation and network egress controls appropriate for your threat model.
 - **Validation Status:** Automated tests validate the OpenAI Decisions API wire format (`model: "gpt-6-luna"`, `input`, `questions`), fractional score mapping (`score * 20`), boundary (`score == 3.0` vs `> 3.0`), approval/reject/expiry/cancel/binding/replay, and bypass behavior against local fake HTTP test servers. **Live OpenAI Decisions API integration with real credentials has not yet been validated.**
+
+## 9. Telegram Private-Chat Integration (Long Polling Only)
+
+`new-agent` includes optional private-chat Telegram integration powered by `github.com/go-telegram/bot v1.31.1` using **outbound long polling only** (`getUpdates` with `allowed_updates=["message"]`). No public webhook endpoint or inbound internet port is opened.
+
+### Enablement & Fail-Closed Configuration
+
+Telegram integration is **disabled by default** and never blocks application startup. It enables only when **both** environment variables are configured in `/etc/new-agent/new-agent.env` (`chmod 0600`) and pass strict validation:
+
+- `NEW_AGENT_TELEGRAM_BOT_TOKEN`: BotFather token (read from environment only; never persisted in SQLite, logged, or echoed in errors/replies).
+- `NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS`: Strict comma-separated list of positive integer private chat IDs (e.g. `123456789,987654321`). Empty entries, non-digits, zero, or negative group/channel IDs fail closed and keep Telegram disabled.
+
+### Isolation, Commands & Approval Routing
+
+- **Strict private-chat authorization:** Non-private chats (`group`, `supergroup`, `channel`), non-allowlisted chat IDs, and bot-authored messages are silently ignored with no reply.
+- **Per-chat session isolation & idempotency:** Each allowlisted chat maps to its own isolated session `telegram:<chat_id>`. Ordinary text messages and `/task <goal>` submit durable tasks via `Runtime.SubmitGoal` with idempotency key `telegram:<chat_id>:update:<update_id>` so duplicate update deliveries do not create duplicate tasks.
+- **Supported commands (plain text, bounded to Telegram's 4096 UTF-16 unit limit):**
+  - `<text>` or `/task <goal>` — create a durable task in this chat's session
+  - `/start`, `/help` — show session info or command help
+  - `/tasks` — list recent tasks belonging to this chat
+  - `/status <id>` — inspect an owned task's status, usage, artifacts, pending approvals, and latest output
+  - `/pause <id>`, `/resume <id> [instruction]`, `/cancel <id>`, `/instruct <id> <text>` — control owned tasks
+  - `/approvals`, `/approve <id>`, `/reject <id>` — list and decide pending high-risk tool approvals bound to this chat's session
+- **Cross-chat & cross-session ownership checks:** Every task read/control and approval read/decision verifies that the referenced task or approval belongs to `telegram:<chat_id>`.
+- **Event notifications:** The Telegram service subscribes to Store events and sends pending approval alerts (with secret-redacted summary and `/approve <id>` / `/reject <id>` syntax) and terminal top-level task completion/failure notices **only** to the owning allowlisted chat, without noisy intermediate updates.
+
+### Validation Status (Pending Remote CI & Live Bot Test)
+
+> **Not Live-Verified:** Telegram integration changes are **pending remote GitHub Actions CI verification** (fake-transport unit/integration tests) and **have not been tested with a real Telegram BotFather token or live Telegram Bot API**. Do not treat Telegram integration as live or production-verified until both remote CI and an authorized live bot test succeed.

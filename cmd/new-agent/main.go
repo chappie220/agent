@@ -14,6 +14,7 @@ import (
 	"github.com/local/new-agent/internal/config"
 	"github.com/local/new-agent/internal/runtime"
 	"github.com/local/new-agent/internal/store"
+	"github.com/local/new-agent/internal/telegram"
 	"github.com/local/new-agent/internal/tools"
 	webassets "github.com/local/new-agent/web"
 )
@@ -41,6 +42,17 @@ func main() {
 	}
 	defer rt.Stop()
 
+	tgSvc := telegram.NewService(cfg, st, rt, telegram.Options{})
+	tgStarted := false
+	if tgSvc.Enabled() {
+		if err := tgSvc.Start(ctx); err != nil {
+			log.Printf("WARNING: telegram bot failed to start (%v) — continuing with Telegram disabled", err)
+		} else {
+			tgStarted = true
+			defer tgSvc.Stop()
+		}
+	}
+
 	distFS, err := webassets.DistFS()
 	if err != nil {
 		log.Fatalf("load embedded web assets: %v", err)
@@ -66,6 +78,13 @@ func main() {
 		log.Printf("WARNING: tool review mode invalid (%s) — exec_cmd and browser_interact will fail closed", revStatus.Error)
 	} else {
 		log.Printf("tool review mode=%s configured=%v model=%q endpoint=%s", revStatus.Mode, revStatus.Configured, revStatus.Model, revStatus.Endpoint)
+	}
+	if tgStarted {
+		log.Printf("telegram long polling enabled (private chats only, allowed_chats=%d)", tgSvc.AllowedChatCount())
+	} else if tgSvc.ConfigError() != "" {
+		log.Printf("WARNING: telegram disabled due to invalid config (%s)", tgSvc.ConfigError())
+	} else if !tgSvc.Enabled() {
+		log.Printf("telegram disabled (set NEW_AGENT_TELEGRAM_BOT_TOKEN and NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS to enable)")
 	}
 
 	errCh := make(chan error, 1)

@@ -1,32 +1,76 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 type Config struct {
-	AppName         string
-	ListenAddr      string
-	DataDir         string
-	WorkspaceDir    string
-	DBPath          string
-	ArtifactsDir    string
-	SkillsDir       string
-	MaxAgentTurns   int
-	MaxHeavyTools   int
-	MaxMCPServers   int
-	ChromePath      string
-	PairingCode     string
-	AuthSecret      string
-	DefaultBaseURL  string
-	DefaultModel    string
-	DefaultAPIKey   string
-	DefaultProvider string
-	ToolReviewMode  string
-	ReviewAPIKey    string
-	ReviewModel     string
+	AppName                   string
+	ListenAddr                string
+	DataDir                   string
+	WorkspaceDir              string
+	DBPath                    string
+	ArtifactsDir              string
+	SkillsDir                 string
+	MaxAgentTurns             int
+	MaxHeavyTools             int
+	MaxMCPServers             int
+	ChromePath                string
+	PairingCode               string
+	AuthSecret                string
+	DefaultBaseURL            string
+	DefaultModel              string
+	DefaultAPIKey             string
+	DefaultProvider           string
+	ToolReviewMode            string
+	ReviewAPIKey              string
+	ReviewModel               string
+	TelegramBotToken          string
+	TelegramAllowedChatIDsRaw string
+	TelegramAllowedChatIDs    []int64
+	TelegramEnabled           bool
+	TelegramConfigError       string
+}
+
+// ParseTelegramAllowedChatIDs strictly parses a comma-separated allowlist of
+// exact positive Telegram private chat IDs. Empty segments, non-digits, zero,
+// or negative (group/channel) IDs are rejected so callers fail closed.
+func ParseTelegramAllowedChatIDs(raw string) ([]int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS must not be empty")
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[int64]struct{}, len(parts))
+	out := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		item := strings.TrimSpace(p)
+		if item == "" {
+			return nil, fmt.Errorf("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS contains an empty entry")
+		}
+		for i := 0; i < len(item); i++ {
+			if item[i] < '0' || item[i] > '9' {
+				return nil, fmt.Errorf("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS contains invalid private chat ID %q (must be a positive integer)", item)
+			}
+		}
+		id, err := strconv.ParseInt(item, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS contains invalid private chat ID %q (must be a positive integer)", item)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS must contain at least one private chat ID")
+	}
+	return out, nil
 }
 
 func Load() Config {
@@ -38,27 +82,59 @@ func Load() Config {
 	if reviewAPIKey == "" {
 		reviewAPIKey = os.Getenv("OPENAI_API_KEY")
 	}
+
+	tgToken := strings.TrimSpace(os.Getenv("NEW_AGENT_TELEGRAM_BOT_TOKEN"))
+	tgAllowedRaw := strings.TrimSpace(os.Getenv("NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS"))
+	var (
+		tgAllowedIDs []int64
+		tgEnabled    bool
+		tgConfigErr  string
+	)
+	switch {
+	case tgToken == "" && tgAllowedRaw == "":
+		// Telegram ingress is disabled by default when unconfigured.
+	case tgToken != "" && tgAllowedRaw == "":
+		tgConfigErr = "NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS is required when NEW_AGENT_TELEGRAM_BOT_TOKEN is set"
+	case tgToken == "" && tgAllowedRaw != "":
+		tgConfigErr = "NEW_AGENT_TELEGRAM_BOT_TOKEN is required when NEW_AGENT_TELEGRAM_ALLOWED_CHAT_IDS is set"
+	case strings.ContainsAny(tgToken, " \t\r\n/\\?#"):
+		tgConfigErr = "NEW_AGENT_TELEGRAM_BOT_TOKEN has invalid format"
+	default:
+		ids, err := ParseTelegramAllowedChatIDs(tgAllowedRaw)
+		if err != nil {
+			tgConfigErr = err.Error()
+		} else {
+			tgAllowedIDs = ids
+			tgEnabled = true
+		}
+	}
+
 	return Config{
-		AppName:         envOr("NEW_AGENT_NAME", "new-agent"),
-		ListenAddr:      envOr("NEW_AGENT_ADDR", "127.0.0.1:8080"),
-		DataDir:         absData,
-		WorkspaceDir:    absWs,
-		DBPath:          envOr("NEW_AGENT_DB_PATH", filepath.Join(absData, "agent.db")),
-		ArtifactsDir:    envOr("NEW_AGENT_ARTIFACTS_DIR", filepath.Join(absData, "artifacts")),
-		SkillsDir:       envOr("NEW_AGENT_SKILLS_DIR", filepath.Join(absData, "skills")),
-		MaxAgentTurns:   envInt("NEW_AGENT_MAX_TURNS", 2),
-		MaxHeavyTools:   envInt("NEW_AGENT_MAX_HEAVY_TOOLS", 1),
-		MaxMCPServers:   envInt("NEW_AGENT_MAX_MCP_SERVERS", 4),
-		ChromePath:      envOr("NEW_AGENT_CHROME_PATH", ""),
-		PairingCode:     envOr("NEW_AGENT_PAIRING_CODE", ""),
-		AuthSecret:      envOr("NEW_AGENT_AUTH_SECRET", ""),
-		DefaultProvider: envOr("NEW_AGENT_PROVIDER", "openai-compatible"),
-		DefaultBaseURL:  envOr("NEW_AGENT_BASE_URL", "https://api.openai.com/v1"),
-		DefaultModel:    envOr("NEW_AGENT_MODEL", "gpt-6-luna"),
-		DefaultAPIKey:   os.Getenv("NEW_AGENT_API_KEY"),
-		ToolReviewMode:  envOr("NEW_AGENT_TOOL_REVIEW_MODE", "review"),
-		ReviewAPIKey:    reviewAPIKey,
-		ReviewModel:     envOr("NEW_AGENT_REVIEW_MODEL", "gpt-6-luna"),
+		AppName:                   envOr("NEW_AGENT_NAME", "new-agent"),
+		ListenAddr:                envOr("NEW_AGENT_ADDR", "127.0.0.1:8080"),
+		DataDir:                   absData,
+		WorkspaceDir:              absWs,
+		DBPath:                    envOr("NEW_AGENT_DB_PATH", filepath.Join(absData, "agent.db")),
+		ArtifactsDir:              envOr("NEW_AGENT_ARTIFACTS_DIR", filepath.Join(absData, "artifacts")),
+		SkillsDir:                 envOr("NEW_AGENT_SKILLS_DIR", filepath.Join(absData, "skills")),
+		MaxAgentTurns:             envInt("NEW_AGENT_MAX_TURNS", 2),
+		MaxHeavyTools:             envInt("NEW_AGENT_MAX_HEAVY_TOOLS", 1),
+		MaxMCPServers:             envInt("NEW_AGENT_MAX_MCP_SERVERS", 4),
+		ChromePath:                envOr("NEW_AGENT_CHROME_PATH", ""),
+		PairingCode:               envOr("NEW_AGENT_PAIRING_CODE", ""),
+		AuthSecret:                envOr("NEW_AGENT_AUTH_SECRET", ""),
+		DefaultProvider:           envOr("NEW_AGENT_PROVIDER", "openai-compatible"),
+		DefaultBaseURL:            envOr("NEW_AGENT_BASE_URL", "https://api.openai.com/v1"),
+		DefaultModel:              envOr("NEW_AGENT_MODEL", "gpt-6-luna"),
+		DefaultAPIKey:             os.Getenv("NEW_AGENT_API_KEY"),
+		ToolReviewMode:            envOr("NEW_AGENT_TOOL_REVIEW_MODE", "review"),
+		ReviewAPIKey:              reviewAPIKey,
+		ReviewModel:               envOr("NEW_AGENT_REVIEW_MODEL", "gpt-6-luna"),
+		TelegramBotToken:          tgToken,
+		TelegramAllowedChatIDsRaw: tgAllowedRaw,
+		TelegramAllowedChatIDs:    tgAllowedIDs,
+		TelegramEnabled:           tgEnabled,
+		TelegramConfigError:       tgConfigErr,
 	}
 }
 
