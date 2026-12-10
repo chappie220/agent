@@ -54,11 +54,11 @@ func Load() Config {
 		AuthSecret:      envOr("NEW_AGENT_AUTH_SECRET", ""),
 		DefaultProvider: envOr("NEW_AGENT_PROVIDER", "openai-compatible"),
 		DefaultBaseURL:  envOr("NEW_AGENT_BASE_URL", "https://api.openai.com/v1"),
-		DefaultModel:    envOr("NEW_AGENT_MODEL", "gpt-4o-mini"),
+		DefaultModel:    envOr("NEW_AGENT_MODEL", "gpt-6-luna"),
 		DefaultAPIKey:   os.Getenv("NEW_AGENT_API_KEY"),
 		ToolReviewMode:  envOr("NEW_AGENT_TOOL_REVIEW_MODE", "review"),
 		ReviewAPIKey:    reviewAPIKey,
-		ReviewModel:     os.Getenv("NEW_AGENT_REVIEW_MODEL"),
+		ReviewModel:     envOr("NEW_AGENT_REVIEW_MODEL", "gpt-6-luna"),
 	}
 }
 

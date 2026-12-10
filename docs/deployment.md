@@ -103,22 +103,25 @@ By default (`NEW_AGENT_TOOL_REVIEW_MODE=review`), every `exec_cmd` and `browser_
 
 Set these in `/etc/new-agent/new-agent.env` (`chmod 0600`):
 
+- `NEW_AGENT_MODEL=gpt-6-luna` (default task/orchestrator model; overridable via env or Web UI Settings)
 - `NEW_AGENT_TOOL_REVIEW_MODE=review` (default when unset)
 - `NEW_AGENT_REVIEW_API_KEY=sk-...` (optional fallback: `OPENAI_API_KEY`; never falls back to `NEW_AGENT_API_KEY` or SQLite provider settings)
-- `NEW_AGENT_REVIEW_MODEL=gpt-4o-mini` (any OpenAI model supporting `/v1/responses` strict JSON schema output)
+- `NEW_AGENT_REVIEW_MODEL=gpt-6-luna` (optional; defaults to `gpt-6-luna`, the exact and currently sole model supported by OpenAI Decisions API — any other value fails closed)
 
-The reviewer always calls the fixed official OpenAI endpoint `https://api.openai.com/v1/responses` with Bearer authentication, HTTP redirects disabled (`3xx` fails closed without following), `store: false`, and no reviewer tools. Arbitrary OpenAI-compatible base URLs are intentionally unsupported. The reviewer API key is read from environment only and is never persisted in SQLite, logged, exposed via `/api/snapshot` or UI, or placed inside model input payloads.
+The reviewer always calls the fixed official OpenAI Decisions API endpoint `https://api.openai.com/v1/decisions` with Bearer authentication and HTTP redirects disabled (`3xx` fails closed without following). Arbitrary OpenAI-compatible base URLs are intentionally unsupported. The reviewer API key is read from environment only and is never persisted in SQLite, logged, exposed via `/api/snapshot` or UI, or placed inside model input payloads. Decisions API requests are priced on input tokens only with zero output tokens.
 
-### Risk Score Threshold & Human Approval Semantics
+### Risk Score Mapping, Threshold & Human Approval Semantics
 
-- The reviewer returns a strict JSON object containing an integer `risk_score` (`0..100`) and a short `reason`.
+- Each review sends a single Decisions request containing two questions:
+  1. `risk` (`type: "score"`): 6 ordered rubric levels (`0..5`), returning a probability-weighted expected index `score` in `[0, 5]` (may be fractional), mapped to `riskPercent = score * 20` (`0..100`).
+  2. `risk_category` (`type: "choice"`): selects one fixed primary risk category from 6 predefined options to construct a deterministic approval/audit reason without free-form text generation.
 - **Bounded full visibility (`16 Ki` runes):** Operations whose arguments exceed `16,384` runes (or whose redacted approval preview exceeds `16,384` runes) fail closed (`operation exceeds review input limit` / truncated preview) and never auto-execute or prompt for approval of an incomplete operation.
-- **`risk_score <= 60`:** Automatically allows the exact proposed `exec_cmd` or `browser_interact` operation to execute unchanged.
-- **`risk_score > 60`:** Creates a persisted pending approval bound to the exact `(task_id, action_id, tool_name, sha256(args_json))` with a complete, secret-redacted preview of all proposed fields (and redacted task title) and notifies authenticated Web UI clients via SSE (`tool.approval.requested`) and `/api/approvals`.
+- **`riskPercent <= 60` (`score <= 3.0`):** Automatically allows the exact proposed `exec_cmd` or `browser_interact` operation to execute unchanged.
+- **`riskPercent > 60` (`score > 3.0`):** Creates a persisted pending approval bound to the exact `(task_id, action_id, tool_name, sha256(args_json))` with a complete, secret-redacted preview of all proposed fields (and redacted task title) and notifies authenticated Web UI clients via SSE (`tool.approval.requested`) and `/api/approvals`.
   - The user has **5 minutes** (`now < expires_at`) to approve (`POST /api/approvals/{id}/approve`) or reject (`POST /api/approvals/{id}/reject`).
   - At or after `expires_at`, timeout / no response / task cancellation / server restart defaults to **deny** and never executes.
   - A user approval grants **single-use full access for that exact operation** without a second model review; replay and mutated arguments are rejected.
-- **Fail-closed on reviewer errors & minimal blocked storage:** Missing key or model, invalid mode, HTTP/API error (including `3xx` redirects), network timeout, refusal, malformed JSON/schema, out-of-range score, empty reason, or oversized input always **fail closed** and never execute. Blocked/unexecuted `tool_invocations` records omit raw tool arguments and store only a redacted stub with `args_sha256`.
+- **Fail-closed on reviewer errors & minimal blocked storage:** Missing key, unsupported model override, invalid mode, HTTP non-2xx/API error (including `3xx` redirects), network timeout, unexpected root `model`, non-completed response `status` (`in_progress`, `incomplete`, empty, or wrong type — absent/`null`/`completed` accepted), per-question refusal (`answer.type == "refusal"`), missing/invalid `confidence` or `probabilities`, malformed or incomplete answers, invalid choice, out-of-range score, or oversized input always **fail closed** and never execute. Blocked/unexecuted `tool_invocations` records omit raw tool arguments and store only a redacted stub with `args_sha256`.
 
 ### Explicit Bypass Mode (`full_access` — Dangerous)
 
@@ -132,6 +135,6 @@ NEW_AGENT_TOOL_REVIEW_MODE=full_access
 
 ### Data Disclosure & Operational Limitations
 
-- **External Data Disclosure (OpenAI):** In `review` mode, bounded task title/goal/constraints, tool name, and redacted proposed arguments for `exec_cmd` and `browser_interact` are sent to OpenAI (`https://api.openai.com/v1/responses`, `store: false`). **Do not put secrets, passwords, API keys, or private tokens in shell commands or URLs**—best-effort pattern redaction is applied before sending and logging, but it cannot detect arbitrary secret formats.
-- **Not a Security Sandbox or Guarantee:** The `0..100` risk score is an **uncalibrated model estimate**, not a formal security boundary or probability guarantee. `exec_cmd` and `browser_interact` still require host/OS/container isolation and network egress controls appropriate for your threat model.
-- **Validation Status:** Automated tests validate the OpenAI Responses API wire format, schema parsing, threshold (`60` vs `61`), approval/reject/expiry/cancel/binding/replay, and bypass behavior against local fake HTTP test servers. **Live OpenAI API integration with real credentials has not yet been verified.**
+- **External Data Disclosure (OpenAI):** In `review` mode, bounded task title/goal/constraints, tool name, and redacted proposed arguments for `exec_cmd` and `browser_interact` are sent to the OpenAI Decisions API (`https://api.openai.com/v1/decisions`). **Do not put secrets, passwords, API keys, or private tokens in shell commands or URLs**—best-effort pattern redaction is applied before sending and logging, but it cannot detect arbitrary secret formats.
+- **Not a Security Sandbox or Guarantee:** The `0..100` risk score (`score * 20`) is an **uncalibrated model estimate**, not a calibrated probability, formal security boundary, or guarantee. `exec_cmd` and `browser_interact` still require host/OS/container isolation and network egress controls appropriate for your threat model.
+- **Validation Status:** Automated tests validate the OpenAI Decisions API wire format (`model: "gpt-6-luna"`, `input`, `questions`), fractional score mapping (`score * 20`), boundary (`score == 3.0` vs `> 3.0`), approval/reject/expiry/cancel/binding/replay, and bypass behavior against local fake HTTP test servers. **Live OpenAI Decisions API integration with real credentials has not yet been validated.**

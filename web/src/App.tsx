@@ -90,7 +90,7 @@ export function App() {
   const [provider, setProvider] = useState<ProviderConfig>({
     name: 'openai-compatible',
     base_url: 'https://api.openai.com/v1',
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     has_key: false,
   });
   const [provBaseUrl, setProvBaseUrl] = useState('');
@@ -835,7 +835,7 @@ export function App() {
                 className="input mono"
                 value={provModel}
                 onChange={(e) => setProvModel(e.target.value)}
-                placeholder="gpt-4o-mini"
+                placeholder="gpt-6-luna"
                 required
               />
             </div>
@@ -893,27 +893,26 @@ export function App() {
               </div>
             ) : (
               <div className="notice-box">
-                Fixed OpenAI endpoint:{' '}
+                Fixed OpenAI Decisions endpoint:{' '}
                 <span className="mono">
-                  {toolReview?.endpoint ?? 'https://api.openai.com/v1/responses'}
-                </span>
-                . Credentials are read strictly from server environment variables (
+                  {toolReview?.endpoint ?? 'https://api.openai.com/v1/decisions'}
+                </span>{' '}
+                (model <span className="mono">{toolReview?.model || 'gpt-6-luna'}</span>).
+                Credentials are read strictly from server environment variables (
                 <span className="mono">NEW_AGENT_REVIEW_API_KEY</span> /{' '}
-                <span className="mono">OPENAI_API_KEY</span> and{' '}
-                <span className="mono">NEW_AGENT_REVIEW_MODEL</span>) and never exposed here.
+                <span className="mono">OPENAI_API_KEY</span>; optional{' '}
+                <span className="mono">NEW_AGENT_REVIEW_MODEL=gpt-6-luna</span>) and never exposed
+                here.
               </div>
             )}
             <p className="muted">
-              Risk score (0–100) is an uncalibrated model estimate, not a security sandbox or
-              guarantee. Operations scored &le; 60 execute automatically; operations scored &gt; 60
-              prompt for single-use human approval with a 5-minute default-deny timeout. Any
-              reviewer error fails closed.
+              Decisions score (6 ordered rubric levels 0–5 mapped as <span className="mono">score * 20</span> to 0–100) is an uncalibrated model estimate, not a calibrated probability, guarantee, or security sandbox. Operations estimated &le; 60 execute automatically; operations &gt; 60 prompt for single-use human approval with a 5-minute default-deny timeout. Any reviewer error fails closed.
             </p>
             <p className="muted">
               <strong>Data disclosure:</strong> In review mode, bounded task title/goal/constraints
               and redacted tool arguments for <span className="mono">exec_cmd</span> and{' '}
-              <span className="mono">browser_interact</span> are sent to OpenAI for review. Avoid
-              placing secrets in commands or URLs.
+              <span className="mono">browser_interact</span> are sent to the OpenAI Decisions API
+              for review. Avoid placing secrets in commands or URLs.
             </p>
           </section>
         </main>

@@ -1,6 +1,6 @@
 # Project Checkpoint — new-agent
 
-Updated: 2026-12-10 (M4 tool execution review & human approval slice committed as 1e20c01de2227a0fdf16c0ce34da4657ca639a70; GitHub Actions run 48457177082 passed all jobs; no local compile/test per user override; live OpenAI API credential validation remains outstanding; M3 committed as 20253245472abba4f661eb1c30b3c9b6f97e51b5 with Actions run 48451612263 passing)  
+Updated: 2026-12-10 (M4 reviewer migrated in working tree to official OpenAI Decisions API `POST https://api.openai.com/v1/decisions` with model `gpt-6-luna`, pending remote GitHub Actions CI and live Decisions API validation; prior M4 baseline committed as `1e20c01de2227a0fdf16c0ce34da4657ca639a70` passed Actions run `48457177082`; no local compile/test per user override; M3 committed as `20253245472abba4f661eb1c30b3c9b6f97e51b5` with Actions run `48451612263` passing)  
 Host: Alpine Linux v3.24.4 (`aarch64`, `6.18.64-0-rpi`, 1984 MiB RAM, ~496 MiB exec ceiling)  
 Toolchains present on host (not invoked for compilation/tests/browser per user override): `go1.26.11 linux/arm64`, `node v24.22.3`, `npm 11.12.1`, `sqlite3 3.53.4`, `chromium 158.0.8127.36`
 
@@ -17,23 +17,24 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - [x] **M2**: Parent-child subtask lifecycle, persistent cron scheduler, recovery/event/cancel boundaries & deterministic tests (**passed remote CI on commit `e249a704cc6287330bfce7c253902e5f0da30a2f`, run `48447559648`; no local build/test**).
 - [x] **M3 software vertical slice** *(final code + dependency lockfiles verified on commit 20253245472abba4f661eb1c30b3c9b6f97e51b5, full Actions run 48451612263 passed. First run 48450457163 caught a chromedp API mismatch, fixed before passing runs 48450744822 and 48451612263. V1 NOT complete: live targets/deployment and browser egress hardening remain)*:
   - Implemented in this turn: Persona CRUD/active uniqueness/import-export, SQLite Memory CRUD/bounded Chinese search/correction/soft-delete, Progressive Skills metadata/on-demand body/versioning/failure counter/rollback/dir-sync, official Go MCP SDK (`github.com/modelcontextprotocol/go-sdk v1.8.0`) stdio client + deterministic MCP fixture, `chromedp` (`github.com/chromedp/chromedp v0.24.1`) SSRF-guarded browser tool + CI headless Chrome test, Web UI panels, and Alpine OpenRC / Debian ARM64 systemd / WAL backup-restore deployment docs.
-- [x] **M4 tool execution review & approval gate software slice** *(commit `1e20c01de2227a0fdf16c0ce34da4657ca639a70`, GitHub Actions run `48457177082` passed; no local build/test; live OpenAI Responses API credential validation remains outstanding; V1 remains INCOMPLETE)*:
+- [ ] **M4 tool execution review & approval gate (Decisions API migration pending CI)** *(prior M4 slice commit `1e20c01de2227a0fdf16c0ce34da4657ca639a70` passed GitHub Actions run `48457177082`; reviewer migrated in working tree from `/v1/responses` to official OpenAI Decisions API `/v1/decisions` with `gpt-6-luna`; NOT built/tested locally; pending remote CI and live OpenAI Decisions API credential validation; V1 remains INCOMPLETE)*:
   - Mandatory central gate inside `tools.Runner.Run` for `exec_cmd` and `browser_interact` only (preserving M1-M3 behavior and `ActionID` idempotency).
-  - Direct OpenAI Responses API (`https://api.openai.com/v1/responses`, `store: false`, `tools: []`, strict JSON schema `risk_score` integer `0..100` + bounded `reason`, env-only key/model, fail-closed on any config/API/timeout/refusal/schema error).
-  - Risk threshold semantics: `<= 60` auto-allows exact payload; `> 60` persists a pending approval bound to `(TaskID, ActionID, ToolName, SHA-256(argsJSON))` and waits up to 5 minutes (default deny on timeout/cancel/restart; single-use approval executes exact payload once without a second review; no replay or mutated args).
+  - Direct OpenAI Decisions API (`POST https://api.openai.com/v1/decisions`, default and sole supported model `gpt-6-luna`, input-priced with zero output tokens, no redirects, no unsupported fields, env-only key/model, fail-closed on unsupported model or any config/API/timeout/refusal/malformed error).
+  - Single 6-level `score` question (`risk`, indices `0..5` mapped via `riskPercent = score * 20` to `0..100`) plus fixed 6-option `choice` question (`risk_category`) for deterministic approval/audit rationale without free-form text.
+  - Risk threshold semantics: `riskPercent <= 60` (`score <= 3.0`) auto-allows exact payload; `riskPercent > 60` (`score > 3.0`) persists a pending approval bound to `(TaskID, ActionID, ToolName, SHA-256(argsJSON))` and waits up to 5 minutes (default deny at `now >= expires_at`, cancel, or restart; single-use approval executes exact payload once without a second review; no replay or mutated args).
   - Explicit operator opt-in bypass mode `NEW_AGENT_TOOL_REVIEW_MODE=full_access` (default `review`), audited via `tool.review` events without logging raw args or secrets.
 
-## Exact Files Changed in M4 Slice (2026-12-10, Pending Remote CI)
+## Exact Files Changed in M4 Slice (2026-12-10; Decisions Migration Pending Remote CI)
 
 ### Added
-- `internal/review/review.go`: Fixed-endpoint OpenAI Responses API reviewer (`https://api.openai.com/v1/responses`) with redirect rejection (`http.ErrUseLastResponse`), `16 Ki` rune fail-closed args limit (`ErrArgsTooLarge`), strict JSON schema parsing (`risk_score` integer `0..100`, non-empty bounded `reason`), `store: false`, `tools: []`, untrusted-data framing, secret redaction (`RedactSecrets`, `FormatSafeTaskTitle`), schema-agnostic complete redacted preview (`FormatSafeArgsSummary` with `16 Ki` rune cap + truncation flag), mode validation (`NormalizeMode`), and test-only endpoint helper (`NewOpenAIReviewerForTest`).
+- `internal/review/review.go`: Fixed-endpoint OpenAI Decisions API reviewer (`https://api.openai.com/v1/decisions`, model `gpt-6-luna` default & `NormalizeModel` fail-closed validation) with redirect rejection (`http.ErrUseLastResponse`), `16 Ki` rune fail-closed args limit (`ErrArgsTooLarge`), 6-level `risk` score (`0..5` -> `score * 20`) + 6-choice `risk_category` parsing with strict validation and deterministic reason, untrusted-data framing, secret redaction (`RedactSecrets`, `FormatSafeTaskTitle`), schema-agnostic complete redacted preview (`FormatSafeArgsSummary` with `16 Ki` rune cap + truncation flag), mode validation (`NormalizeMode`), and test-only endpoint helper (`NewOpenAIReviewerForTest`).
 - `internal/store/approvals.go`: SQLite CRUD and atomic state transitions for `tool_approvals` (`CreateToolApproval`, `GetToolApproval`, `ListToolApprovals`, `DecideToolApproval`, `ExpireToolApproval`, `CancelToolApproval`, `ConsumeToolApproval` with strict `(id, task_id, action_id, tool_name, args_sha256)` binding, single-use consumption, exact `now >= expires_at` expiry check, plus `cancelPendingApprovalsOnStartupTx`).
 - `internal/tools/approval.go`: `ApprovalService` interface and `StoreApprovalService` coordinating persisted approvals, 5-minute default-deny timer, request-context cancellation, immediate wake-on-decision, and atomic single-use consumption.
 - `internal/api/m4_handlers.go`: Authenticated HTTP handlers for `GET /api/approvals`, `GET /api/approvals/{id}`, `POST /api/approvals/{id}/approve`, and `POST /api/approvals/{id}/reject`.
 - Tests (code only; NOT executed locally): `internal/review/review_test.go`, `internal/tools/m4_review_test.go`, `internal/api/m4_api_test.go`.
 
 ### Edited
-- `internal/config/config.go`: Added `ToolReviewMode` (`NEW_AGENT_TOOL_REVIEW_MODE`, default `review`), `ReviewAPIKey` (`NEW_AGENT_REVIEW_API_KEY`, fallback `OPENAI_API_KEY`), and `ReviewModel` (`NEW_AGENT_REVIEW_MODEL`).
+- `internal/config/config.go` & `internal/config/config_test.go`: Defaulted both `NEW_AGENT_MODEL` (task/orchestrator model, preserving explicit env override) and `NEW_AGENT_REVIEW_MODEL` (Decisions API reviewer) to `gpt-6-luna`; added `ToolReviewMode` (`NEW_AGENT_TOOL_REVIEW_MODE`, default `review`) and `ReviewAPIKey` (`NEW_AGENT_REVIEW_API_KEY`, fallback `OPENAI_API_KEY`).
 - `internal/domain/models.go`: Added `ToolApprovalStatus`, `ToolApproval`, and non-secret `ToolReviewStatus`.
 - `internal/store/migrations.go`: Added migration v5 (`m4_tool_approvals`).
 - `internal/store/store.go`: Added `ErrApprovalExpired`, `FindBlockingInvocation`, `RecordBlockedInvocation`, and startup cancellation of stale pending/unconsumed approvals inside `ReconcileOnStartup`.
@@ -45,13 +46,16 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 - `web/src/types.ts`, `web/src/api.ts`, `web/src/App.tsx`, `web/src/styles.css`: Added pending approval banner with 5-minute countdown and Approve Once / Reject controls, SSE listeners for `tool.review` and `tool.approval.*`, task inspector approval history, and read-only Tool Review status/disclosure card in Settings.
 - `deploy/systemd/new-agent.env.example`, `deploy/openrc/new-agent.confd`, `docs/deployment.md`: Documented M4 env vars, fixed OpenAI endpoint, `<=60` vs `>60` threshold, 5-minute default-deny approval flow, dangerous `full_access` bypass warning, OpenAI data-disclosure notice, and non-sandbox/estimate disclaimer.
 
-## M4 Tests Added (Passed in GitHub Actions run 48457177082; Not Executed Locally)
+## M4 Tests Added (Decisions API Updates Pending Remote CI; Prior Baseline Passed Run 48457177082; Not Executed Locally)
 
+- `internal/config`:
+  - `TestLoadModelDefaultsAndOverrides` (verifies both `NEW_AGENT_MODEL` and `NEW_AGENT_REVIEW_MODEL` default to `gpt-6-luna`, explicit overrides work, `ToolReviewMode` defaults to `review`, and `ReviewAPIKey` does not fall back to `NEW_AGENT_API_KEY`)
 - `internal/review`:
-  - `TestOpenAIReviewerRequestShapeRedactionAndValidScores`
-  - `TestOpenAIReviewerFailClosedCases` (missing key/model, HTTP 401/500, incomplete status, refusal, tool-call output, malformed JSON/prose, unknown fields, float score `60.5`, `-1`, `101`, empty reason, no upstream secret leak)
+  - `TestOpenAIReviewerDecisionsRequestSchemaRedactionAndModelDefault` (fixed `/v1/decisions` endpoint, default `gpt-6-luna`, only `model`/`input`/`questions` sent, 6-level `risk` score + 6-choice `risk_category`, untrusted data framing, secret redaction)
+  - `TestOpenAIReviewerFractionalScoreMappingAndBoundaries` (`score * 20` mapping across `0`, `1.75`, exact `3.0` -> `60` auto-allow, `3.001` -> `60.02` requires approval, `3.5`, `5.0`, with expected-value score `probabilities` split across `floor(x)`/`ceil(x)`; empty `probabilities` arrays, reversed answer order, unknown fields, and optional root `status` absent/`null`/`completed` accepted; official `usage` fixture with `input_tokens`/`input_tokens_details`/`output_tokens`/`output_tokens_details`/`total_tokens`)
+  - `TestOpenAIReviewerFailClosedCases` (missing key, unsupported model `gpt-6.0-luna`/`gpt-4o-mini`/`gpt-5`, non-2xx upstream errors 401/500, missing/wrong root `model`, optional root `status` rejected for `in_progress`/`incomplete`/empty/wrong JSON type, refusal by answer type `type="refusal"`, missing/incomplete/duplicate/unknown answers, wrong answer type, out-of-range score `-0.01`/`5.01`, invalid choice, missing/invalid `confidence`, missing/null/malformed `probabilities`, malformed JSON, no upstream secret leak)
   - `TestOpenAIReviewerTimeoutAndCanceledContext`
-  - `TestNormalizeModeAndSecretsRedaction`
+  - `TestNormalizeModeModelAndSecretsRedaction`
   - `TestOpenAIReviewerRejectsRedirectsWithoutReachingTarget` (proves 3xx fails closed and redirect target is never reached)
   - `TestOpenAIReviewerOversizedArgsFailClosed` (`> 16 Ki` runes fails closed with `ErrArgsTooLarge` before calling OpenAI)
   - `TestFormatSafeArgsSummaryCompletenessRedactionAndTruncation` (all `browser_interact` and `exec_cmd` fields including typed text and extra keys, redaction, `> 16 Ki` rune truncation warning, and `FormatSafeTaskTitle`)
@@ -64,6 +68,7 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
   - `TestM4FailClosedOnReviewerErrorAndExplicitFullAccessBypass` (missing reviewer, API error, invalid score, invalid mode fail closed; explicit `full_access` skips review & approval)
   - `TestM4OversizedArgsAndTruncatedApprovalPreviewFailClosed` (`> 16 Ki` rune raw args and `> 16 Ki` rune expanded approval preview fail closed without auto-allow or pending approval)
   - `TestM4BlockedCallOmitsRawSecretsAndRedactsApprovalTaskTitle` (blocked calls omit raw args/secrets from `tool_invocations` and events while retaining `args_sha256`; approval `TaskTitle` and `ArgsSummary` redact secrets)
+  - `TestM4DecisionsFractionalScoreBoundary` (`score == 3.0` auto-allows; `score == 3.01` requires approval with displayed score > 60; out-of-range `5.1` fails closed)
 - `internal/api`:
   - `TestAPIToolApprovalFlowSecretRedactionAndReplayProtection` (auth check, snapshot non-secret `tool_review`, pending approval -> approve -> execution -> completion -> 409 replay -> `tool.review` audit event redaction)
   - `TestAPIToolApprovalRejectEndpoint` (authenticated reject flow marks invocation failed and approval rejected; blocked raw command secret absent from `/api/tasks/{id}`, `/api/approvals`, and `tool.*` events; approval `task_title` redacted)
@@ -143,7 +148,7 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 ## Explicit Unverified / Blocked Real-Target Items (V1 NOT Complete)
 
 1. **Live LLM Provider**: No real `OPENAI_API_KEY` / `NEW_AGENT_API_KEY` has been configured or validated against a live model-provider endpoint; CI uses deterministic mock/fixture providers.
-2. **Live OpenAI Reviewer Integration**: The M4 reviewer passed deterministic fake-server tests in GitHub Actions, but no real `NEW_AGENT_REVIEW_API_KEY` / `OPENAI_API_KEY` has been configured and no live Responses API call has been validated. The model-dependent risk score and its behavior against real prompts remain unverified.
+2. **Live OpenAI Decisions API Reviewer Integration**: The M4 reviewer has been migrated in the working tree to `POST https://api.openai.com/v1/decisions` (`gpt-6-luna`), with score `levels` (`label`/`description`) and choice `choices` (`value`/`description`) aligned to OpenAI's official Decisions docs, and tested only against fake HTTP test servers (pending remote CI run on the new diff). No real `NEW_AGENT_REVIEW_API_KEY` / `OPENAI_API_KEY` has been configured and no live Decisions API call has been validated.
 3. **Real User MCP Servers**: Real user MCP servers are **not authorized or configured**. `internal/mcp/fixture.go` (`cmd/mcp-fixture`) is strictly a deterministic local protocol test fixture, **not** a third-party production integration.
 4. **Real External Browser Targets**: CI validates real headless Chrome only against a local `httptest` interactive page via test-only origin injection; live external public websites have not been tested.
 5. **Real Hardware & Service Deployment**: Alpine OpenRC (`deploy/openrc/*`), Debian ARM64 systemd (`deploy/systemd/*`), logrotate, WAL backup/restore (`deploy/scripts/backup-restore.sh`), Raspberry Pi 5 runtime execution, and ARM64 memory/latency benchmarks have **not** been tested on physical hardware.
@@ -151,6 +156,6 @@ Toolchains present on host (not invoked for compilation/tests/browser per user o
 
 ## Next Step
 
-1. Validate live OpenAI Responses API reviewer integration (`NEW_AGENT_REVIEW_API_KEY` + `NEW_AGENT_REVIEW_MODEL`) and the live LLM provider once authorized credentials are available.
+1. Run remote GitHub Actions CI on the Decisions API migration diff, then validate live OpenAI Decisions API reviewer integration (`NEW_AGENT_REVIEW_API_KEY` + `gpt-6-luna`) and the live LLM provider once authorized credentials are available.
 2. Harden the browser's actual outbound network path against subresource SSRF and DNS rebinding, with tests in GitHub Actions only.
 3. Validate Raspberry Pi 5 / Debian ARM64 service deployment, backup/restore, and resource/performance baselines on real target hardware. V1 remains incomplete.

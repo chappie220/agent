@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -309,7 +310,7 @@ func (r *Runner) enforceToolReview(ctx context.Context, tc ToolContext, actionID
 
 	if reviewer == nil {
 		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "reviewer admin configuration missing", "", "", time.Now().UTC())
-		return fmt.Errorf("tool %s blocked (fail-closed): reviewer admin configuration required (set NEW_AGENT_REVIEW_API_KEY and NEW_AGENT_REVIEW_MODEL, or opt into NEW_AGENT_TOOL_REVIEW_MODE=full_access)", toolName)
+		return fmt.Errorf("tool %s blocked (fail-closed): reviewer admin configuration required (set NEW_AGENT_REVIEW_API_KEY or OPENAI_API_KEY for OpenAI Decisions model %s, or opt into NEW_AGENT_TOOL_REVIEW_MODE=full_access)", toolName, review.SupportedDecisionModel)
 	}
 
 	if utf8.RuneCountInString(argsJSON) > review.MaxReviewArgsRunes || utf8.RuneCountInString(review.RedactSecrets(argsJSON)) > review.MaxReviewArgsRunes {
@@ -330,8 +331,8 @@ func (r *Runner) enforceToolReview(ctx context.Context, tc ToolContext, actionID
 			return context.Canceled
 		}
 		if errors.Is(err, review.ErrConfigMissing) {
-			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "reviewer admin configuration missing", "", "", time.Now().UTC())
-			return fmt.Errorf("tool %s blocked (fail-closed): reviewer admin configuration required (set NEW_AGENT_REVIEW_API_KEY and NEW_AGENT_REVIEW_MODEL, or opt into NEW_AGENT_TOOL_REVIEW_MODE=full_access)", toolName)
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "reviewer admin configuration missing or unsupported model", "", "", time.Now().UTC())
+			return fmt.Errorf("tool %s blocked (fail-closed): reviewer admin configuration required (set NEW_AGENT_REVIEW_API_KEY or OPENAI_API_KEY and use supported OpenAI Decisions model %s, or opt into NEW_AGENT_TOOL_REVIEW_MODE=full_access)", toolName, review.SupportedDecisionModel)
 		}
 		if errors.Is(err, review.ErrArgsTooLarge) {
 			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, review.ErrArgsTooLarge.Error(), "", "", time.Now().UTC())
@@ -350,6 +351,14 @@ func (r *Runner) enforceToolReview(ctx context.Context, tc ToolContext, actionID
 		return fmt.Errorf("tool %s blocked (fail-closed): %s; manual user action or retry needed", toolName, category)
 	}
 
+	if decision.RawScore != nil {
+		rs := *decision.RawScore
+		if math.IsNaN(rs) || math.IsInf(rs, 0) || rs < 0 || rs > review.MaxDecisionScoreLevel {
+			r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "invalid decisions score range", decision.Model, "", time.Now().UTC())
+			return fmt.Errorf("tool %s blocked (fail-closed): invalid decisions review response; manual user action or retry needed", toolName)
+		}
+	}
+
 	cleanReason := capReasonRunes(review.RedactSecrets(strings.TrimSpace(decision.Reason)), review.MaxReasonRunes)
 	if decision.RiskScore < 0 || decision.RiskScore > 100 || cleanReason == "" {
 		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "error", nil, "invalid risk score or empty reason", decision.Model, "", time.Now().UTC())
@@ -361,8 +370,12 @@ func (r *Runner) enforceToolReview(ctx context.Context, tc ToolContext, actionID
 		reviewedAt = time.Now().UTC()
 	}
 	score := decision.RiskScore
+	needsApproval := decision.RequiresApproval()
+	if needsApproval && score <= review.AutoAllowMaxRiskScore {
+		score = review.AutoAllowMaxRiskScore + 1
+	}
 
-	if score <= review.AutoAllowMaxRiskScore {
+	if !needsApproval {
 		r.recordReviewEvent(tc, actionID, toolName, argsHash, review.ModeReview, "allow", &score, cleanReason, decision.Model, "", reviewedAt)
 		return nil
 	}

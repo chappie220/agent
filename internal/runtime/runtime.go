@@ -54,6 +54,7 @@ type Runtime struct {
 	nowFunc          func() time.Time
 	reviewMode       string
 	reviewModeErr    error
+	reviewModelErr   error
 	reviewConfigured bool
 	reviewModel      string
 	sessionLocks     map[string]*sync.Mutex
@@ -82,6 +83,7 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		approvalSvc:      approvalSvc,
 		reviewMode:       reviewMode,
 		reviewModeErr:    reviewModeErr,
+		reviewModelErr:   reviewer.ConfigError(),
 		reviewConfigured: reviewer.Configured(),
 		reviewModel:      reviewer.Model(),
 		providerFactory: func(pc domain.ProviderConfig) provider.Provider {
@@ -114,6 +116,7 @@ func (r *Runtime) ToolReviewStatus() domain.ToolReviewStatus {
 	r.mu.RLock()
 	mode := r.reviewMode
 	modeErr := r.reviewModeErr
+	modelErr := r.reviewModelErr
 	configured := r.reviewConfigured
 	model := r.reviewModel
 	r.mu.RUnlock()
@@ -122,12 +125,14 @@ func (r *Runtime) ToolReviewStatus() domain.ToolReviewStatus {
 		Mode:       mode,
 		Configured: configured,
 		Model:      model,
-		Endpoint:   review.OpenAIResponsesEndpoint,
+		Endpoint:   review.OpenAIDecisionsEndpoint,
 		Bypass:     modeErr == nil && mode == review.ModeFullAccess,
 	}
 	if modeErr != nil {
 		st.Mode = "invalid"
 		st.Error = modeErr.Error()
+	} else if modelErr != nil && !st.Bypass {
+		st.Error = modelErr.Error()
 	}
 	return st
 }
@@ -136,6 +141,7 @@ func (r *Runtime) ToolReviewStatus() domain.ToolReviewStatus {
 func (r *Runtime) SetToolReviewer(rev review.Reviewer) {
 	r.mu.Lock()
 	r.reviewConfigured = rev != nil
+	r.reviewModelErr = nil
 	r.mu.Unlock()
 	if r.tools != nil {
 		r.tools.SetReviewer(rev)

@@ -138,7 +138,7 @@ func TestM4Threshold60AutoAllowsAndPassesTaskContext(t *testing.T) {
 			return review.ReviewDecision{
 				RiskScore:  60, // exact threshold <= 60 auto-allows
 				Reason:     "Exact threshold 60 auto-allow for " + req.ToolName,
-				Model:      "gpt-4o-mini",
+				Model:      review.SupportedDecisionModel,
 				ReviewedAt: time.Now().UTC(),
 			}, nil
 		},
@@ -217,7 +217,7 @@ func TestM4Score61AsksUserAndApproveExecutesOnceWithoutSecondReview(t *testing.T
 			return review.ReviewDecision{
 				RiskScore:  61, // exact boundary > 60 prompts user
 				Reason:     "Command modifies workspace files; requires human approval.",
-				Model:      "gpt-4o-mini",
+				Model:      review.SupportedDecisionModel,
 				ReviewedAt: time.Now().UTC(),
 			}, nil
 		},
@@ -287,7 +287,7 @@ func TestM4Score61RejectTimeoutAndCancelNeverExecute(t *testing.T) {
 		approvals.SetTimeout(5 * time.Second)
 		tr.SetReviewer(&fakeReviewer{
 			fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
-				return review.ReviewDecision{RiskScore: 85, Reason: "High risk", Model: "gpt-4o-mini"}, nil
+				return review.ReviewDecision{RiskScore: 85, Reason: "High risk", Model: review.SupportedDecisionModel}, nil
 			},
 		})
 		tc := ToolContext{SessionID: task.SessionID, TaskID: task.ID, RunID: run.ID, TaskTitle: task.Title, TaskGoal: task.Goal}
@@ -321,7 +321,7 @@ func TestM4Score61RejectTimeoutAndCancelNeverExecute(t *testing.T) {
 		approvals.SetTimeout(80 * time.Millisecond)
 		tr.SetReviewer(&fakeReviewer{
 			fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
-				return review.ReviewDecision{RiskScore: 90, Reason: "Destructive", Model: "gpt-4o-mini"}, nil
+				return review.ReviewDecision{RiskScore: 90, Reason: "Destructive", Model: review.SupportedDecisionModel}, nil
 			},
 		})
 		tc := ToolContext{SessionID: task.SessionID, TaskID: task.ID, RunID: run.ID, TaskTitle: task.Title, TaskGoal: task.Goal}
@@ -422,7 +422,7 @@ func TestM4Score61RejectTimeoutAndCancelNeverExecute(t *testing.T) {
 		approvals.SetTimeout(5 * time.Second)
 		tr.SetReviewer(&fakeReviewer{
 			fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
-				return review.ReviewDecision{RiskScore: 70, Reason: "Needs user confirm", Model: "gpt-4o-mini"}, nil
+				return review.ReviewDecision{RiskScore: 70, Reason: "Needs user confirm", Model: review.SupportedDecisionModel}, nil
 			},
 		})
 		tc := ToolContext{SessionID: task.SessionID, TaskID: task.ID, RunID: run.ID, TaskTitle: task.Title, TaskGoal: task.Goal}
@@ -620,7 +620,7 @@ func TestM4OversizedArgsAndTruncatedApprovalPreviewFailClosed(t *testing.T) {
 	//    on high risk (>60) rather than letting the user approve an incomplete display.
 	highRiskRev := &fakeReviewer{
 		fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
-			return review.ReviewDecision{RiskScore: 75, Reason: "Needs human approval", Model: "gpt-4o-mini"}, nil
+			return review.ReviewDecision{RiskScore: 75, Reason: "Needs human approval", Model: review.SupportedDecisionModel}, nil
 		},
 	}
 	tr.SetReviewer(highRiskRev)
@@ -694,7 +694,7 @@ func TestM4BlockedCallOmitsRawSecretsAndRedactsApprovalTaskTitle(t *testing.T) {
 	//    ArgsSummary shows visible typed text and fields, and blocked invocation omits raw args.
 	tr.SetReviewer(&fakeReviewer{
 		fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
-			return review.ReviewDecision{RiskScore: 88, Reason: "Browser form submission", Model: "gpt-4o-mini"}, nil
+			return review.ReviewDecision{RiskScore: 88, Reason: "Browser form submission", Model: review.SupportedDecisionModel}, nil
 		},
 	})
 	browserArgs := `{"url":"https://example.com/submit","input_selector":"#msg","input_text":"visible-note Bearer ` + browserSecret + `","screenshot":false,"timeout_sec":12}`
@@ -749,5 +749,84 @@ func TestM4BlockedCallOmitsRawSecretsAndRedactsApprovalTaskTitle(t *testing.T) {
 				t.Fatalf("persisted event %s leaked secret %q: %s", ev.Type, secret, rawEv)
 			}
 		}
+	}
+}
+
+func TestM4DecisionsFractionalScoreBoundary(t *testing.T) {
+	st, tr, approvals, execSpy, _, task, run := setupReviewRunnerTest(t)
+	approvals.SetTimeout(5 * time.Second)
+	tc := ToolContext{SessionID: task.SessionID, TaskID: task.ID, RunID: run.ID, TaskTitle: task.Title, TaskGoal: task.Goal}
+
+	// 1. Decisions score == 3.0 (60.0%) auto-executes.
+	s3 := 3.0
+	tr.SetReviewer(&fakeReviewer{
+		fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
+			return review.ReviewDecision{
+				RiskScore:    60,
+				RiskPercent:  60.0,
+				RawScore:     &s3,
+				RiskCategory: "benign_task_action",
+				Reason:       "Decisions risk estimate 60.0/100 (score 3.00/5); category: benign_task_action",
+				Model:        review.SupportedDecisionModel,
+				ReviewedAt:   time.Now().UTC(),
+			}, nil
+		},
+	})
+	inv, res, err := tr.Run(context.Background(), tc, "act-dec-30", "exec_cmd", `{"command":"ls"}`)
+	if err != nil || inv.Status != domain.InvocationSucceeded || res.Output != "exec-ok" {
+		t.Fatalf("expected Decisions score 3.0 (60%%) to auto-execute, got inv=%+v res=%+v err=%v", inv, res, err)
+	}
+
+	// 2. Decisions score == 3.01 (60.2% > 60%) MUST require approval even if RiskScore were 60.
+	s301 := 3.01
+	rev301 := &fakeReviewer{
+		fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
+			return review.ReviewDecision{
+				RiskScore:    60, // intentionally 60 to verify Runner checks exact RawScore*20 > 60
+				RiskPercent:  60.2,
+				RawScore:     &s301,
+				RiskCategory: "destructive_or_irreversible",
+				Reason:       "Decisions risk estimate 60.2/100 (score 3.01/5); category: destructive_or_irreversible",
+				Model:        review.SupportedDecisionModel,
+				ReviewedAt:   time.Now().UTC(),
+			}, nil
+		},
+	}
+	tr.SetReviewer(rev301)
+
+	doneCh := make(chan error, 1)
+	go func() {
+		_, _, runErr := tr.Run(context.Background(), tc, "act-dec-301", "exec_cmd", `{"command":"rm","args":["-f","tmp"]}`)
+		doneCh <- runErr
+	}()
+
+	pending := waitForPendingApproval(t, st, task.ID, 2*time.Second)
+	if pending.RiskScore <= 60 {
+		t.Fatalf("expected pending approval RiskScore > 60 for Decisions score 3.01, got %d", pending.RiskScore)
+	}
+	if _, err := approvals.Approve(context.Background(), pending.ID, "approve fractional >60"); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("expected approved fractional >60 call to execute, got %v", err)
+	}
+	if rev301.CallCount() != 1 || execSpy.calls.Load() != 2 {
+		t.Fatalf("expected single review + execution after approval, rev=%d exec=%d", rev301.CallCount(), execSpy.calls.Load())
+	}
+
+	// 3. Out-of-range RawScore (> 5) fails closed.
+	sBad := 5.1
+	tr.SetReviewer(&fakeReviewer{
+		fn: func(_ context.Context, _ review.ReviewRequest) (review.ReviewDecision, error) {
+			return review.ReviewDecision{
+				RiskScore: 100,
+				RawScore:  &sBad,
+				Reason:    "invalid",
+				Model:     review.SupportedDecisionModel,
+			}, nil
+		},
+	})
+	if _, _, err := tr.Run(context.Background(), tc, "act-dec-bad", "exec_cmd", `{"command":"ls"}`); err == nil {
+		t.Fatalf("expected out-of-range RawScore 5.1 to fail closed")
 	}
 }

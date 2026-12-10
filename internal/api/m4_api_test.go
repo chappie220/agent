@@ -114,14 +114,14 @@ func TestAPIToolApprovalFlowSecretRedactionAndReplayProtection(t *testing.T) {
 		DefaultModel:    "fixture-model",
 		ToolReviewMode:  review.ModeReview,
 		ReviewAPIKey:    reviewSecretKey,
-		ReviewModel:     "gpt-4o-mini",
+		ReviewModel:     review.SupportedDecisionModel,
 	}
 	rt := runtime.New(cfg, st, tr)
 	rev := &apiTestReviewer{
 		decision: review.ReviewDecision{
 			RiskScore:  78,
-			Reason:     "Shell invocation requires explicit human approval.",
-			Model:      "gpt-4o-mini",
+			Reason:     "Decisions risk estimate 78.0/100 (score 3.90/5); category: destructive_or_irreversible",
+			Model:      review.SupportedDecisionModel,
 			ReviewedAt: time.Now().UTC(),
 		},
 	}
@@ -194,7 +194,7 @@ func TestAPIToolApprovalFlowSecretRedactionAndReplayProtection(t *testing.T) {
 		ToolReview domain.ToolReviewStatus `json:"tool_review"`
 	}
 	_ = json.Unmarshal(snapRaw, &snap)
-	if snap.ToolReview.Mode != review.ModeReview || snap.ToolReview.Endpoint != review.OpenAIResponsesEndpoint || snap.ToolReview.Bypass {
+	if snap.ToolReview.Mode != review.ModeReview || snap.ToolReview.Endpoint != review.OpenAIDecisionsEndpoint || snap.ToolReview.Model != review.SupportedDecisionModel || snap.ToolReview.Bypass {
 		t.Fatalf("unexpected tool_review status: %+v", snap.ToolReview)
 	}
 
@@ -362,8 +362,8 @@ func TestAPIToolApprovalRejectEndpoint(t *testing.T) {
 	rt.SetToolReviewer(&apiTestReviewer{
 		decision: review.ReviewDecision{
 			RiskScore:  92,
-			Reason:     "High risk shell execution",
-			Model:      "gpt-4o-mini",
+			Reason:     "Decisions risk estimate 92.0/100 (score 4.60/5); category: credential_or_secret_access",
+			Model:      review.SupportedDecisionModel,
 			ReviewedAt: time.Now().UTC(),
 		},
 	})
