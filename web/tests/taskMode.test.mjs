@@ -48,3 +48,13 @@ test('explicit execution mode creates persistent execution task payload', () => 
     idempotency_key: 'idem-exec-1',
   });
 });
+
+test('web pairing help never tells users to read pairing code from server logs and disables env-locked provider fields', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, '../src/App.tsx'), 'utf8');
+  assert.doesNotMatch(appSrc, /printed in the server log/i);
+  assert.match(appSrc, /pairing\.code/);
+  assert.match(appSrc, /provider\.locked_fields/);
+  assert.match(appSrc, /disabled=\{isFieldLocked\('base_url'\)\}/);
+  assert.match(appSrc, /disabled=\{isFieldLocked\('model'\)\}/);
+  assert.match(appSrc, /disabled=\{isFieldLocked\('api_key'\)\}/);
+});

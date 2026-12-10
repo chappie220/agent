@@ -18,7 +18,7 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
 
   // Create form
   const [category, setCategory] = useState('fact');
-  const [scope, setScope] = useState('global');
+  const [scope, setScope] = useState('session:default');
   const [keyName, setKeyName] = useState('');
   const [source, setSource] = useState('user');
   const [content, setContent] = useState('');
@@ -59,7 +59,7 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
     try {
       await createMemory({
         category: category.trim() || 'fact',
-        scope: scope.trim() || 'global',
+        scope: scope.trim() || 'session:default',
         key: keyName.trim() || undefined,
         source: source.trim() || 'user',
         content: content.trim(),

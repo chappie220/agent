@@ -104,8 +104,26 @@ jobs:
             exit 1
           fi
 
-          # Generate inner SHA256SUMS for the installer/upgrader scripts.
-          (cd "$STAGE" && sha256sum bin/new-agent-linux-arm64 > SHA256SUMS)
+          # Generate inner SHA256SUMS covering every regular packaged file except SHA256SUMS itself.
+          (
+            cd "$STAGE"
+            LC_ALL=C find . -type f ! -path './SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+              sha256sum "$rel"
+            done > SHA256SUMS
+          )
+
+          # Verify exact complete coverage (no omissions/extras) + install/upgrade --dry-run before archiving.
+          TMP_REL_VERIFY="$(mktemp -d)"
+          (
+            cd "$STAGE"
+            LC_ALL=C find . -type f ! -path './SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort > "${TMP_REL_VERIFY}/actual.files"
+            awk '{ if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) exit 2; f = substr($0, 67); if (f ~ /^\// || f ~ /(^|\/)\.\.(\/|$)/) exit 3; print f }' SHA256SUMS | LC_ALL=C sort > "${TMP_REL_VERIFY}/manifest.files"
+            diff -u "${TMP_REL_VERIFY}/actual.files" "${TMP_REL_VERIFY}/manifest.files"
+            sha256sum -c SHA256SUMS
+            sh deploy/scripts/install-alpine-arm64.sh --allow-non-arm64 --dry-run
+            sh deploy/scripts/upgrade-alpine-arm64.sh --allow-non-arm64 --dry-run
+          )
+          rm -rf "$TMP_REL_VERIFY"
 
           # Reproducible tarball with fixed mtime and numeric root ownership.
           SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"

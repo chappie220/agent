@@ -1,6 +1,18 @@
 #!/bin/sh
 # WAL-aware SQLite backup, verify, and restore helper for new-agent.
-# Supports --dry-run so operators can inspect every command before touching disk.
+# Requires sqlite3 online .backup + PRAGMA integrity_check + strict SHA256SUMS manifest
+# explicitly verifying agent.db (rejecting missing/duplicate/malformed/traversal entries).
+#
+# Restore locking & boundary:
+# - Acquires an exclusive maintenance lock (${DATA_DIR}/.maintenance.lock, checked by
+#   OpenRC start_pre()) so the managed new-agent service cannot restart during restore,
+#   and prevents concurrent restores.
+# - Scans OpenRC status, /proc/[0-9]*/fd/*, and fuser BOTH before staging AND immediately
+#   before replacing live agent.db (failing closed if process-check proof is unavailable).
+# - Limitation: /proc and fuser scans are point-in-time checks, NOT a kernel-enforced
+#   exclusive lock against arbitrary unmanaged external processes opening files in the
+#   narrow window immediately before mv; operators must keep unmanaged tools off DATA_DIR.
+#
 # UNTESTED ON LIVE HARDWARE — validate in a staging directory before production use.
 
 set -eu
@@ -19,18 +31,137 @@ Usage:
   backup-restore.sh [--dry-run] [--data-dir DIR] restore <backup-snapshot-dir>
 
 Notes:
-  - Uses sqlite3 online ".backup" API (WAL-aware, safe while new-agent is running).
-  - Never copy agent.db with plain cp while the service is running in WAL mode.
-  - Stop new-agent BEFORE running restore so no open WAL handles conflict.
+  - Uses sqlite3 online ".backup" API + PRAGMA integrity_check (WAL-aware, safe while running).
+  - Never copies an active SQLite WAL main DB file with plain cp.
+  - verify and restore require both agent.db and a valid SHA256SUMS manifest explicitly containing agent.db.
+  - restore creates an exclusive ${DATA_DIR}/.maintenance.lock (honored by OpenRC start_pre()) and
+    verifies no active DB process before staging AND immediately before replacing live agent.db.
 EOF
 }
 
-run_cmd() {
-	if [ "$DRY_RUN" -eq 1 ]; then
-		printf '[dry-run] %s\n' "$*"
-	else
-		"$@"
+require_tools() {
+	if ! command -v sqlite3 >/dev/null 2>&1; then
+		echo "error: sqlite3 is required for WAL-safe backup, integrity verification, and restore (install sqlite)" >&2
+		exit 1
 	fi
+	if ! command -v sha256sum >/dev/null 2>&1; then
+		echo "error: sha256sum is required for backup checksum verification" >&2
+		exit 1
+	fi
+}
+
+check_integrity() {
+	db_target="$1"
+	chk="$(sqlite3 "$db_target" "PRAGMA integrity_check;" | head -n 1)"
+	if [ "$chk" != "ok" ]; then
+		echo "error: SQLite integrity check failed for ${db_target} (${chk:-empty})" >&2
+		return 1
+	fi
+	return 0
+}
+
+check_no_active_db_process() {
+	db_file="$1"
+	checked=0
+	if command -v rc-service >/dev/null 2>&1 && rc-service new-agent status >/dev/null 2>&1; then
+		echo "error: OpenRC service new-agent is currently running; stop it before restore" >&2
+		return 1
+	fi
+	db_real="$(readlink -f "$db_file" 2>/dev/null || printf '%s' "$db_file")"
+	self_pid="$$"
+	if [ -d /proc ] && [ -r /proc/self/fd ]; then
+		checked=1
+		for fd_link in /proc/[0-9]*/fd/*; do
+			[ -L "$fd_link" ] || continue
+			pid="${fd_link#/proc/}"
+			pid="${pid%%/*}"
+			[ "$pid" = "$self_pid" ] && continue
+			target="$(readlink "$fd_link" 2>/dev/null || true)"
+			case "$target" in
+				"$db_real"|"$db_real-wal"|"$db_real-shm"|"$db_file"|"$db_file-wal"|"$db_file-shm")
+					echo "error: active process (pid=${pid}) has ${target} open; stop all DB processes before restore" >&2
+					return 1
+					;;
+			esac
+		done
+	fi
+	if command -v fuser >/dev/null 2>&1; then
+		checked=1
+		for f in "$db_file" "${db_file}-wal" "${db_file}-shm"; do
+			if [ -e "$f" ] && fuser "$f" >/dev/null 2>&1; then
+				echo "error: active process detected on ${f}; stop all DB processes before restore" >&2
+				return 1
+			fi
+		done
+	fi
+	if [ "$checked" -ne 1 ]; then
+		echo "error: cannot verify absence of active DB processes (/proc and fuser unavailable); failing closed" >&2
+		return 1
+	fi
+	return 0
+}
+
+# verify_snapshot enforces:
+# 1) agent.db and SHA256SUMS exist as regular non-symlink files,
+# 2) every manifest line is strictly "<64-hex>  <clean-basename>" with no duplicates/traversal/unexpected names,
+# 3) agent.db is explicitly present in SHA256SUMS and its computed SHA-256 matches,
+# 4) sha256sum -c passes for all manifest entries, and
+# 5) agent.db passes PRAGMA integrity_check.
+verify_snapshot() {
+	src_dir="$1"
+	if [ ! -f "${src_dir}/agent.db" ] || [ -L "${src_dir}/agent.db" ]; then
+		echo "error: snapshot database missing or symlinked at ${src_dir}/agent.db" >&2
+		return 1
+	fi
+	if [ ! -f "${src_dir}/SHA256SUMS" ] || [ -L "${src_dir}/SHA256SUMS" ]; then
+		echo "error: snapshot checksum manifest missing or symlinked at ${src_dir}/SHA256SUMS" >&2
+		return 1
+	fi
+
+	expected_db_sum="$(awk '
+		/^[[:space:]]*$/ { next }
+		{
+			if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) {
+				printf("malformed manifest line %d\n", NR) > "/dev/stderr"
+				exit 2
+			}
+			hash = tolower(substr($0, 1, 64))
+			name = substr($0, 67)
+			if (name == "" || name == "." || name == ".." || name == "SHA256SUMS" || index(name, "/") > 0 || index(name, "\\") > 0) {
+				printf("unsafe manifest filename %s on line %d\n", name, NR) > "/dev/stderr"
+				exit 2
+			}
+			if (name != "agent.db" && name != "artifacts.tar.gz" && name != "skills.tar.gz") {
+				printf("unexpected backup manifest entry %s on line %d\n", name, NR) > "/dev/stderr"
+				exit 2
+			}
+			if (seen[name]++) {
+				printf("duplicate manifest entry %s on line %d\n", name, NR) > "/dev/stderr"
+				exit 2
+			}
+			if (name == "agent.db") {
+				db_hash = hash
+			}
+		}
+		END {
+			if (db_hash == "") {
+				print "manifest SHA256SUMS omits required agent.db entry" > "/dev/stderr"
+				exit 3
+			}
+			print db_hash
+		}
+	' "${src_dir}/SHA256SUMS")" || return 1
+
+	actual_db_sum="$(sha256sum "${src_dir}/agent.db" | awk '{print tolower($1)}')"
+	if [ "$actual_db_sum" != "$expected_db_sum" ]; then
+		echo "error: agent.db SHA-256 mismatch (expected ${expected_db_sum}, got ${actual_db_sum})" >&2
+		return 1
+	fi
+	if ! (cd "$src_dir" && sha256sum -c SHA256SUMS >/dev/null); then
+		echo "error: snapshot checksum verification failed in ${src_dir}" >&2
+		return 1
+	fi
+	check_integrity "${src_dir}/agent.db"
 }
 
 while [ $# -gt 0 ]; do
@@ -76,6 +207,8 @@ if [ -z "$ACTION" ]; then
 	exit 2
 fi
 
+require_tools
+
 DB_PATH="${DATA_DIR}/agent.db"
 ARTIFACTS_DIR="${DATA_DIR}/artifacts"
 SKILLS_DIR="${DATA_DIR}/skills"
@@ -84,69 +217,114 @@ case "$ACTION" in
 	backup)
 		STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 		SNAP_DIR="${BACKUP_ROOT}/new-agent-${STAMP}"
-		if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$DB_PATH" ]; then
+		if [ ! -f "$DB_PATH" ]; then
 			echo "error: database not found at $DB_PATH" >&2
 			exit 1
 		fi
-		run_cmd mkdir -p "$SNAP_DIR"
-		# Online WAL-aware consistent SQLite snapshot (does not require stopping service).
-		run_cmd sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${SNAP_DIR}/agent.db'"
-		# Verify snapshot integrity immediately.
-		run_cmd sqlite3 "${SNAP_DIR}/agent.db" "PRAGMA integrity_check;"
-		if [ -d "$ARTIFACTS_DIR" ] || [ "$DRY_RUN" -eq 1 ]; then
-			run_cmd tar -C "$DATA_DIR" -czf "${SNAP_DIR}/artifacts.tar.gz" artifacts
-		fi
-		if [ -d "$SKILLS_DIR" ] || [ "$DRY_RUN" -eq 1 ]; then
-			run_cmd tar -C "$DATA_DIR" -czf "${SNAP_DIR}/skills.tar.gz" skills
-		fi
 		if [ "$DRY_RUN" -eq 1 ]; then
-			printf '[dry-run] (cd %s && sha256sum agent.db *.tar.gz > SHA256SUMS)\n' "$SNAP_DIR"
-		else
-			(
-				cd "$SNAP_DIR"
-				# shellcheck disable=SC2035
-				sha256sum agent.db *.tar.gz 2>/dev/null > SHA256SUMS || sha256sum agent.db > SHA256SUMS
-			)
+			echo "[dry-run] backup-restore.sh backup plan"
+			echo "  source_db: ${DB_PATH} (present)"
+			echo "  dest_dir:  ${SNAP_DIR} (sqlite3 online .backup + PRAGMA integrity_check + SHA256SUMS)"
+			exit 0
 		fi
+		mkdir -p "$SNAP_DIR"
+		chmod 0700 "$SNAP_DIR"
+		sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${SNAP_DIR}/agent.db'"
+		check_integrity "${SNAP_DIR}/agent.db"
+		if [ -d "$ARTIFACTS_DIR" ]; then
+			tar -C "$DATA_DIR" -czf "${SNAP_DIR}/artifacts.tar.gz" artifacts
+		fi
+		if [ -d "$SKILLS_DIR" ]; then
+			tar -C "$DATA_DIR" -czf "${SNAP_DIR}/skills.tar.gz" skills
+		fi
+		(
+			cd "$SNAP_DIR"
+			sha256sum agent.db > .SHA256SUMS.tmp
+			[ -f artifacts.tar.gz ] && sha256sum artifacts.tar.gz >> .SHA256SUMS.tmp
+			[ -f skills.tar.gz ] && sha256sum skills.tar.gz >> .SHA256SUMS.tmp
+			mv .SHA256SUMS.tmp SHA256SUMS
+		)
 		echo "Backup completed: ${SNAP_DIR}"
 		;;
 
 	verify)
-		if [ "$DRY_RUN" -eq 0 ] && [ ! -f "${RESTORE_SRC}/agent.db" ]; then
-			echo "error: snapshot database missing at ${RESTORE_SRC}/agent.db" >&2
-			exit 1
-		fi
+		verify_snapshot "$RESTORE_SRC"
 		if [ "$DRY_RUN" -eq 1 ]; then
-			printf '[dry-run] (cd %s && sha256sum -c SHA256SUMS)\n' "$RESTORE_SRC"
-		elif [ -f "${RESTORE_SRC}/SHA256SUMS" ]; then
-			(cd "$RESTORE_SRC" && sha256sum -c SHA256SUMS)
+			echo "[dry-run] Verification passed: ${RESTORE_SRC} (strict SHA256SUMS + agent.db + PRAGMA integrity_check ok)"
+			exit 0
 		fi
-		run_cmd sqlite3 "${RESTORE_SRC}/agent.db" "PRAGMA integrity_check;"
 		echo "Verification passed: ${RESTORE_SRC}"
 		;;
 
 	restore)
-		if [ "$DRY_RUN" -eq 0 ] && [ ! -f "${RESTORE_SRC}/agent.db" ]; then
-			echo "error: snapshot database missing at ${RESTORE_SRC}/agent.db" >&2
+		verify_snapshot "$RESTORE_SRC"
+		MAINT_LOCK="${DATA_DIR}/.maintenance.lock"
+		if [ -e "$MAINT_LOCK" ]; then
+			echo "error: maintenance/restore lock already exists at ${MAINT_LOCK}; another restore may be in progress" >&2
 			exit 1
 		fi
-		echo "REMINDER: Ensure new-agent service is STOPPED before restoring."
+		check_no_active_db_process "$DB_PATH"
+		if [ "$DRY_RUN" -eq 1 ]; then
+			echo "[dry-run] backup-restore.sh restore plan"
+			echo "  snapshot:  ${RESTORE_SRC} (strict SHA256SUMS + agent.db + PRAGMA integrity_check ok)"
+			echo "  target_db: ${DB_PATH} (no active DB process detected; maintenance lock checked)"
+			echo "  method:    exclusive .maintenance.lock + pre-restore sqlite3 .backup + recheck before atomic replace + rollback"
+			exit 0
+		fi
+
+		mkdir -p "$DATA_DIR"
+		# Atomically acquire exclusive maintenance lock (OpenRC start_pre() refuses to start while present).
+		if ! (set -C; printf 'pid=%s\nstarted=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MAINT_LOCK") 2>/dev/null; then
+			echo "error: failed to acquire exclusive maintenance lock at ${MAINT_LOCK}" >&2
+			exit 1
+		fi
+
 		PRE_DIR="${DATA_DIR}.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
-		run_cmd mkdir -p "$DATA_DIR"
-		if [ -f "$DB_PATH" ] || [ "$DRY_RUN" -eq 1 ]; then
-			run_cmd mkdir -p "$PRE_DIR"
-			run_cmd cp -a "$DB_PATH" "${PRE_DIR}/agent.db"
+		ROLLBACK_NEEDED=1
+		cleanup_and_rollback() {
+			if [ "$ROLLBACK_NEEDED" -eq 1 ]; then
+				echo "warning: restore failed; rolling back live database from ${PRE_DIR}" >&2
+				rm -f "${DB_PATH}.restoring"
+				if [ -f "${PRE_DIR}/agent.db" ]; then
+					rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+					if sqlite3 "${PRE_DIR}/agent.db" ".timeout 10000" ".backup '${DB_PATH}.rollback'" >/dev/null 2>&1; then
+						mv -f "${DB_PATH}.rollback" "$DB_PATH" || true
+					fi
+				fi
+			fi
+			rm -f "$MAINT_LOCK"
+		}
+		trap cleanup_and_rollback EXIT INT TERM
+
+		# Re-verify no active process after acquiring maintenance lock.
+		check_no_active_db_process "$DB_PATH"
+
+		if [ -f "$DB_PATH" ]; then
+			mkdir -p "$PRE_DIR"
+			chmod 0700 "$PRE_DIR"
+			sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${PRE_DIR}/agent.db'"
+			check_integrity "${PRE_DIR}/agent.db"
 		fi
-		# Remove stale WAL/SHM sidecars so SQLite opens the restored snapshot cleanly.
-		run_cmd rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
-		run_cmd cp -p "${RESTORE_SRC}/agent.db" "$DB_PATH"
-		run_cmd sqlite3 "$DB_PATH" "PRAGMA integrity_check;"
-		if [ -f "${RESTORE_SRC}/artifacts.tar.gz" ] || [ "$DRY_RUN" -eq 1 ]; then
-			run_cmd tar -C "$DATA_DIR" -xzf "${RESTORE_SRC}/artifacts.tar.gz"
+
+		# Stage a clean self-contained SQLite file and verify integrity BEFORE replacing live DB.
+		sqlite3 "${RESTORE_SRC}/agent.db" ".timeout 10000" ".backup '${DB_PATH}.restoring'"
+		check_integrity "${DB_PATH}.restoring"
+
+		# Immediately re-verify no active DB process right before replacing live agent.db.
+		check_no_active_db_process "$DB_PATH"
+
+		rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+		mv -f "${DB_PATH}.restoring" "$DB_PATH"
+		check_integrity "$DB_PATH"
+
+		if [ -f "${RESTORE_SRC}/artifacts.tar.gz" ]; then
+			tar -C "$DATA_DIR" -xzf "${RESTORE_SRC}/artifacts.tar.gz"
 		fi
-		if [ -f "${RESTORE_SRC}/skills.tar.gz" ] || [ "$DRY_RUN" -eq 1 ]; then
-			run_cmd tar -C "$DATA_DIR" -xzf "${RESTORE_SRC}/skills.tar.gz"
+		if [ -f "${RESTORE_SRC}/skills.tar.gz" ]; then
+			tar -C "$DATA_DIR" -xzf "${RESTORE_SRC}/skills.tar.gz"
 		fi
-		echo "Restore completed into ${DATA_DIR}. Start new-agent and check /api/health."
+
+		ROLLBACK_NEEDED=0
+		echo "Restore completed into ${DATA_DIR} (pre-restore backup at ${PRE_DIR}). Start new-agent and check /api/health."
 		;;
 esac

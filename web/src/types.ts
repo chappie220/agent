@@ -155,6 +155,8 @@ export interface ProviderConfig {
   has_key: boolean;
   credential_source?: string;
   env_key_conflict?: boolean;
+  field_sources?: Record<string, string>;
+  locked_fields?: string[];
 }
 
 export type CatchupPolicy = 'skip' | 'run_once';

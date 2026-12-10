@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,9 @@ import (
 )
 
 const (
+	MemoryScopeSessionPrefix    = "sess:v2:"
+	MemoryScopeQuarantinePrefix = "quarantine:legacy:"
+
 	memoryCols              = `id, category, scope, key_name, content, source, version, superseded_by, deleted, created_at, updated_at`
 	maxMemoryCategoryRunes  = 64
 	maxMemoryScopeRunes     = 128
@@ -47,22 +51,50 @@ type MemoryFilter struct {
 	Limit             int
 }
 
-// CanonicalSessionMemoryScope returns the canonical session-private memory scope for sessionID.
+// CanonicalSessionMemoryScope returns the bijective, collision-free v2 canonical
+// session-private memory scope for sessionID ("sess:v2:" + url.PathEscape(sid)).
+// Every distinct trimmed session ID maps to a unique escaped scope that can never
+// collide with "global", legacy "session:*"/raw scopes, or "quarantine:legacy:*" rows.
+// For example:
+//   - "alpha"         -> "sess:v2:alpha"
+//   - "session:alpha" -> "sess:v2:session%3Aalpha"
+//   - "global"        -> "sess:v2:global"
 func CanonicalSessionMemoryScope(sessionID string) string {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return ""
 	}
-	return "session:" + sid
+	return MemoryScopeSessionPrefix + url.PathEscape(sid)
 }
 
-// AllowedMemoryScopesForSession returns the scopes readable/writable by sessionID.
+// IsCanonicalSessionMemoryScope reports whether scope is an exact round-trip canonical
+// v2 session scope (rejecting over-escaped, lowercase-hex, or unescaped variants).
+func IsCanonicalSessionMemoryScope(scope string) bool {
+	if scope == "" || strings.TrimSpace(scope) != scope {
+		return false
+	}
+	if !strings.HasPrefix(scope, MemoryScopeSessionPrefix) || len(scope) <= len(MemoryScopeSessionPrefix) {
+		return false
+	}
+	unescaped, err := url.PathUnescape(strings.TrimPrefix(scope, MemoryScopeSessionPrefix))
+	if err != nil || strings.TrimSpace(unescaped) == "" {
+		return false
+	}
+	return CanonicalSessionMemoryScope(unescaped) == scope
+}
+
+// IsQuarantinedMemoryScope reports whether scope is a fail-closed quarantined legacy scope.
+func IsQuarantinedMemoryScope(scope string) bool {
+	return strings.HasPrefix(strings.TrimSpace(scope), MemoryScopeQuarantinePrefix)
+}
+
+// AllowedMemoryScopesForSession returns the collision-free canonical scopes readable/writable by sessionID.
+// Legacy raw, legacy "session:*", and "quarantine:legacy:*" scopes are NEVER granted to sessions.
 // Shared "global" memories are included ONLY when allowSharedGlobal is explicitly enabled.
 func AllowedMemoryScopesForSession(sessionID string, allowSharedGlobal bool) []string {
-	sid := strings.TrimSpace(sessionID)
 	var scopes []string
-	if sid != "" {
-		scopes = append(scopes, "session:"+sid, sid)
+	if canonical := CanonicalSessionMemoryScope(sessionID); canonical != "" {
+		scopes = append(scopes, canonical)
 	}
 	if allowSharedGlobal {
 		scopes = append(scopes, "global")
@@ -70,21 +102,21 @@ func AllowedMemoryScopesForSession(sessionID string, allowSharedGlobal bool) []s
 	return scopes
 }
 
-// CanAccessMemoryScope enforces strict session/owner isolation on memory scopes.
-// Cross-session access is ALWAYS denied; "global" requires explicit allowSharedGlobal policy.
+// CanAccessMemoryScope enforces strict, collision-free session/owner isolation on memory scopes.
+// Cross-session and quarantined legacy scopes are ALWAYS denied; "global" requires allowSharedGlobal.
 func CanAccessMemoryScope(sessionID, targetScope string, allowSharedGlobal bool) bool {
 	sc := strings.TrimSpace(targetScope)
-	if sc == "" {
+	if sc == "" || IsQuarantinedMemoryScope(sc) {
 		return false
 	}
 	if sc == "global" {
 		return allowSharedGlobal
 	}
-	sid := strings.TrimSpace(sessionID)
-	if sid == "" {
+	canonical := CanonicalSessionMemoryScope(sessionID)
+	if canonical == "" {
 		return false
 	}
-	return sc == "session:"+sid || sc == sid
+	return sc == canonical
 }
 
 type MemorySearchInput struct {

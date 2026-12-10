@@ -61,36 +61,71 @@ fi
 verify_checksum() {
 	bin_path="$1"
 	sum_file="$2"
-	if [ ! -f "$bin_path" ] || [ ! -f "$sum_file" ]; then
-		echo "error: binary ($bin_path) and checksums ($sum_file) are required" >&2
+	if [ ! -f "$bin_path" ] || [ -L "$bin_path" ] || [ ! -f "$sum_file" ] || [ -L "$sum_file" ]; then
+		echo "error: regular binary ($bin_path) and checksums ($sum_file) are required" >&2
 		exit 1
 	fi
+	rel_target="${bin_path#./}"
 	base="$(basename "$bin_path")"
-	expected="$(awk -v b="$base" '{f=$2; sub(/^.*\//, "", f); if (f == b) {print $1; exit}}' "$sum_file")"
-	if [ -z "$expected" ]; then
-		echo "error: no checksum entry for $base in $sum_file" >&2
+	expected="$(awk -v rel="$rel_target" -v b="$base" '
+		/^[[:space:]]*$/ { next }
+		{
+			if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) {
+				printf("error: malformed checksum line %d\n", NR) > "/dev/stderr"
+				exit 2
+			}
+			h = tolower(substr($0, 1, 64))
+			f = substr($0, 67)
+			sub(/^\.\//, "", f)
+			if (f == "" || f ~ /^\// || f ~ /(^|\/)\.\.(\/|$)/) {
+				printf("error: unsafe path %s on checksum line %d\n", f, NR) > "/dev/stderr"
+				exit 2
+			}
+			if (seen_path[f]++) {
+				printf("error: duplicate checksum path %s\n", f) > "/dev/stderr"
+				exit 4
+			}
+			if (f == rel) {
+				exact_matches++
+				exact_hash = h
+			}
+			fb = f
+			sub(/^.*\//, "", fb)
+			if (fb == b) {
+				base_matches++
+				base_hash = h
+			}
+		}
+		END {
+			if (exact_matches == 1) { print exact_hash; exit 0 }
+			if (exact_matches > 1) { exit 4 }
+			if (base_matches == 1) { print base_hash; exit 0 }
+			if (base_matches > 1) { exit 4 }
+			exit 3
+		}
+	' "$sum_file")" || {
+		echo "error: no unique valid checksum entry for $bin_path in $sum_file" >&2
 		exit 1
-	fi
-	actual="$(sha256sum "$bin_path" | awk '{print $1}')"
+	}
+	actual="$(sha256sum "$bin_path" | awk '{print tolower($1)}')"
 	if [ "$actual" != "$expected" ]; then
 		echo "error: SHA-256 mismatch for $bin_path (expected $expected, got $actual)" >&2
 		exit 1
 	fi
-	echo "verified SHA-256 for $base ($actual)"
+	echo "verified SHA-256 for $rel_target ($actual)"
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
+	# Dry-run MUST verify binary and SHA256SUMS exist and match; fail closed if absent.
+	verify_checksum "$BINARY" "$CHECKSUMS"
 	cat <<EOF
 [dry-run] upgrade-alpine-arm64.sh plan
   arch:        $ARCH
   binary:      $BINARY -> $TARGET_BIN (mode 0755)
-  checksums:   $CHECKSUMS
-  backup_root: $BACKUP_ROOT (backs up binary, env 0600, and SQLite DB)
+  checksums:   $CHECKSUMS (verified)
+  backup_root: $BACKUP_ROOT (WAL-safe sqlite3 online .backup or stopped-service full WAL backup, binary, env 0600)
   health_url:  $HEALTH_URL (automatic rollback if health check fails)
 EOF
-	if [ -f "$BINARY" ] && [ -f "$CHECKSUMS" ]; then
-		verify_checksum "$BINARY" "$CHECKSUMS"
-	fi
 	exit 0
 fi
 
@@ -115,14 +150,21 @@ if [ -f "$ENV_FILE" ]; then
 	cp -p "$ENV_FILE" "${BACKUP_DIR}/new-agent.env"
 	chmod 0600 "${BACKUP_DIR}/new-agent.env"
 fi
+
 if [ -f "${DATA_DIR}/agent.db" ]; then
-	if command -v sqlite3 >/dev/null 2>&1; then
-		sqlite3 "${DATA_DIR}/agent.db" ".backup '${BACKUP_DIR}/agent.db'"
-	else
-		cp -p "${DATA_DIR}/agent.db" "${BACKUP_DIR}/agent.db"
+	if ! command -v sqlite3 >/dev/null 2>&1; then
+		echo "error: sqlite3 is required for WAL-safe online backup before upgrade (apk add sqlite); refusing raw main-db cp fallback" >&2
+		exit 1
+	fi
+	# Online WAL-safe consistent snapshot via SQLite backup API + integrity check.
+	sqlite3 "${DATA_DIR}/agent.db" ".timeout 10000" ".backup '${BACKUP_DIR}/agent.db'"
+	chk="$(sqlite3 "${BACKUP_DIR}/agent.db" "PRAGMA integrity_check;" | head -n 1)"
+	if [ "$chk" != "ok" ]; then
+		echo "error: SQLite online backup integrity check failed (${chk:-empty})" >&2
+		exit 1
 	fi
 fi
-(cd "$BACKUP_DIR" && sha256sum ./* > SHA256SUMS 2>/dev/null || true)
+(cd "$BACKUP_DIR" && sha256sum ./* > .SHA256SUMS.tmp 2>/dev/null && mv .SHA256SUMS.tmp SHA256SUMS || rm -f .SHA256SUMS.tmp)
 
 ROLLBACK_NEEDED=1
 rollback() {
@@ -142,11 +184,16 @@ rollback() {
 }
 trap rollback EXIT INT TERM
 
-if [ "$SERVICE_WAS_RUNNING" -eq 1 ]; then
+if [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1 && rc-service new-agent status >/dev/null 2>&1; then
 	rc-service new-agent stop
 fi
 
+if [ -L "$ENV_FILE" ]; then
+	echo "error: refusing to use symlinked env file $ENV_FILE" >&2
+	exit 1
+fi
 if [ -f "$ENV_FILE" ]; then
+	chown root:root "$ENV_FILE"
 	chmod 0600 "$ENV_FILE"
 fi
 

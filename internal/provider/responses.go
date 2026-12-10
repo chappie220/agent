@@ -72,18 +72,30 @@ func (p *OpenAIResponses) Complete(ctx context.Context, req CompletionRequest, o
 		httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
 
-	client := p.Client
-	if client == nil {
-		client = &http.Client{Timeout: 120 * time.Second}
-	}
+	client := safeProviderHTTPClient(p.Client, p.BaseURL)
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return CompletionResponse{}, err
 		}
+		if errors.Is(err, errCrossOriginRedirect) {
+			return CompletionResponse{}, &ProviderError{
+				StatusCode: 400,
+				Retryable:  false,
+				Message:    "provider cross-origin redirect blocked",
+			}
+		}
 		return CompletionResponse{}, &ProviderError{Retryable: true, Message: err.Error()}
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return CompletionResponse{}, &ProviderError{
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			Message:    fmt.Sprintf("provider returned unexpected HTTP %d redirect", resp.StatusCode),
+		}
+	}
 
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
@@ -102,19 +114,206 @@ func (p *OpenAIResponses) Complete(ctx context.Context, req CompletionRequest, o
 	return decodeResponsesSSEStream(resp.Body, onDelta)
 }
 
+// Compactor is optionally implemented by providers that support stateless
+// context compaction (such as OpenAI Responses API /responses/compact).
+type Compactor interface {
+	Compact(ctx context.Context, model, instructions string, inputItems []json.RawMessage) ([]json.RawMessage, error)
+}
+
+// Compact calls OpenAI's stateless Responses compaction endpoint (POST /responses/compact)
+// to replace older reasoning/tool turns with opaque compaction items without exposing
+// internal reasoning to users.
+func (p *OpenAIResponses) Compact(ctx context.Context, model, instructions string, inputItems []json.RawMessage) ([]json.RawMessage, error) {
+	if p.APIKey == "" && !isLocalEndpoint(p.BaseURL) {
+		return nil, &ProviderError{StatusCode: 401, Retryable: false, Message: "provider API key is not configured"}
+	}
+	payload := map[string]any{
+		"model": model,
+		"input": inputItems,
+	}
+	if strings.TrimSpace(instructions) != "" {
+		payload["instructions"] = strings.TrimSpace(instructions)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/responses/compact", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if p.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
+	}
+	client := safeProviderHTTPClient(p.Client, p.BaseURL)
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		if errors.Is(err, errCrossOriginRedirect) {
+			return nil, &ProviderError{StatusCode: 400, Retryable: false, Message: "provider cross-origin redirect blocked"}
+		}
+		return nil, &ProviderError{Retryable: true, Message: err.Error()}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, &ProviderError{StatusCode: resp.StatusCode, Retryable: false, Message: fmt.Sprintf("provider returned unexpected HTTP %d redirect", resp.StatusCode)}
+	}
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return nil, &ProviderError{
+			StatusCode: resp.StatusCode,
+			Retryable:  resp.StatusCode == 429 || resp.StatusCode >= 500,
+			Message:    sanitizeProviderErrorBody(resp.StatusCode, b),
+		}
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamResponseBytes+1))
+	if err != nil || len(rawBody) > maxNonStreamResponseBytes {
+		return nil, &ProviderError{Retryable: true, Message: "failed to read compaction response"}
+	}
+	var out struct {
+		Output []json.RawMessage `json:"output"`
+	}
+	if err := json.Unmarshal(rawBody, &out); err != nil || len(out.Output) == 0 {
+		return nil, &ProviderError{Retryable: true, Message: "malformed or empty compaction response"}
+	}
+	return out.Output, nil
+}
+
+// ResponsesUserMessageItem encodes a user text message as a Responses API input item.
+func ResponsesUserMessageItem(text string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{
+		"type": "message",
+		"role": "user",
+		"content": []map[string]any{
+			{"type": "input_text", "text": text},
+		},
+	})
+	return raw
+}
+
+// ResponsesFunctionCallOutputItem encodes a tool execution result bound to callID.
+func ResponsesFunctionCallOutputItem(callID, output string) json.RawMessage {
+	raw, _ := json.Marshal(map[string]any{
+		"type":    "function_call_output",
+		"call_id": callID,
+		"output":  output,
+	})
+	return raw
+}
+
+// ExtractSystemInstructions returns the joined leading system messages from a ChatMessage slice.
+func ExtractSystemInstructions(msgs []ChatMessage) string {
+	var parts []string
+	for _, m := range msgs {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "system") {
+			if t := strings.TrimSpace(m.Content); t != "" {
+				parts = append(parts, t)
+			}
+			continue
+		}
+		break
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 func buildResponsesPayload(req CompletionRequest, caps ResolvedCapabilities) (map[string]any, error) {
 	var sysParts []string
-	inputItems := make([]map[string]any, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "system") {
+			if trimmed := strings.TrimSpace(m.Content); trimmed != "" {
+				sysParts = append(sysParts, trimmed)
+			}
+			continue
+		}
+		break
+	}
 
-	for i, m := range req.Messages {
+	payload := map[string]any{
+		"model":  req.Model,
+		"stream": true,
+	}
+	if len(sysParts) > 0 {
+		payload["instructions"] = strings.Join(sysParts, "\n\n")
+	}
+
+	switch {
+	case !req.Stateless && strings.TrimSpace(req.PreviousResponseID) != "" && len(req.ContinuationInput) > 0:
+		// Stateful multi-turn chaining via previous_response_id + new delta input items.
+		payload["previous_response_id"] = strings.TrimSpace(req.PreviousResponseID)
+		payload["input"] = req.ContinuationInput
+		payload["store"] = true
+	case len(req.ReplayInputItems) > 0:
+		// Stateless or recovery replay with exact preserved output items
+		// (reasoning with encrypted_content, compaction, function_call, function_call_output, message).
+		payload["input"] = req.ReplayInputItems
+		if req.Stateless {
+			payload["store"] = false
+			if caps.SendResponsesReasoning {
+				payload["include"] = []string{"reasoning.encrypted_content"}
+			}
+		} else {
+			payload["store"] = true
+		}
+	default:
+		inputItems, err := buildResponsesInputItemsFromMessages(req.Messages)
+		if err != nil {
+			return nil, err
+		}
+		payload["input"] = inputItems
+		if req.Stateless {
+			payload["store"] = false
+			if caps.SendResponsesReasoning {
+				payload["include"] = []string{"reasoning.encrypted_content"}
+			}
+		} else {
+			payload["store"] = true
+		}
+	}
+
+	if len(req.Tools) > 0 {
+		wireTools := make([]map[string]any, 0, len(req.Tools))
+		for _, t := range req.Tools {
+			wireTools = append(wireTools, map[string]any{
+				"type":        "function",
+				"name":        t.Name,
+				"description": t.Description,
+				"parameters":  t.Parameters,
+			})
+		}
+		payload["tools"] = wireTools
+	}
+	if caps.SendResponsesReasoning && caps.ReasoningEffort != "" {
+		payload["reasoning"] = map[string]any{
+			"effort": caps.ReasoningEffort,
+		}
+	}
+	if req.CompactThreshold > 0 && caps.IsOpenAI {
+		payload["context_management"] = []map[string]any{
+			{
+				"type":              "compaction",
+				"compact_threshold": req.CompactThreshold,
+			},
+		}
+	}
+	if req.MaxTokens > 0 {
+		payload["max_output_tokens"] = req.MaxTokens
+	}
+	if req.Temperature > 0 && caps.AllowTemperatureOnActive {
+		payload["temperature"] = req.Temperature
+	}
+	return payload, nil
+}
+
+func buildResponsesInputItemsFromMessages(messages []ChatMessage) ([]map[string]any, error) {
+	inputItems := make([]map[string]any, 0, len(messages))
+	for i, m := range messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		switch role {
 		case "system":
-			if len(inputItems) == 0 {
-				if trimmed := strings.TrimSpace(m.Content); trimmed != "" {
-					sysParts = append(sysParts, trimmed)
-				}
-			} else if strings.TrimSpace(m.Content) != "" {
+			if len(inputItems) > 0 && strings.TrimSpace(m.Content) != "" {
 				inputItems = append(inputItems, map[string]any{
 					"type": "message",
 					"role": "developer",
@@ -185,48 +384,16 @@ func buildResponsesPayload(req CompletionRequest, caps ResolvedCapabilities) (ma
 			}
 		}
 	}
-
-	payload := map[string]any{
-		"model":  req.Model,
-		"input":  inputItems,
-		"stream": true,
-	}
-	if len(sysParts) > 0 {
-		payload["instructions"] = strings.Join(sysParts, "\n\n")
-	}
-	if len(req.Tools) > 0 {
-		wireTools := make([]map[string]any, 0, len(req.Tools))
-		for _, t := range req.Tools {
-			wireTools = append(wireTools, map[string]any{
-				"type":        "function",
-				"name":        t.Name,
-				"description": t.Description,
-				"parameters":  t.Parameters,
-			})
-		}
-		payload["tools"] = wireTools
-	}
-	if caps.SendResponsesReasoning && caps.ReasoningEffort != "" {
-		payload["reasoning"] = map[string]any{
-			"effort": caps.ReasoningEffort,
-		}
-	}
-	if req.MaxTokens > 0 {
-		payload["max_output_tokens"] = req.MaxTokens
-	}
-	if req.Temperature > 0 && caps.AllowTemperatureOnActive {
-		payload["temperature"] = req.Temperature
-	}
-	return payload, nil
+	return inputItems, nil
 }
 
 type responsesWireObject struct {
-	ID                string                `json:"id"`
-	Status            string                `json:"status"`
-	Error             json.RawMessage       `json:"error"`
-	IncompleteDetails json.RawMessage       `json:"incomplete_details"`
-	Output            []responsesOutputItem `json:"output"`
-	Usage             *responsesWireUsage   `json:"usage"`
+	ID                string              `json:"id"`
+	Status            string              `json:"status"`
+	Error             json.RawMessage     `json:"error"`
+	IncompleteDetails json.RawMessage     `json:"incomplete_details"`
+	Output            []json.RawMessage   `json:"output"`
+	Usage             *responsesWireUsage `json:"usage"`
 }
 
 type responsesOutputItem struct {
@@ -490,7 +657,20 @@ func parseResponsesObject(raw responsesWireObject, streamedText string, streamed
 
 	var objText strings.Builder
 	var objCalls []ToolCall
-	for _, item := range raw.Output {
+	rawItems := make([]json.RawMessage, 0, len(raw.Output))
+	for _, rawItem := range raw.Output {
+		trimmed := bytes.TrimSpace(rawItem)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var item responsesOutputItem
+		if err := json.Unmarshal(trimmed, &item); err != nil {
+			return CompletionResponse{}, &ProviderError{Retryable: true, Message: "malformed output item in provider response"}
+		}
+		// Preserve exact opaque output items (reasoning with encrypted_content, compaction,
+		// function_call, message) for stateless/recovery multi-round replay without ever
+		// exposing internal reasoning or compaction blobs in user-visible Content.
+		rawItems = append(rawItems, append(json.RawMessage(nil), trimmed...))
 		switch item.Type {
 		case "message":
 			for _, part := range item.Content {
@@ -507,6 +687,8 @@ func parseResponsesObject(raw responsesWireObject, streamedText string, streamed
 				Name:      item.Name,
 				Arguments: item.Arguments,
 			})
+		case "reasoning", "compaction":
+			// Intentionally preserved in RawOutputItems only — never added to user-visible Content.
 		}
 	}
 
@@ -537,10 +719,12 @@ func parseResponsesObject(raw responsesWireObject, streamedText string, streamed
 	}
 
 	out := CompletionResponse{
-		Content:      content,
-		ToolCalls:    toolCalls,
-		FinishReason: finishReason,
-		Usage:        usage,
+		Content:        content,
+		ToolCalls:      toolCalls,
+		FinishReason:   finishReason,
+		Usage:          usage,
+		ResponseID:     strings.TrimSpace(raw.ID),
+		RawOutputItems: rawItems,
 	}
 	if err := validateCompletionResponse(out); err != nil {
 		return CompletionResponse{}, err

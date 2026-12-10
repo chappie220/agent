@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -76,14 +75,11 @@ func main() {
 	if strings.TrimSpace(cfg.PairingCode) != "" {
 		log.Printf("web authentication enabled (pairing code configured via NEW_AGENT_PAIRING_CODE)")
 	} else {
-		codePath := filepath.Join(cfg.DataDir, "pairing.code")
-		if err := os.MkdirAll(cfg.DataDir, 0o750); err == nil {
-			_ = os.WriteFile(codePath, []byte(srv.PairingCode()+"\n"), 0o600)
-			_ = os.Chmod(codePath, 0o600)
-			log.Printf("web authentication enabled (auto-generated pairing code stored in %s with mode 0600)", codePath)
-		} else {
-			log.Printf("web authentication enabled (pairing code persisted in SQLite settings; not logged)")
+		codePath, werr := api.WritePairingCodeFile(cfg.DataDir, srv.PairingCode())
+		if werr != nil {
+			log.Fatalf("failed to persist auto-generated pairing code file (0600): %v", werr)
 		}
+		log.Printf("web authentication enabled (auto-generated pairing code stored in %s with mode 0600)", codePath)
 	}
 	revStatus := rt.ToolReviewStatus()
 	if revStatus.Bypass {

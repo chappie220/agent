@@ -84,7 +84,7 @@ doas vi /etc/new-agent/new-agent.env
   - 默认 `NEW_AGENT_TOOL_REVIEW_MODE=review`（对 `exec_cmd` / `browser_interact` 强制失败关闭审查）；需配置 `NEW_AGENT_REVIEW_API_KEY`（或 `OPENAI_API_KEY`）。
   - 默认 `NEW_AGENT_ALLOW_SHARED_GLOBAL_MEMORY=false`，各会话记忆严格隔离，防止跨会话泄露。
 - **OpenRC 权限强制校验**：
-  - `/etc/init.d/new-agent` 在 `start_pre()` 会检查 `/etc/new-agent/new-agent.env` 是否为精确 `0600` 权限，若权限过宽会直接拒绝启动。
+  - `/etc/init.d/new-agent` 在 `start_pre()` 会校验 `/etc/new-agent/new-agent.env` 必须为**非符号链接常规文件、`root:root` 属主、精确 `0600` 权限**（且父目录由 `root` 拥有、不可组写/全局写），不符合要求将直接拒绝启动，避免提权风险。
 
 启动与查看状态：
 

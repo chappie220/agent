@@ -57,33 +57,143 @@ if [ "$DRY_RUN" -ne 1 ] && [ "$(id -u)" -ne 0 ]; then
 	exit 1
 fi
 
+check_no_active_db_process() {
+	db_file="$1"
+	checked=0
+	if command -v rc-service >/dev/null 2>&1 && rc-service new-agent status >/dev/null 2>&1; then
+		echo "error: OpenRC service new-agent is still running" >&2
+		return 1
+	fi
+	db_real="$(readlink -f "$db_file" 2>/dev/null || printf '%s' "$db_file")"
+	self_pid="$$"
+	if [ -d /proc ] && [ -r /proc/self/fd ]; then
+		checked=1
+		for fd_link in /proc/[0-9]*/fd/*; do
+			[ -L "$fd_link" ] || continue
+			pid="${fd_link#/proc/}"
+			pid="${pid%%/*}"
+			[ "$pid" = "$self_pid" ] && continue
+			target="$(readlink "$fd_link" 2>/dev/null || true)"
+			case "$target" in
+				"$db_real"|"$db_real-wal"|"$db_real-shm"|"$db_file"|"$db_file-wal"|"$db_file-shm")
+					echo "error: active process (pid=${pid}) still has ${target} open; stop all DB processes first" >&2
+					return 1
+					;;
+			esac
+		done
+	fi
+	if command -v fuser >/dev/null 2>&1; then
+		checked=1
+		for f in "$db_file" "${db_file}-wal" "${db_file}-shm"; do
+			if [ -e "$f" ] && fuser "$f" >/dev/null 2>&1; then
+				echo "error: active process detected on ${f}; stop all DB processes first" >&2
+				return 1
+			fi
+		done
+	fi
+	if [ "$checked" -ne 1 ]; then
+		echo "error: cannot verify absence of active DB processes (/proc and fuser unavailable); failing closed" >&2
+		return 1
+	fi
+	return 0
+}
+
+verify_backup_manifest() {
+	src_dir="$1"
+	if [ ! -f "${src_dir}/agent.db" ] || [ -L "${src_dir}/agent.db" ]; then
+		echo "error: backup database missing or symlinked at ${src_dir}/agent.db" >&2
+		return 1
+	fi
+	if [ ! -f "${src_dir}/SHA256SUMS" ] || [ -L "${src_dir}/SHA256SUMS" ]; then
+		echo "error: backup checksum file missing or symlinked at ${src_dir}/SHA256SUMS" >&2
+		return 1
+	fi
+	expected_db_sum="$(awk '
+		/^[[:space:]]*$/ { next }
+		{
+			if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) {
+				printf("malformed manifest line %d\n", NR) > "/dev/stderr"
+				exit 2
+			}
+			hash = tolower(substr($0, 1, 64))
+			name = substr($0, 67)
+			sub(/^\.\//, "", name)
+			if (name == "" || name == "." || name == ".." || name == "SHA256SUMS" || index(name, "/") > 0 || index(name, "\\") > 0) {
+				printf("unsafe manifest filename %s on line %d\n", name, NR) > "/dev/stderr"
+				exit 2
+			}
+			if (seen[name]++) {
+				printf("duplicate manifest entry %s on line %d\n", name, NR) > "/dev/stderr"
+				exit 2
+			}
+			if (name == "agent.db") {
+				db_hash = hash
+			}
+		}
+		END {
+			if (db_hash == "") {
+				print "manifest SHA256SUMS omits required agent.db entry" > "/dev/stderr"
+				exit 3
+			}
+			print db_hash
+		}
+	' "${src_dir}/SHA256SUMS")" || return 1
+
+	actual_db_sum="$(sha256sum "${src_dir}/agent.db" | awk '{print tolower($1)}')"
+	if [ "$actual_db_sum" != "$expected_db_sum" ]; then
+		echo "error: backup agent.db SHA-256 mismatch (expected ${expected_db_sum}, got ${actual_db_sum})" >&2
+		return 1
+	fi
+	(cd "$src_dir" && sha256sum -c SHA256SUMS)
+	chk="$(sqlite3 "${src_dir}/agent.db" "PRAGMA integrity_check;" | head -n 1)"
+	if [ "$chk" != "ok" ]; then
+		echo "error: backup database failed integrity check (${chk:-empty})" >&2
+		return 1
+	fi
+	return 0
+}
+
+if ! command -v sqlite3 >/dev/null 2>&1; then
+	echo "error: sqlite3 is required for WAL-safe backup, integrity verification, and restore (apk add sqlite)" >&2
+	exit 1
+fi
+if ! command -v sha256sum >/dev/null 2>&1; then
+	echo "error: sha256sum is required for backup checksum verification" >&2
+	exit 1
+fi
+verify_backup_manifest "$BACKUP_DIR"
+
+MAINT_LOCK="${DATA_DIR}/.maintenance.lock"
 if [ "$DRY_RUN" -eq 1 ]; then
+	if [ -e "$MAINT_LOCK" ]; then
+		echo "error: maintenance lock already active at ${MAINT_LOCK}" >&2
+		exit 1
+	fi
+	if [ -f "${DATA_DIR}/agent.db" ]; then
+		check_no_active_db_process "${DATA_DIR}/agent.db"
+	fi
 	cat <<EOF
 [dry-run] restore-alpine-arm64.sh plan
   arch:        $ARCH
-  backup_dir:  $BACKUP_DIR
+  backup_dir:  $BACKUP_DIR (strict SHA256SUMS + agent.db + PRAGMA integrity_check ok)
   target_db:   ${DATA_DIR}/agent.db
-  restore_env: $RESTORE_ENV (target: $ENV_FILE mode 0600)
-  safety_dir:  ${SAFETY_ROOT}/pre-restore-<timestamp> (automatic rollback on failure)
+  restore_env: $RESTORE_ENV (target: $ENV_FILE mode 0600 root:root)
+  locking:     exclusive ${MAINT_LOCK} (prevents OpenRC restart) + pre-stage & pre-replace active-process recheck
+  safety_dir:  ${SAFETY_ROOT}/pre-restore-<timestamp> (WAL-safe sqlite3 .backup snapshot & automatic rollback)
 EOF
-	if [ -f "${BACKUP_DIR}/SHA256SUMS" ]; then
-		(cd "$BACKUP_DIR" && sha256sum -c SHA256SUMS)
-	fi
 	exit 0
-fi
-
-if [ ! -f "${BACKUP_DIR}/agent.db" ]; then
-	echo "error: backup database not found at ${BACKUP_DIR}/agent.db" >&2
-	exit 1
-fi
-if [ -f "${BACKUP_DIR}/SHA256SUMS" ]; then
-	(cd "$BACKUP_DIR" && sha256sum -c SHA256SUMS)
 fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 SAFETY_DIR="${SAFETY_ROOT}/pre-restore-${STAMP}"
-mkdir -p "$SAFETY_DIR"
+mkdir -p "$SAFETY_DIR" "$DATA_DIR"
 chmod 0700 "$SAFETY_DIR"
+
+# Acquire exclusive maintenance lock BEFORE stopping service so OpenRC start_pre() refuses restart.
+if ! (set -C; printf 'pid=%s\nstarted=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MAINT_LOCK") 2>/dev/null; then
+	echo "error: failed to acquire exclusive maintenance lock at ${MAINT_LOCK}" >&2
+	exit 1
+fi
 
 SERVICE_WAS_RUNNING=0
 if command -v rc-service >/dev/null 2>&1 && rc-service new-agent status >/dev/null 2>&1; then
@@ -91,41 +201,65 @@ if command -v rc-service >/dev/null 2>&1 && rc-service new-agent status >/dev/nu
 	rc-service new-agent stop
 fi
 
-if [ -f "${DATA_DIR}/agent.db" ]; then
-	cp -p "${DATA_DIR}/agent.db" "${SAFETY_DIR}/agent.db"
-fi
-if [ -f "$ENV_FILE" ]; then
-	cp -p "$ENV_FILE" "${SAFETY_DIR}/new-agent.env"
-	chmod 0600 "${SAFETY_DIR}/new-agent.env"
-fi
-
 ROLLBACK_NEEDED=1
 rollback() {
-	if [ "$ROLLBACK_NEEDED" -ne 1 ]; then
-		return
+	if [ "$ROLLBACK_NEEDED" -eq 1 ]; then
+		echo "warning: restore failed; rolling back from ${SAFETY_DIR}" >&2
+		rm -f "${DATA_DIR}/agent.db.restoring"
+		if [ -f "${SAFETY_DIR}/agent.db" ]; then
+			rm -f "${DATA_DIR}/agent.db-wal" "${DATA_DIR}/agent.db-shm"
+			if sqlite3 "${SAFETY_DIR}/agent.db" ".timeout 10000" ".backup '${DATA_DIR}/agent.db.rollback'" >/dev/null 2>&1; then
+				chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db.rollback" || true
+				chmod 0640 "${DATA_DIR}/agent.db.rollback" || true
+				mv -f "${DATA_DIR}/agent.db.rollback" "${DATA_DIR}/agent.db" || true
+			fi
+		fi
+		if [ "$RESTORE_ENV" -eq 1 ] && [ -f "${SAFETY_DIR}/new-agent.env" ]; then
+			install -m 0600 -o root -g root "${SAFETY_DIR}/new-agent.env" "$ENV_FILE" || true
+		fi
 	fi
-	echo "warning: restore failed; rolling back from ${SAFETY_DIR}" >&2
-	if [ -f "${SAFETY_DIR}/agent.db" ]; then
-		cp -p "${SAFETY_DIR}/agent.db" "${DATA_DIR}/agent.db"
-		chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db" || true
-		chmod 0640 "${DATA_DIR}/agent.db" || true
-	fi
-	if [ "$RESTORE_ENV" -eq 1 ] && [ -f "${SAFETY_DIR}/new-agent.env" ]; then
-		cp -p "${SAFETY_DIR}/new-agent.env" "$ENV_FILE"
-		chmod 0600 "$ENV_FILE" || true
-	fi
-	if [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
+	rm -f "$MAINT_LOCK"
+	if [ "$ROLLBACK_NEEDED" -eq 1 ] && [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
 		rc-service new-agent start >/dev/null 2>&1 || true
 	fi
 }
 trap rollback EXIT INT TERM
 
-mkdir -p "$DATA_DIR"
-rm -f "${DATA_DIR}/agent.db-wal" "${DATA_DIR}/agent.db-shm"
-cp "${BACKUP_DIR}/agent.db" "${DATA_DIR}/agent.db.restoring"
+check_no_active_db_process "${DATA_DIR}/agent.db"
+
+if [ -f "${DATA_DIR}/agent.db" ]; then
+	sqlite3 "${DATA_DIR}/agent.db" ".timeout 10000" ".backup '${SAFETY_DIR}/agent.db'"
+	safety_chk="$(sqlite3 "${SAFETY_DIR}/agent.db" "PRAGMA integrity_check;" | head -n 1)"
+	if [ "$safety_chk" != "ok" ]; then
+		echo "error: pre-restore safety snapshot failed integrity check (${safety_chk:-empty})" >&2
+		exit 1
+	fi
+fi
+if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+	cp -p "$ENV_FILE" "${SAFETY_DIR}/new-agent.env"
+	chmod 0600 "${SAFETY_DIR}/new-agent.env"
+fi
+
+# Stage a clean self-contained SQLite file and verify integrity BEFORE replacing live DB.
+sqlite3 "${BACKUP_DIR}/agent.db" ".timeout 10000" ".backup '${DATA_DIR}/agent.db.restoring'"
+chk="$(sqlite3 "${DATA_DIR}/agent.db.restoring" "PRAGMA integrity_check;" | head -n 1)"
+if [ "$chk" != "ok" ]; then
+	echo "error: staged restored database failed integrity check (${chk:-empty})" >&2
+	exit 1
+fi
 chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db.restoring"
 chmod 0640 "${DATA_DIR}/agent.db.restoring"
+
+# Immediately re-verify no active DB process right before replacing live agent.db.
+check_no_active_db_process "${DATA_DIR}/agent.db"
+
+rm -f "${DATA_DIR}/agent.db-wal" "${DATA_DIR}/agent.db-shm"
 mv -f "${DATA_DIR}/agent.db.restoring" "${DATA_DIR}/agent.db"
+chk="$(sqlite3 "${DATA_DIR}/agent.db" "PRAGMA integrity_check;" | head -n 1)"
+if [ "$chk" != "ok" ]; then
+	echo "error: restored database failed integrity check (${chk:-empty})" >&2
+	exit 1
+fi
 
 if [ -d "${BACKUP_DIR}/artifacts" ]; then
 	mkdir -p "${DATA_DIR}/artifacts"
@@ -134,9 +268,14 @@ if [ -d "${BACKUP_DIR}/artifacts" ]; then
 fi
 
 if [ "$RESTORE_ENV" -eq 1 ] && [ -f "${BACKUP_DIR}/new-agent.env" ]; then
+	if [ -L "$ENV_FILE" ]; then
+		echo "error: refusing to restore over symlinked env file $ENV_FILE" >&2
+		exit 1
+	fi
 	install -m 0600 -o root -g root "${BACKUP_DIR}/new-agent.env" "$ENV_FILE"
 fi
 
+rm -f "$MAINT_LOCK"
 if [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
 	rc-service new-agent start
 fi

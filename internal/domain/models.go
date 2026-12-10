@@ -222,17 +222,19 @@ type Message struct {
 }
 
 type ProviderConfig struct {
-	Name             string `json:"name"`
-	Protocol         string `json:"protocol,omitempty"`
-	ResolvedProtocol string `json:"resolved_protocol,omitempty"`
-	BaseURL          string `json:"base_url"`
-	Origin           string `json:"origin,omitempty"`
-	Model            string `json:"model"`
-	ReasoningEffort  string `json:"reasoning_effort,omitempty"`
-	APIKey           string `json:"api_key,omitempty"`
-	HasKey           bool   `json:"has_key"`
-	CredentialSource string `json:"credential_source,omitempty"`
-	EnvKeyConflict   bool   `json:"env_key_conflict,omitempty"`
+	Name             string            `json:"name"`
+	Protocol         string            `json:"protocol,omitempty"`
+	ResolvedProtocol string            `json:"resolved_protocol,omitempty"`
+	BaseURL          string            `json:"base_url"`
+	Origin           string            `json:"origin,omitempty"`
+	Model            string            `json:"model"`
+	ReasoningEffort  string            `json:"reasoning_effort,omitempty"`
+	APIKey           string            `json:"api_key,omitempty"`
+	HasKey           bool              `json:"has_key"`
+	CredentialSource string            `json:"credential_source,omitempty"`
+	EnvKeyConflict   bool              `json:"env_key_conflict,omitempty"`
+	FieldSources     map[string]string `json:"field_sources,omitempty"`
+	LockedFields     []string          `json:"locked_fields,omitempty"`
 }
 
 type AgentPersona struct {

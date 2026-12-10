@@ -77,59 +77,131 @@ if [ "$DRY_RUN" -ne 1 ] && [ "$(id -u)" -ne 0 ]; then
 fi
 
 verify_checksum() {
-	bin_path="$1"
+	target_path="$1"
 	sum_file="$2"
-	if [ ! -f "$bin_path" ]; then
-		echo "error: binary not found: $bin_path" >&2
+	if [ ! -f "$target_path" ] || [ -L "$target_path" ]; then
+		echo "error: required artifact missing or symlinked: $target_path" >&2
 		exit 1
 	fi
-	if [ ! -f "$sum_file" ]; then
-		echo "error: checksum file not found: $sum_file" >&2
+	if [ ! -f "$sum_file" ] || [ -L "$sum_file" ]; then
+		echo "error: checksum file missing or symlinked: $sum_file" >&2
 		exit 1
 	fi
-	base="$(basename "$bin_path")"
-	expected="$(awk -v b="$base" '{f=$2; sub(/^.*\//, "", f); if (f == b) {print $1; exit}}' "$sum_file")"
-	if [ -z "$expected" ]; then
-		echo "error: no checksum entry for $base in $sum_file" >&2
+	rel_target="${target_path#./}"
+	base="$(basename "$target_path")"
+	expected="$(awk -v rel="$rel_target" -v b="$base" '
+		/^[[:space:]]*$/ { next }
+		{
+			if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) {
+				printf("error: malformed checksum line %d\n", NR) > "/dev/stderr"
+				exit 2
+			}
+			h = tolower(substr($0, 1, 64))
+			f = substr($0, 67)
+			sub(/^\.\//, "", f)
+			if (f == "" || f ~ /^\// || f ~ /(^|\/)\.\.(\/|$)/) {
+				printf("error: unsafe path %s on checksum line %d\n", f, NR) > "/dev/stderr"
+				exit 2
+			}
+			if (seen_path[f]++) {
+				printf("error: duplicate checksum path %s\n", f) > "/dev/stderr"
+				exit 4
+			}
+			if (f == rel) {
+				exact_matches++
+				exact_hash = h
+			}
+			fb = f
+			sub(/^.*\//, "", fb)
+			if (fb == b) {
+				base_matches++
+				base_hash = h
+			}
+		}
+		END {
+			if (exact_matches == 1) {
+				print exact_hash
+				exit 0
+			}
+			if (exact_matches > 1) {
+				printf("error: duplicate checksum entries for %s\n", rel) > "/dev/stderr"
+				exit 4
+			}
+			if (base_matches == 1) {
+				print base_hash
+				exit 0
+			}
+			if (base_matches > 1) {
+				printf("error: ambiguous basename checksum entries for %s\n", b) > "/dev/stderr"
+				exit 4
+			}
+			exit 3
+		}
+	' "$sum_file")" || {
+		echo "error: no unique valid checksum entry for $target_path in $sum_file" >&2
 		exit 1
-	fi
-	actual="$(sha256sum "$bin_path" | awk '{print $1}')"
+	}
+	actual="$(sha256sum "$target_path" | awk '{print tolower($1)}')"
 	if [ "$actual" != "$expected" ]; then
-		echo "error: SHA-256 mismatch for $bin_path (expected $expected, got $actual)" >&2
+		echo "error: SHA-256 mismatch for $target_path (expected $expected, got $actual)" >&2
 		exit 1
 	fi
-	echo "verified SHA-256 for $base ($actual)"
+	echo "verified SHA-256 for $rel_target ($actual)"
+}
+
+verify_required_artifacts() {
+	verify_checksum "$BINARY" "$CHECKSUMS"
+	verify_checksum "$INITD_SRC" "$CHECKSUMS"
+	verify_checksum "$CONFD_SRC" "$CHECKSUMS"
+	verify_checksum "$ENV_EXAMPLE" "$CHECKSUMS"
+}
+
+gen_random_hex() {
+	bytes="$1"
+	if command -v openssl >/dev/null 2>&1; then
+		openssl rand -hex "$bytes"
+	else
+		od -An -tx1 -N "$bytes" /dev/urandom | tr -d ' \n'
+	fi
+}
+
+backup_sqlite_wal_safe() {
+	src_db="$1"
+	dest_db="$2"
+	if ! command -v sqlite3 >/dev/null 2>&1; then
+		echo "error: sqlite3 is required for WAL-safe backup before modifying an existing installation (apk add sqlite); refusing raw main-db cp fallback" >&2
+		return 1
+	fi
+	sqlite3 "$src_db" ".timeout 10000" ".backup '${dest_db}'"
+	chk="$(sqlite3 "$dest_db" "PRAGMA integrity_check;" | head -n 1)"
+	if [ "$chk" != "ok" ]; then
+		echo "error: SQLite backup integrity check failed (${chk:-empty})" >&2
+		return 1
+	fi
+	return 0
 }
 
 if [ "$DRY_RUN" -eq 1 ]; then
+	# Dry-run MUST verify binary, OpenRC/env templates, and SHA256SUMS entries exist and match; fail closed if absent.
+	verify_required_artifacts
 	cat <<EOF
 [dry-run] install-alpine-arm64.sh plan
   arch:          $ARCH
-  binary:        $BINARY -> $TARGET_BIN (mode 0755)
-  checksums:     $CHECKSUMS (verified before install)
-  initd:         $INITD_SRC -> $TARGET_INITD (mode 0755)
-  confd:         $CONFD_SRC -> $TARGET_CONFD (mode 0644)
-  env_file:      $ENV_FILE (mode 0600, owned by root:root; preserved if already present)
+  binary:        $BINARY -> $TARGET_BIN (mode 0755, SHA-256 verified)
+  checksums:     $CHECKSUMS (verified binary + initd + confd + env.example)
+  initd:         $INITD_SRC -> $TARGET_INITD (mode 0755, SHA-256 verified)
+  confd:         $CONFD_SRC -> $TARGET_CONFD (mode 0644, SHA-256 verified)
+  env_file:      $ENV_FILE (mode 0600, root:root; template SHA-256 verified; generates secure random pairing/signing secrets on first install; preserved if already present)
   data_dir:      $DATA_DIR (mode 0750, owned by ${SERVICE_USER}:${SERVICE_GROUP}; never deleted)
   workspace_dir: $WORKSPACE_DIR (mode 0750, owned by ${SERVICE_USER}:${SERVICE_GROUP})
   log_dir:       $LOG_DIR (mode 0750, owned by ${SERVICE_USER}:${SERVICE_GROUP})
-  backup_root:   $BACKUP_ROOT
+  backup_root:   $BACKUP_ROOT (WAL-safe sqlite3 online .backup)
   enable_svc:    $ENABLE_SERVICE
 EOF
-	if [ -f "$BINARY" ] && [ -f "$CHECKSUMS" ]; then
-		verify_checksum "$BINARY" "$CHECKSUMS"
-	fi
 	exit 0
 fi
 
-verify_checksum "$BINARY" "$CHECKSUMS"
-
-for req_file in "$INITD_SRC" "$CONFD_SRC" "$ENV_EXAMPLE"; do
-	if [ ! -f "$req_file" ]; then
-		echo "error: required file not found: $req_file" >&2
-		exit 1
-	fi
-done
+verify_required_artifacts
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_DIR="${BACKUP_ROOT}/install-${STAMP}"
@@ -178,11 +250,7 @@ if [ -f "$ENV_FILE" ]; then
 	chmod 0600 "${BACKUP_DIR}/new-agent.env.prev"
 fi
 if [ -f "${DATA_DIR}/agent.db" ]; then
-	if command -v sqlite3 >/dev/null 2>&1; then
-		sqlite3 "${DATA_DIR}/agent.db" ".backup '${BACKUP_DIR}/agent.db.prev'"
-	else
-		cp -p "${DATA_DIR}/agent.db" "${BACKUP_DIR}/agent.db.prev"
-	fi
+	backup_sqlite_wal_safe "${DATA_DIR}/agent.db" "${BACKUP_DIR}/agent.db.prev"
 fi
 
 # Idempotent service group/user creation.
@@ -206,9 +274,32 @@ install -m 0755 -o root -g root "$INITD_SRC" "$TARGET_INITD"
 if [ ! -f "$TARGET_CONFD" ]; then
 	install -m 0644 -o root -g root "$CONFD_SRC" "$TARGET_CONFD"
 fi
+if [ -L "$ENV_FILE" ]; then
+	echo "error: refusing to overwrite or use symlinked env file $ENV_FILE" >&2
+	exit 1
+fi
 if [ ! -f "$ENV_FILE" ]; then
-	install -m 0600 -o root -g root "$ENV_EXAMPLE" "$ENV_FILE"
-	echo "created template env file at $ENV_FILE (mode 0600); edit secrets before starting service"
+	# Generate cryptographically secure unique pairing code and signing secret on first install
+	# without printing secrets to stdout/stderr.
+	(
+		umask 077
+		gen_pair="$(gen_random_hex 12)"
+		gen_auth="$(gen_random_hex 32)"
+		if [ "${#gen_pair}" -lt 24 ] || [ "${#gen_auth}" -lt 64 ]; then
+			echo "error: failed to generate cryptographically random credentials" >&2
+			exit 1
+		fi
+		tmp_env="${ENV_FILE}.tmp.$$"
+		cp "$ENV_EXAMPLE" "$tmp_env"
+		printf '\n# Auto-generated cryptographically secure first-install credentials (mode 0600)\n' >> "$tmp_env"
+		printf 'NEW_AGENT_PAIRING_CODE=%s\n' "$gen_pair" >> "$tmp_env"
+		printf 'NEW_AGENT_AUTH_SECRET=%s\n' "$gen_auth" >> "$tmp_env"
+		chown root:root "$tmp_env"
+		chmod 0600 "$tmp_env"
+		mv -f "$tmp_env" "$ENV_FILE"
+	)
+	echo "created $ENV_FILE (mode 0600) with cryptographically generated pairing code and auth secret (not logged)"
+	echo "retrieve pairing code as root: grep '^NEW_AGENT_PAIRING_CODE=' $ENV_FILE"
 else
 	chmod 0600 "$ENV_FILE"
 	chown root:root "$ENV_FILE"

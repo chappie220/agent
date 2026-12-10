@@ -35,11 +35,16 @@ type ChatMessage struct {
 }
 
 type CompletionRequest struct {
-	Model       string        `json:"model"`
-	Messages    []ChatMessage `json:"messages"`
-	Tools       []ToolDef     `json:"tools,omitempty"`
-	Temperature float64       `json:"temperature,omitempty"`
-	MaxTokens   int           `json:"max_tokens,omitempty"`
+	Model              string            `json:"model"`
+	Messages           []ChatMessage     `json:"messages"`
+	Tools              []ToolDef         `json:"tools,omitempty"`
+	Temperature        float64           `json:"temperature,omitempty"`
+	MaxTokens          int               `json:"max_tokens,omitempty"`
+	PreviousResponseID string            `json:"previous_response_id,omitempty"`
+	ContinuationInput  []json.RawMessage `json:"continuation_input,omitempty"`
+	ReplayInputItems   []json.RawMessage `json:"replay_input_items,omitempty"`
+	Stateless          bool              `json:"stateless,omitempty"`
+	CompactThreshold   int               `json:"compact_threshold,omitempty"`
 }
 
 type Usage struct {
@@ -50,10 +55,12 @@ type Usage struct {
 }
 
 type CompletionResponse struct {
-	Content      string     `json:"content"`
-	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
-	FinishReason string     `json:"finish_reason"`
-	Usage        Usage      `json:"usage"`
+	Content        string            `json:"content"`
+	ToolCalls      []ToolCall        `json:"tool_calls,omitempty"`
+	FinishReason   string            `json:"finish_reason"`
+	Usage          Usage             `json:"usage"`
+	ResponseID     string            `json:"response_id,omitempty"`
+	RawOutputItems []json.RawMessage `json:"raw_output_items,omitempty"`
 }
 
 type ProviderError struct {
@@ -194,14 +201,30 @@ func (p *OpenAICompatible) Complete(ctx context.Context, req CompletionRequest, 
 		httpReq.Header.Set("Authorization", "Bearer "+p.APIKey)
 	}
 
-	resp, err := p.Client.Do(httpReq)
+	client := safeProviderHTTPClient(p.Client, p.BaseURL)
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return CompletionResponse{}, err
 		}
+		if errors.Is(err, errCrossOriginRedirect) {
+			return CompletionResponse{}, &ProviderError{
+				StatusCode: 400,
+				Retryable:  false,
+				Message:    "provider cross-origin redirect blocked",
+			}
+		}
 		return CompletionResponse{}, &ProviderError{Retryable: true, Message: err.Error()}
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return CompletionResponse{}, &ProviderError{
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			Message:    fmt.Sprintf("provider returned unexpected HTTP %d redirect", resp.StatusCode),
+		}
+	}
 
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))

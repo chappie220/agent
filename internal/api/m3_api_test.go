@@ -47,16 +47,17 @@ func TestAPIPersonasMemoriesSkillsLifecycle(t *testing.T) {
 		t.Fatalf("new runner: %v", err)
 	}
 	cfg := config.Config{
-		AppName:       "new-agent",
-		DataDir:       dir,
-		WorkspaceDir:  wsDir,
-		ArtifactsDir:  artDir,
-		SkillsDir:     skillsDir,
-		MaxAgentTurns: 1,
-		MaxHeavyTools: 1,
-		MaxMCPServers: 2,
-		PairingCode:   "m3-pair-code",
-		AuthSecret:    "m3-secret-key",
+		AppName:                 "new-agent",
+		DataDir:                 dir,
+		WorkspaceDir:            wsDir,
+		ArtifactsDir:            artDir,
+		SkillsDir:               skillsDir,
+		MaxAgentTurns:           1,
+		MaxHeavyTools:           1,
+		MaxMCPServers:           2,
+		PairingCode:             "m3-pair-code",
+		AuthSecret:              "m3-secret-key",
+		AllowSharedGlobalMemory: true,
 	}
 	rt := runtime.New(cfg, st, tr)
 	if err := rt.Start(context.Background()); err != nil {

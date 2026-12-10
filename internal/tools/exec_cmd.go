@@ -97,7 +97,7 @@ func (t *execCmdTool) Definition() provider.ToolDef {
 			"properties": map[string]any{
 				"command":   map[string]any{"type": "string", "description": "Command binary name"},
 				"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"criterion": map[string]any{"type": "string", "description": "Optional exact test_result acceptance criterion; the command must exactly match its server-side target"},
+				"criterion": map[string]any{"type": "string", "description": "Optional exact test_result acceptance criterion; the command must exactly match its server-side target and binds the whole-workspace fingerprint"},
 			},
 			"required": []string{"command"},
 		},
@@ -162,9 +162,13 @@ func minimalExecEnv(ws string) []string {
 	if strings.TrimSpace(pathVal) == "" {
 		pathVal = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	}
+	homeDir := strings.TrimSpace(os.TempDir())
+	if homeDir == "" {
+		homeDir = ws
+	}
 	env := []string{
 		"PATH=" + pathVal,
-		"HOME=" + ws,
+		"HOME=" + homeDir,
 		"PWD=" + ws,
 		"TERM=dumb",
 	}
@@ -194,17 +198,57 @@ func truncateBytesWithMarker(s string, maxBytes int, marker string) string {
 	return s[:cut] + marker
 }
 
+func (t *execCmdTool) finalizeTestResultAttempt(
+	tc ToolContext,
+	attempt store.TestResultAttempt,
+	testRule *domain.AcceptanceRule,
+	command string,
+	cmdArgs []string,
+	workspaceFP string,
+	exitCode int,
+	passed bool,
+	outputStr string,
+	failureReason string,
+) (domain.Artifact, error) {
+	if testRule == nil || tc.Store == nil {
+		return domain.Artifact{}, nil
+	}
+	outputSum := sha256.Sum256([]byte(outputStr))
+	recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer recCancel()
+
+	art, _, err := tc.Store.FinalizeTestResultAttempt(recCtx, attempt, testRule.RawText, store.TestResultPayload{
+		TaskID:               tc.TaskID,
+		RunID:                tc.RunID,
+		ActionID:             tc.ActionID,
+		Target:               testRule.ExpectedValue,
+		Command:              command,
+		Args:                 append([]string(nil), cmdArgs...),
+		ExitCode:             exitCode,
+		Passed:               passed,
+		FailureReason:        truncateBytesWithMarker(strings.TrimSpace(failureReason), 512, "...[truncated]"),
+		OutputSHA256:         hex.EncodeToString(outputSum[:]),
+		WorkspaceFingerprint: workspaceFP,
+		VerifiedAt:           time.Now().UTC(),
+	})
+	return art, err
+}
+
 func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON string) (ToolResult, error) {
 	var args struct {
-		Command   string   `json:"command"`
-		Args      []string `json:"args"`
-		Criterion string   `json:"criterion"`
+		Command    string          `json:"command"`
+		Args       []string        `json:"args"`
+		Criterion  string          `json:"criterion"`
+		InputPaths json.RawMessage `json:"input_paths"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return ToolResult{}, fmt.Errorf("invalid args: %w", err)
 	}
 	if strings.TrimSpace(args.Command) == "" {
 		return ToolResult{}, fmt.Errorf("empty command")
+	}
+	if rawIP := bytes.TrimSpace(args.InputPaths); len(rawIP) > 0 && string(rawIP) != "null" && string(rawIP) != "[]" {
+		return ToolResult{}, fmt.Errorf("input_paths is not permitted on exec_cmd; test_result verification always binds the whole workspace fingerprint")
 	}
 	var testRule *domain.AcceptanceRule
 	if strings.TrimSpace(args.Criterion) != "" {
@@ -229,6 +273,76 @@ func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON stri
 			return ToolResult{}, fmt.Errorf("executed command does not match server-side test_result target %q", rule.ExpectedValue)
 		}
 		testRule = &rule
+	}
+
+	var (
+		preFP      string
+		attempt    store.TestResultAttempt
+		pendingArt domain.Artifact
+	)
+	if testRule != nil {
+		var preErr error
+		preFP, preErr = store.ComputeWorkspaceFingerprint(t.ws, nil)
+		if preErr != nil {
+			failReason := fmt.Sprintf("pre-execution workspace fingerprint failed: %v", preErr)
+			recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			art, _, recErr := tc.Store.RecordTestResultEvidence(recCtx, testRule.RawText, store.TestResultPayload{
+				TaskID:               tc.TaskID,
+				RunID:                tc.RunID,
+				ActionID:             tc.ActionID,
+				Target:               testRule.ExpectedValue,
+				Command:              args.Command,
+				Args:                 append([]string(nil), args.Args...),
+				ExitCode:             -1,
+				Passed:               false,
+				FailureReason:        truncateBytesWithMarker(failReason, 512, "...[truncated]"),
+				WorkspaceFingerprint: "unavailable",
+				VerifiedAt:           time.Now().UTC(),
+			})
+			recCancel()
+			var artIDs []string
+			if art.ID != "" {
+				artIDs = append(artIDs, art.ID)
+			}
+			if recErr != nil {
+				msg := fmt.Sprintf("%s (and failed to persist failure evidence: %v)", failReason, recErr)
+				return ToolResult{ArtifactIDs: artIDs, Heavy: true}, errors.New(truncateBytesWithMarker(msg, maxToolErrorBytes, "...[truncated]"))
+			}
+			return ToolResult{ArtifactIDs: artIDs, Heavy: true}, errors.New(truncateBytesWithMarker(failReason, maxToolErrorBytes, "...[truncated]"))
+		}
+
+		recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		var beginErr error
+		attempt, pendingArt, _, beginErr = tc.Store.BeginTestResultAttempt(recCtx, testRule.RawText, store.TestResultPayload{
+			TaskID:               tc.TaskID,
+			RunID:                tc.RunID,
+			ActionID:             tc.ActionID,
+			Target:               testRule.ExpectedValue,
+			Command:              args.Command,
+			Args:                 append([]string(nil), args.Args...),
+			WorkspaceFingerprint: preFP,
+			VerifiedAt:           time.Now().UTC(),
+		})
+		recCancel()
+		if beginErr != nil {
+			return ToolResult{Heavy: true}, fmt.Errorf("failed to persist pre-execution test_result attempt marker: %w", beginErr)
+		}
+	}
+
+	finalizeFailure := func(artIDs []string, wsFP string, exitCode int, outputStr, failReason, baseErrMsg string) ([]string, error) {
+		errMsg := baseErrMsg
+		if testRule != nil {
+			finArt, finErr := t.finalizeTestResultAttempt(tc, attempt, testRule, args.Command, args.Args, wsFP, exitCode, false, outputStr, failReason)
+			if finErr != nil {
+				if pendingArt.ID != "" {
+					artIDs = append(artIDs, pendingArt.ID)
+				}
+				errMsg = fmt.Sprintf("%s (test_result evidence finalization failed; attempt remains pending/blocking: %v)", errMsg, finErr)
+			} else if finArt.ID != "" {
+				artIDs = append(artIDs, finArt.ID)
+			}
+		}
+		return artIDs, errors.New(truncateBytesWithMarker(errMsg, maxToolErrorBytes, "...[truncated]"))
 	}
 
 	timeout, capBytes, drainBytes, artBytes := t.limits()
@@ -279,7 +393,10 @@ func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON stri
 	cmd.Stderr = stderrW
 
 	if err := cmd.Start(); err != nil {
-		return ToolResult{Heavy: true}, fmt.Errorf("command start failed: %s", truncateBytesWithMarker(err.Error(), maxToolErrorBytes, "...[truncated]"))
+		close(startFinished)
+		msg := fmt.Sprintf("command start failed: %s", truncateBytesWithMarker(err.Error(), maxToolErrorBytes, "...[truncated]"))
+		artIDs, retErr := finalizeFailure(nil, preFP, -1, "", msg, msg)
+		return ToolResult{ArtifactIDs: artIDs, Heavy: true}, retErr
 	}
 	close(startFinished)
 
@@ -335,40 +452,67 @@ func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON stri
 
 	if hitOverLimit {
 		msg := fmt.Sprintf("command output limit exceeded (drained %d bytes > limit %d bytes); process group terminated", drainedTotal, drainBytes)
-		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, errors.New(truncateBytesWithMarker(msg, maxToolErrorBytes, "...[truncated]"))
+		artIDs, retErr := finalizeFailure(artIDs, preFP, -1, boundedCombined, msg, msg)
+		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, retErr
 	}
 	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
 		msg := fmt.Sprintf("command timed out after %s; process group terminated", timeout)
-		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, errors.New(truncateBytesWithMarker(msg, maxToolErrorBytes, "...[truncated]"))
+		artIDs, retErr := finalizeFailure(artIDs, preFP, -1, boundedCombined, msg, msg)
+		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, retErr
 	}
 	if errors.Is(ctx.Err(), context.Canceled) {
+		if testRule != nil {
+			finArt, finErr := t.finalizeTestResultAttempt(tc, attempt, testRule, args.Command, args.Args, preFP, -1, false, boundedCombined, "command cancelled")
+			if finErr != nil {
+				if pendingArt.ID != "" {
+					artIDs = append(artIDs, pendingArt.ID)
+				}
+				return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, fmt.Errorf("%w (test_result evidence finalization failed; attempt remains pending/blocking: %v)", context.Canceled, finErr)
+			}
+			if finArt.ID != "" {
+				artIDs = append(artIDs, finArt.ID)
+			}
+		}
 		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, context.Canceled
 	}
 	if waitErr != nil {
-		errMsg := fmt.Sprintf("command failed: %v", waitErr)
+		exitCode := -1
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() != 0 {
+			exitCode = exitErr.ExitCode()
+		}
+		failSummary := fmt.Sprintf("command failed: %v", waitErr)
+		errMsg := failSummary
 		if boundedCombined != "" {
 			errMsg += "\n" + boundedCombined
 		}
-		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, errors.New(truncateBytesWithMarker(errMsg, maxToolErrorBytes, "...[truncated]"))
+		artIDs, retErr := finalizeFailure(artIDs, preFP, exitCode, boundedCombined, failSummary, errMsg)
+		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, retErr
 	}
 	if testRule != nil {
-		outputSum := sha256.Sum256([]byte(boundedCombined))
-		art, _, recordErr := tc.Store.RecordTestResultEvidence(ctx, testRule.RawText, store.TestResultPayload{
-			TaskID:       tc.TaskID,
-			RunID:        tc.RunID,
-			Target:       testRule.ExpectedValue,
-			Command:      args.Command,
-			Args:         append([]string(nil), args.Args...),
-			ExitCode:     0,
-			Passed:       true,
-			OutputSHA256: hex.EncodeToString(outputSum[:]),
-			VerifiedAt:   time.Now().UTC(),
-		})
-		if recordErr != nil {
-			return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, fmt.Errorf("test command passed but server-side evidence recording failed: %w", recordErr)
+		postFP, postErr := store.ComputeWorkspaceFingerprint(t.ws, nil)
+		if postErr != nil {
+			msg := fmt.Sprintf("test command exited 0 but post-execution workspace fingerprint failed: %v", postErr)
+			artIDs, retErr := finalizeFailure(artIDs, "unavailable", -1, boundedCombined, msg, msg)
+			return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, retErr
 		}
-		artIDs = append(artIDs, art.ID)
+		if postFP != preFP {
+			msg := "workspace modified during test_result execution; pass rejected"
+			artIDs, retErr := finalizeFailure(artIDs, postFP, -1, boundedCombined, msg, msg)
+			return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, retErr
+		}
+		finArt, finErr := t.finalizeTestResultAttempt(tc, attempt, testRule, args.Command, args.Args, preFP, 0, true, boundedCombined, "")
+		if finErr != nil {
+			if pendingArt.ID != "" {
+				artIDs = append(artIDs, pendingArt.ID)
+			}
+			return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, fmt.Errorf("test command passed but server-side evidence finalization failed (attempt remains pending/blocking): %w", finErr)
+		}
+		if finArt.ID != "" {
+			artIDs = append(artIDs, finArt.ID)
+		}
 		toolOut = truncateBytesWithMarker(toolOut+"\nTEST PASSED; result bound to server-side criterion "+testRule.RawText, MaxToolOutputBytes, "\n...[truncated]")
+		return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Verified: true, Heavy: true}, nil
 	}
 	return ToolResult{Output: toolOut, ArtifactIDs: artIDs, Heavy: true}, nil
 }

@@ -31,11 +31,11 @@ func TestContextBuilderPersonaMemoryBoundsAndProgressiveSkills(t *testing.T) {
 		t.Fatalf("create persona: %v", err)
 	}
 
-	// 2. Seed 12 unrelated memories + 2 memories matching task goal ("树莓派部署").
+	// 2. Seed 12 unrelated memories + session-owned memory + global memory + other-session memory.
 	for i := 0; i < 12; i++ {
 		if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
 			Category: "fact",
-			Scope:    "global",
+			Scope:    store.CanonicalSessionMemoryScope("sess-ctx"),
 			Content:  fmt.Sprintf("UNRELATED_FACT_%02d about gardening and recipes", i),
 			Source:   "seed",
 		}); err != nil {
@@ -44,12 +44,39 @@ func TestContextBuilderPersonaMemoryBoundsAndProgressiveSkills(t *testing.T) {
 	}
 	if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
 		Category: "rule",
-		Scope:    "global",
+		Scope:    store.CanonicalSessionMemoryScope("sess-ctx"),
 		Key:      "rpi_deploy",
 		Content:  "树莓派部署必须启用 SQLite WAL 备份与 OpenRC 监督",
 		Source:   "ops",
 	}); err != nil {
-		t.Fatalf("seed matching memory: %v", err)
+		t.Fatalf("seed matching session memory: %v", err)
+	}
+	if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "rule",
+		Scope:    "global",
+		Key:      "global_rpi_note",
+		Content:  "GLOBAL_SHARED_RPI_DEPLOY_POLICY 树莓派部署全局共享策略",
+		Source:   "ops",
+	}); err != nil {
+		t.Fatalf("seed matching global memory: %v", err)
+	}
+	if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "rule",
+		Scope:    store.CanonicalSessionMemoryScope("other-secret-session"),
+		Key:      "other_rpi_secret",
+		Content:  "CROSS_SESSION_RPI_SECRET 树莓派部署跨会话机密",
+		Source:   "ops",
+	}); err != nil {
+		t.Fatalf("seed other-session memory: %v", err)
+	}
+	if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "rule",
+		Scope:    "quarantine:legacy:session:sess-ctx",
+		Key:      "quarantined_legacy_note",
+		Content:  "QUARANTINED_LEGACY_RPI_SECRET 树莓派部署历史隔离记忆",
+		Source:   "legacy",
+	}); err != nil {
+		t.Fatalf("seed quarantined legacy memory: %v", err)
 	}
 
 	// 3. Seed an enabled skill with a sentinel body and a disabled skill.
@@ -91,12 +118,34 @@ func TestContextBuilderPersonaMemoryBoundsAndProgressiveSkills(t *testing.T) {
 		t.Fatalf("expected persona framing with non-privilege rule in system prompt:\n%s", sys)
 	}
 
-	// Matching Chinese memory injected; unrelated database rows NOT dumped.
+	// Matching Chinese session memory injected; unrelated, global (when disabled), and other-session rows NOT injected.
 	if !strings.Contains(sys, "树莓派部署必须启用") {
-		t.Fatalf("expected relevant Chinese memory in system prompt:\n%s", sys)
+		t.Fatalf("expected relevant Chinese session memory in system prompt:\n%s", sys)
 	}
 	if strings.Contains(sys, "UNRELATED_FACT_00") {
 		t.Fatalf("unrelated memories should not be dumped into system prompt:\n%s", sys)
+	}
+	if strings.Contains(sys, "GLOBAL_SHARED_RPI_DEPLOY_POLICY") {
+		t.Fatalf("global memory must NOT leak into prompt when AllowSharedGlobalMemory is false:\n%s", sys)
+	}
+	if strings.Contains(sys, "CROSS_SESSION_RPI_SECRET") {
+		t.Fatalf("cross-session memory must NEVER leak into system prompt:\n%s", sys)
+	}
+	if strings.Contains(sys, "QUARANTINED_LEGACY_RPI_SECRET") {
+		t.Fatalf("quarantined legacy memory must NEVER leak into system prompt:\n%s", sys)
+	}
+
+	// Enabling shared global memory allows global scope while STILL blocking other-session and quarantined memories.
+	b.SetAllowSharedGlobalMemory(true)
+	msgsShared, err := b.Build(ctx, task)
+	if err != nil || len(msgsShared) == 0 {
+		t.Fatalf("build shared context: len=%d err=%v", len(msgsShared), err)
+	}
+	if !strings.Contains(msgsShared[0].Content, "GLOBAL_SHARED_RPI_DEPLOY_POLICY") {
+		t.Fatalf("expected global memory when AllowSharedGlobalMemory=true:\n%s", msgsShared[0].Content)
+	}
+	if strings.Contains(msgsShared[0].Content, "CROSS_SESSION_RPI_SECRET") || strings.Contains(msgsShared[0].Content, "QUARANTINED_LEGACY_RPI_SECRET") {
+		t.Fatalf("cross-session or quarantined legacy memory must NEVER leak even when AllowSharedGlobalMemory=true:\n%s", msgsShared[0].Content)
 	}
 
 	// Progressive skills: metadata included, body strictly NOT preloaded, disabled excluded.

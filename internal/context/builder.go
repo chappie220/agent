@@ -25,22 +25,32 @@ const (
 // artifact, active persona, bounded relevant memories, progressive skill metadata,
 // and raw message records without mutating raw session history.
 type Builder struct {
-	store           *store.Store
-	appName         string
-	maxHistoryChars int
-	maxMessages     int
+	store                   *store.Store
+	appName                 string
+	maxHistoryChars         int
+	maxMessages             int
+	allowSharedGlobalMemory bool
 }
 
 func New(st *store.Store, appName string) *Builder {
+	return NewWithMemoryPolicy(st, appName, false)
+}
+
+func NewWithMemoryPolicy(st *store.Store, appName string, allowSharedGlobal bool) *Builder {
 	if appName == "" {
 		appName = "new-agent"
 	}
 	return &Builder{
-		store:           st,
-		appName:         appName,
-		maxHistoryChars: defaultMaxHistoryChars,
-		maxMessages:     defaultMaxMessages,
+		store:                   st,
+		appName:                 appName,
+		maxHistoryChars:         defaultMaxHistoryChars,
+		maxMessages:             defaultMaxMessages,
+		allowSharedGlobalMemory: allowSharedGlobal,
 	}
+}
+
+func (b *Builder) SetAllowSharedGlobalMemory(allow bool) {
+	b.allowSharedGlobalMemory = allow
 }
 
 func (b *Builder) Build(ctx context.Context, task domain.Task) ([]provider.ChatMessage, error) {
@@ -85,20 +95,20 @@ func (b *Builder) Build(ctx context.Context, task domain.Task) ([]provider.ChatM
 		activePersona = &p
 	}
 
-	// Inject only a small bounded subset of memories relevant to the task goal/title.
+	// Inject only a small bounded subset of memories authorized for this task's session
+	// under the unified AllowSharedGlobalMemory policy (never another session's scope).
 	var relevantMemories []domain.Memory
 	memQuery := strings.TrimSpace(task.Title + " " + task.Goal)
 	if memQuery != "" {
-		scopes := []string{"global"}
-		if task.SessionID != "" {
-			scopes = append(scopes, "session:"+task.SessionID, task.SessionID)
-		}
-		if mems, merr := b.store.SearchMemories(ctx, store.MemorySearchInput{
-			Query:  memQuery,
-			Scopes: scopes,
-			Limit:  defaultMaxInjectedMemories,
-		}); merr == nil && len(mems) > 0 {
-			relevantMemories = mems
+		scopes := store.AllowedMemoryScopesForSession(task.SessionID, b.allowSharedGlobalMemory)
+		if len(scopes) > 0 {
+			if mems, merr := b.store.SearchMemories(ctx, store.MemorySearchInput{
+				Query:  memQuery,
+				Scopes: scopes,
+				Limit:  defaultMaxInjectedMemories,
+			}); merr == nil && len(mems) > 0 {
+				relevantMemories = mems
+			}
 		}
 	}
 
@@ -167,7 +177,7 @@ func (b *Builder) buildSystemPrompt(
 		sb.WriteString("- Proactively use available tools to accomplish the task goal inside the workspace.\n")
 		sb.WriteString("- Execution tasks must NEVER complete from prose alone, even when no acceptance criteria are specified.\n")
 		sb.WriteString("- Successful exec_cmd command logs (kind=command_log) are never completion evidence solely because exit status is 0.\n")
-		sb.WriteString("- When acceptance criteria are listed, EVERY criterion must be satisfied before completion by calling verify_file with the exact criterion text in the 'criterion' argument (plus 'path' and optional 'contains'). One artifact does not automatically satisfy multiple criteria.\n")
+		sb.WriteString("- When acceptance criteria are listed, EVERY criterion must be satisfied before completion: call verify_file with the exact criterion text in 'criterion' (plus 'path' and optional 'contains') for file rules, or call exec_cmd with the exact criterion text in 'criterion' for test_result rules. One artifact does not automatically satisfy multiple criteria.\n")
 		sb.WriteString("- When no acceptance criteria are listed on an execution task, record at least one explicit verified non-command-log artifact (e.g., via verify_file) before completing.\n")
 		sb.WriteString("- Never fabricate or claim unsupported test or external-action evidence; if a criterion cannot be verified with available tools, leave it unsatisfied and explain the blocker truthfully.\n")
 	}
@@ -249,17 +259,25 @@ func (b *Builder) buildSystemPrompt(
 		for _, a := range artifacts {
 			artByID[a.ID] = a
 		}
-		recordedFP := make(map[string]bool, len(evidence))
+		critState := make(map[string]string, len(evidence))
 		for _, ev := range evidence {
+			if ev.EvidenceKind == store.EvidenceKindTestResultPending {
+				critState[ev.CriterionFingerprint] = "LATEST_ATTEMPT_PENDING"
+				continue
+			}
+			if ev.EvidenceKind == store.EvidenceKindTestResultFailed {
+				critState[ev.CriterionFingerprint] = "LATEST_ATTEMPT_FAILED"
+				continue
+			}
 			if a, ok := artByID[ev.ArtifactID]; ok && a.Verified && a.Kind != "command_log" && a.SHA256 == ev.ArtifactSHA256 {
-				recordedFP[ev.CriterionFingerprint] = true
+				critState[ev.CriterionFingerprint] = "EVIDENCE_RECORDED"
 			}
 		}
-		sb.WriteString("- Acceptance Criteria (pass the exact criterion text below as 'criterion' to verify_file):\n")
+		sb.WriteString("- Acceptance Criteria (pass the exact criterion text below as 'criterion' to verify_file for file rules, or to exec_cmd for test_result rules):\n")
 		for _, c := range criteria {
 			state := "UNSATISFIED"
-			if recordedFP[c.Fingerprint] {
-				state = "EVIDENCE_RECORDED"
+			if s, ok := critState[c.Fingerprint]; ok {
+				state = s
 			}
 			fmt.Fprintf(&sb, "  %d. [%s] %s\n", c.Index, state, c.Text)
 		}

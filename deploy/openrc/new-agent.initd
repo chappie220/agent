@@ -24,16 +24,66 @@ depend() {
 	after firewall
 }
 
+log_env_error() {
+	if command -v eerror >/dev/null 2>&1; then
+		eerror "$1"
+	else
+		printf 'error: %s\n' "$1" >&2
+	fi
+}
+
+# validate_env_file refuses to source any symlink, non-regular file, non-root-owned
+# file, loose-permission file, or file inside a non-root/group-writable directory so
+# sourcing secrets as root in start_pre() cannot be used for local privilege escalation.
+validate_env_file() {
+	env_path="${1:-${NEW_AGENT_ENV_FILE}}"
+	if [ -L "${env_path}" ]; then
+		log_env_error "${env_path} must be a regular file, not a symlink"
+		return 1
+	fi
+	if [ ! -f "${env_path}" ]; then
+		log_env_error "${env_path} must be a regular file"
+		return 1
+	fi
+	env_dir="$(dirname "${env_path}")"
+	if [ -L "${env_dir}" ] || [ ! -d "${env_dir}" ]; then
+		log_env_error "parent directory ${env_dir} for ${env_path} must be a real directory (not a symlink)"
+		return 1
+	fi
+	dir_meta="$(stat -c '%u:%a' "${env_dir}" 2>/dev/null || true)"
+	case "${dir_meta}" in
+		0:700|0:750|0:755|0:500|0:550|0:555) ;;
+		*)
+			log_env_error "parent directory ${env_dir} must be owned by root (uid 0) and not group/world-writable (found ${dir_meta:-unknown})"
+			return 1
+			;;
+	esac
+	env_meta="$(stat -c '%u:%g:%a' "${env_path}" 2>/dev/null || true)"
+	if [ "${env_meta}" != "0:0:600" ]; then
+		log_env_error "${env_path} must be owned by root:root (0:0) with mode 0600 (found ${env_meta:-unknown}); run: chown root:root ${env_path} && chmod 0600 ${env_path}"
+		return 1
+	fi
+	return 0
+}
+
+# check_maintenance_lock refuses to start the managed service while an offline
+# database restore holds ${NEW_AGENT_DATA_DIR}/.maintenance.lock.
+check_maintenance_lock() {
+	data_dir="${1:-${NEW_AGENT_DATA_DIR}}"
+	if [ -e "${data_dir}/.maintenance.lock" ]; then
+		log_env_error "database maintenance/restore lock active (${data_dir}/.maintenance.lock); refusing to start new-agent"
+		return 1
+	fi
+	return 0
+}
+
 start_pre() {
+	check_maintenance_lock "${NEW_AGENT_DATA_DIR}" || return 1
 	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_LOG_DIR}"
 	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_DATA_DIR}"
 	checkpath --directory --owner "${NEW_AGENT_USER}:${NEW_AGENT_GROUP}" --mode 0750 "${NEW_AGENT_WORKSPACE_DIR}"
-	if [ -f "${NEW_AGENT_ENV_FILE}" ]; then
-		env_mode="$(stat -c '%a' "${NEW_AGENT_ENV_FILE}" 2>/dev/null || true)"
-		if [ "${env_mode}" != "600" ]; then
-			eerror "${NEW_AGENT_ENV_FILE} must have mode 0600 (found ${env_mode:-unknown}); run: chmod 0600 ${NEW_AGENT_ENV_FILE}"
-			return 1
-		fi
+	if [ -e "${NEW_AGENT_ENV_FILE}" ] || [ -L "${NEW_AGENT_ENV_FILE}" ]; then
+		validate_env_file "${NEW_AGENT_ENV_FILE}" || return 1
 		set -a
 		# shellcheck disable=SC1090
 		. "${NEW_AGENT_ENV_FILE}"

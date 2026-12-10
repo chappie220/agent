@@ -55,9 +55,15 @@ jobs:
 
       - name: Validate deploy scripts, OpenRC initd, and CI harnesses
         run: |
-          for s in deploy/scripts/*.sh deploy/openrc/new-agent.initd; do
+          for s in deploy/scripts/*.sh deploy/tests/*.sh deploy/openrc/new-agent.initd; do
             sh -n "$s"
           done
+          if ! command -v sqlite3 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends sqlite3
+          fi
+          sh deploy/tests/test-deploy-security.sh
+          sudo sh deploy/tests/test-deploy-security.sh --openrc-root-only
           python3 - <<'PY'
           import ast
           import pathlib
@@ -74,10 +80,20 @@ jobs:
           ast.parse(e2e_path.read_text(encoding="utf-8"), filename=str(e2e_path))
           PY
           sh deploy/scripts/benchmark-pi5.sh --dry-run
-          sh deploy/scripts/install-alpine-arm64.sh --allow-non-arm64 --dry-run
-          sh deploy/scripts/upgrade-alpine-arm64.sh --allow-non-arm64 --dry-run
-          sh deploy/scripts/restore-alpine-arm64.sh --allow-non-arm64 --backup-dir /tmp/nonexistent-backup --dry-run
           sh deploy/scripts/uninstall-alpine-arm64.sh --dry-run
+          # Negative dry-run checks: install, upgrade, and restore MUST fail closed when binary/checksum/backup are absent.
+          if sh deploy/scripts/install-alpine-arm64.sh --allow-non-arm64 --dry-run; then
+            echo "error: install-alpine-arm64.sh --dry-run should fail when binary/SHA256SUMS are absent" >&2
+            exit 1
+          fi
+          if sh deploy/scripts/upgrade-alpine-arm64.sh --allow-non-arm64 --dry-run; then
+            echo "error: upgrade-alpine-arm64.sh --dry-run should fail when binary/SHA256SUMS are absent" >&2
+            exit 1
+          fi
+          if sh deploy/scripts/restore-alpine-arm64.sh --allow-non-arm64 --backup-dir /tmp/nonexistent-backup --dry-run; then
+            echo "error: restore-alpine-arm64.sh --dry-run should fail when backup is absent" >&2
+            exit 1
+          fi
 
       - name: Download web dist
         uses: actions/download-artifact@v4
@@ -138,6 +154,51 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/new-agent-linux-host ./cmd/new-agent
           chmod 0755 dist/new-agent-linux-arm64 dist/new-agent-linux-host
 
+      - name: Assemble & verify complete Linux ARM64 installation bundle
+        run: |
+          STAGE="dist/new-agent-ci-linux-arm64"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/deploy/scripts" "$STAGE/deploy/openrc" "$STAGE/deploy/systemd" "$STAGE/deploy/logrotate" "$STAGE/docs"
+
+          cp dist/new-agent-linux-arm64 "$STAGE/bin/new-agent-linux-arm64"
+          chmod 0755 "$STAGE/bin/new-agent-linux-arm64"
+          cp deploy/scripts/*.sh "$STAGE/deploy/scripts/"
+          chmod 0755 "$STAGE/deploy/scripts/"*.sh
+          cp deploy/openrc/* "$STAGE/deploy/openrc/"
+          cp deploy/systemd/* "$STAGE/deploy/systemd/"
+          cp deploy/logrotate/* "$STAGE/deploy/logrotate/"
+          cp README.md "$STAGE/README.md"
+          cp docs/deployment.md "$STAGE/docs/deployment.md"
+          cp docs/deployment-zh.md "$STAGE/docs/deployment-zh.md"
+
+          if grep -rnE '(sk-[A-Za-z0-9_-]{20,}|gho_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|replace-with-strong-pairing-code|replace-with-64-hex-char-secret)' "$STAGE/deploy" "$STAGE/docs" "$STAGE/README.md"; then
+            echo "error: secret or forbidden placeholder detected in CI ARM64 bundle" >&2
+            exit 1
+          fi
+
+          (
+            cd "$STAGE"
+            LC_ALL=C find . -type f ! -path './SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r rel; do
+              sha256sum "$rel"
+            done > SHA256SUMS
+          )
+          tar -C dist -czf dist/new-agent-ci-linux-arm64.tar.gz new-agent-ci-linux-arm64
+          (cd dist && sha256sum new-agent-linux-arm64 new-agent-ci-linux-arm64.tar.gz > SHA256SUMS)
+
+          # Verify extracted bundle passes exact complete SHA256SUMS coverage (zero omissions/extras) + install/upgrade --dry-run.
+          TMP_VERIFY="$(mktemp -d)"
+          tar -xzf dist/new-agent-ci-linux-arm64.tar.gz -C "$TMP_VERIFY"
+          (
+            cd "$TMP_VERIFY/new-agent-ci-linux-arm64"
+            LC_ALL=C find . -type f ! -path './SHA256SUMS' | sed 's|^\./||' | LC_ALL=C sort > "${TMP_VERIFY}/actual.files"
+            awk '{ if ($0 !~ /^[0-9a-fA-F]{64}  [^[:space:]]+$/) exit 2; f = substr($0, 67); if (f ~ /^\// || f ~ /(^|\/)\.\.(\/|$)/) exit 3; print f }' SHA256SUMS | LC_ALL=C sort > "${TMP_VERIFY}/manifest.files"
+            diff -u "${TMP_VERIFY}/actual.files" "${TMP_VERIFY}/manifest.files"
+            sha256sum -c SHA256SUMS
+            sh deploy/scripts/install-alpine-arm64.sh --allow-non-arm64 --dry-run
+            sh deploy/scripts/upgrade-alpine-arm64.sh --allow-non-arm64 --dry-run
+          )
+          rm -rf "$TMP_VERIFY"
+
       - name: Run real-process local-mock E2E harness (not live OpenAI/Telegram)
         run: |
           python3 deploy/scripts/ci-e2e-harness.py \
@@ -160,9 +221,12 @@ jobs:
           path: dist/ci-e2e
           retention-days: 7
 
-      - name: Upload Linux ARM64 binary
+      - name: Upload complete Linux ARM64 installation bundle and SHA256SUMS
         uses: actions/upload-artifact@v4
         with:
-          name: new-agent-linux-arm64
-          path: dist/new-agent-linux-arm64
+          name: new-agent-linux-arm64-bundle
+          path: |
+            dist/new-agent-linux-arm64
+            dist/new-agent-ci-linux-arm64.tar.gz
+            dist/SHA256SUMS
           retention-days: 7

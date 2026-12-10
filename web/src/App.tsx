@@ -366,18 +366,41 @@ export function App() {
     }
   };
 
+  const lockedSet = new Set(provider.locked_fields ?? []);
+  const isFieldLocked = (field: string) => lockedSet.has(field);
+  const fieldSourceLabel = (field: string) => {
+    const src = provider.field_sources?.[field];
+    if (!src) return '';
+    return src === 'env' ? 'locked by env' : `source: ${src}`;
+  };
+  const allProviderFieldsLocked =
+    isFieldLocked('name') &&
+    isFieldLocked('protocol') &&
+    isFieldLocked('base_url') &&
+    isFieldLocked('model') &&
+    isFieldLocked('reasoning_effort') &&
+    isFieldLocked('api_key');
+
   const handleSaveProvider = async (e: FormEvent) => {
     e.preventDefault();
     setProvSavedMsg('');
     setBannerError('');
+    if (allProviderFieldsLocked) {
+      setBannerError(
+        'All provider settings are locked by server environment variables. Update /etc/new-agent/new-agent.env and restart the service.',
+      );
+      return;
+    }
     try {
       const res = await updateProvider({
-        name: provName.trim() || undefined,
-        protocol: provProtocol || undefined,
-        base_url: provBaseUrl.trim(),
-        model: provModel.trim(),
-        reasoning_effort: provReasoningEffort || undefined,
-        api_key: provApiKey.trim() || undefined,
+        name: isFieldLocked('name') ? undefined : provName.trim() || undefined,
+        protocol: isFieldLocked('protocol') ? undefined : provProtocol || undefined,
+        base_url: isFieldLocked('base_url') ? provider.base_url : provBaseUrl.trim(),
+        model: isFieldLocked('model') ? provider.model : provModel.trim(),
+        reasoning_effort: isFieldLocked('reasoning_effort')
+          ? undefined
+          : provReasoningEffort || undefined,
+        api_key: isFieldLocked('api_key') ? undefined : provApiKey.trim() || undefined,
       });
       setProvider(res.provider);
       setProvName(res.provider.name);
@@ -503,8 +526,12 @@ export function App() {
         <form className="card" onSubmit={handlePairSubmit}>
           <h2>Pair with {appName}</h2>
           <p className="muted">
-            Enter the pairing code printed in the server log or configured via{' '}
-            <span className="mono">NEW_AGENT_PAIRING_CODE</span>.
+            Enter the pairing code configured in{' '}
+            <span className="mono">NEW_AGENT_PAIRING_CODE</span> (for example in{' '}
+            <span className="mono">/etc/new-agent/new-agent.env</span>) or read from the host{' '}
+            <span className="mono">pairing.code</span> (mode 0600) file inside{' '}
+            <span className="mono">NEW_AGENT_DATA_DIR</span>. Pairing codes are never printed to
+            startup logs.
           </p>
           {pairError && <div className="error-banner">{pairError}</div>}
           <div className="field">
@@ -850,26 +877,47 @@ export function App() {
                 isolation).
               </div>
             )}
+            {(provider.locked_fields?.length ?? 0) > 0 && (
+              <div className="notice-box">
+                <strong>Environment-locked fields:</strong>{' '}
+                <span className="mono">{provider.locked_fields?.join(', ')}</span>. Locked fields
+                are controlled by server environment variables and cannot be edited here; unset them
+                in <span className="mono">/etc/new-agent/new-agent.env</span> and restart to manage
+                them in Web UI.
+              </div>
+            )}
             <div className="row">
               <div className="field" style={{ flex: 1 }}>
-                <label htmlFor="prov-name">Provider Type</label>
+                <label htmlFor="prov-name">
+                  Provider Type{' '}
+                  {fieldSourceLabel('name') && (
+                    <span className="muted mono">({fieldSourceLabel('name')})</span>
+                  )}
+                </label>
                 <select
                   id="prov-name"
                   className="input"
                   value={provName || 'openai-compatible'}
                   onChange={(e) => setProvName(e.target.value)}
+                  disabled={isFieldLocked('name')}
                 >
                   <option value="openai">openai (OpenAI native defaults)</option>
                   <option value="openai-compatible">openai-compatible (generic proxy/local)</option>
                 </select>
               </div>
               <div className="field" style={{ flex: 1 }}>
-                <label htmlFor="prov-protocol">Wire Protocol</label>
+                <label htmlFor="prov-protocol">
+                  Wire Protocol{' '}
+                  {fieldSourceLabel('protocol') && (
+                    <span className="muted mono">({fieldSourceLabel('protocol')})</span>
+                  )}
+                </label>
                 <select
                   id="prov-protocol"
                   className="input"
                   value={provProtocol}
                   onChange={(e) => setProvProtocol(e.target.value)}
+                  disabled={isFieldLocked('protocol')}
                 >
                   <option value="auto">auto (Responses for OpenAI GPT-6 Luna)</option>
                   <option value="responses">responses (/v1/responses)</option>
@@ -878,35 +926,53 @@ export function App() {
               </div>
             </div>
             <div className="field">
-              <label htmlFor="prov-url">Base URL (changing origin never reuses prior origin key)</label>
+              <label htmlFor="prov-url">
+                Base URL (changing origin never reuses prior origin key){' '}
+                {fieldSourceLabel('base_url') && (
+                  <span className="muted mono">({fieldSourceLabel('base_url')})</span>
+                )}
+              </label>
               <input
                 id="prov-url"
                 className="input mono"
                 value={provBaseUrl}
                 onChange={(e) => setProvBaseUrl(e.target.value)}
                 placeholder="https://api.openai.com/v1"
+                disabled={isFieldLocked('base_url')}
                 required
               />
             </div>
             <div className="row">
               <div className="field" style={{ flex: 1 }}>
-                <label htmlFor="prov-model">Model</label>
+                <label htmlFor="prov-model">
+                  Model{' '}
+                  {fieldSourceLabel('model') && (
+                    <span className="muted mono">({fieldSourceLabel('model')})</span>
+                  )}
+                </label>
                 <input
                   id="prov-model"
                   className="input mono"
                   value={provModel}
                   onChange={(e) => setProvModel(e.target.value)}
                   placeholder="gpt-6-luna"
+                  disabled={isFieldLocked('model')}
                   required
                 />
               </div>
               <div className="field" style={{ flex: 1 }}>
-                <label htmlFor="prov-effort">Reasoning Effort (OpenAI only)</label>
+                <label htmlFor="prov-effort">
+                  Reasoning Effort (OpenAI only){' '}
+                  {fieldSourceLabel('reasoning_effort') && (
+                    <span className="muted mono">({fieldSourceLabel('reasoning_effort')})</span>
+                  )}
+                </label>
                 <select
                   id="prov-effort"
                   className="input"
                   value={provReasoningEffort}
                   onChange={(e) => setProvReasoningEffort(e.target.value)}
+                  disabled={isFieldLocked('reasoning_effort')}
                 >
                   <option value="">auto (default medium on Responses)</option>
                   <option value="none">none</option>
@@ -919,20 +985,34 @@ export function App() {
               </div>
             </div>
             <div className="field">
-              <label htmlFor="prov-key">API Key for Active Origin (leave blank to keep existing for this origin)</label>
+              <label htmlFor="prov-key">
+                API Key for Active Origin{' '}
+                {fieldSourceLabel('api_key') && (
+                  <span className="muted mono">({fieldSourceLabel('api_key')})</span>
+                )}
+              </label>
               <input
                 id="prov-key"
                 className="input mono"
                 type="password"
                 value={provApiKey}
                 onChange={(e) => setProvApiKey(e.target.value)}
-                placeholder="sk-..."
+                placeholder={
+                  isFieldLocked('api_key')
+                    ? 'Controlled by NEW_AGENT_API_KEY for this origin'
+                    : 'sk-... (leave blank to keep existing for this origin)'
+                }
+                disabled={isFieldLocked('api_key')}
               />
             </div>
             {provSavedMsg && <div className="muted">{provSavedMsg}</div>}
             <div className="row">
-              <button type="submit" className="btn btn-primary">
-                Save Provider
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={allProviderFieldsLocked}
+              >
+                {allProviderFieldsLocked ? 'Locked by Environment' : 'Save Provider'}
               </button>
               <button type="button" className="btn btn-danger" onClick={() => void handleLogout()}>
                 Log Out

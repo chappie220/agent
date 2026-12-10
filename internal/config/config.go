@@ -35,6 +35,8 @@ type Config struct {
 	EnvProtocolSet            bool
 	EnvReasoningEffortSet     bool
 	AllowSharedGlobalMemory   bool
+	ResponsesStateless        bool
+	ResponsesCompactThreshold int
 	ToolReviewMode            string
 	ReviewAPIKey              string
 	ReviewModel               string
@@ -145,6 +147,8 @@ func Load() Config {
 		EnvProtocolSet:            strings.TrimSpace(os.Getenv("NEW_AGENT_PROVIDER_PROTOCOL")) != "",
 		EnvReasoningEffortSet:     strings.TrimSpace(os.Getenv("NEW_AGENT_REASONING_EFFORT")) != "",
 		AllowSharedGlobalMemory:   envBool("NEW_AGENT_ALLOW_SHARED_GLOBAL_MEMORY", false),
+		ResponsesStateless:        envBool("NEW_AGENT_RESPONSES_STATELESS", false),
+		ResponsesCompactThreshold: envInt("NEW_AGENT_RESPONSES_COMPACT_THRESHOLD", 0),
 		ToolReviewMode:            envOr("NEW_AGENT_TOOL_REVIEW_MODE", "review"),
 		ReviewAPIKey:              reviewAPIKey,
 		ReviewModel:               envOr("NEW_AGENT_REVIEW_MODEL", "gpt-6-luna"),

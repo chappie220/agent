@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/local/new-agent/internal/config"
@@ -51,12 +52,28 @@ type Server struct {
 
 func NewServer(cfg config.Config, st *store.Store, rt *runtime.Runtime, webFS fs.FS) (*Server, error) {
 	ctx := context.Background()
-	pairingCode, err := ensureSettingSecret(ctx, st, "auth.pairing_code", cfg.PairingCode, 6)
+	if strings.TrimSpace(cfg.PairingCode) != "" {
+		if err := ValidateNonPlaceholderSecret("NEW_AGENT_PAIRING_CODE", cfg.PairingCode, 8); err != nil {
+			return nil, fmt.Errorf("init pairing code: %w", err)
+		}
+	}
+	if strings.TrimSpace(cfg.AuthSecret) != "" {
+		if err := ValidateNonPlaceholderSecret("NEW_AGENT_AUTH_SECRET", cfg.AuthSecret, 12); err != nil {
+			return nil, fmt.Errorf("init auth secret: %w", err)
+		}
+	}
+	pairingCode, err := ensureSettingSecret(ctx, st, "auth.pairing_code", cfg.PairingCode, 12)
 	if err != nil {
+		return nil, fmt.Errorf("init pairing code: %w", err)
+	}
+	if err := ValidateNonPlaceholderSecret("NEW_AGENT_PAIRING_CODE", pairingCode, 8); err != nil {
 		return nil, fmt.Errorf("init pairing code: %w", err)
 	}
 	authSecretHex, err := ensureSettingSecret(ctx, st, "auth.secret", cfg.AuthSecret, 32)
 	if err != nil {
+		return nil, fmt.Errorf("init auth secret: %w", err)
+	}
+	if err := ValidateNonPlaceholderSecret("NEW_AGENT_AUTH_SECRET", authSecretHex, 12); err != nil {
 		return nil, fmt.Errorf("init auth secret: %w", err)
 	}
 
@@ -243,10 +260,17 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	memories, err := s.store.ListMemories(ctx, store.MemoryFilter{Limit: 20})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	memScopes := store.AllowedMemoryScopesForSession(sessionID, s.cfg.AllowSharedGlobalMemory)
+	var memories []domain.Memory
+	if len(memScopes) > 0 {
+		memories, err = s.store.ListMemories(ctx, store.MemoryFilter{
+			Scopes: memScopes,
+			Limit:  20,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	skills, err := s.store.ListSkillSummaries(ctx, false)
 	if err != nil {
@@ -942,6 +966,157 @@ func relPathInsideRoot(absRoot, absTarget string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// ValidateNonPlaceholderSecret rejects known public template placeholders and
+// weak trivial secrets so misconfigured deployments fail closed at startup.
+func ValidateNonPlaceholderSecret(name, val string, minLen int) error {
+	s := strings.TrimSpace(val)
+	if len(s) < minLen {
+		return fmt.Errorf("%s is too short (minimum %d characters)", name, minLen)
+	}
+	lower := strings.ToLower(s)
+	blockedPrefixes := []string{
+		"replace-with",
+		"replace_with",
+		"your-",
+		"your_",
+		"example-",
+		"example_",
+		"placeholder",
+		"changeme",
+		"change-me",
+		"change_me",
+		"todo",
+		"insert-",
+	}
+	for _, pfx := range blockedPrefixes {
+		if strings.HasPrefix(lower, pfx) {
+			return fmt.Errorf("%s uses a forbidden placeholder value; generate a unique random secret", name)
+		}
+	}
+	blockedExact := map[string]struct{}{
+		"secret": {}, "password": {}, "default": {}, "admin": {}, "pairing": {},
+		"123456": {}, "12345678": {}, "00000000": {}, "aaaaaaaa": {},
+		"replace-with-strong-pairing-code": {}, "replace-with-64-hex-char-secret": {},
+	}
+	if _, bad := blockedExact[lower]; bad {
+		return fmt.Errorf("%s uses a forbidden placeholder or trivial secret value", name)
+	}
+	return nil
+}
+
+func rejectUnsafePairingTarget(codePath string) error {
+	info, err := os.Lstat(codePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lstat pairing.code: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write pairing.code: target is a symlink")
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to write pairing.code: target is not a regular file")
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		return fmt.Errorf("refusing to write pairing.code: target has multiple hardlinks (nlink=%d)", st.Nlink)
+	}
+	return nil
+}
+
+func validatePairingDataDir(dir string) error {
+	cleanDir := filepath.Clean(dir)
+	if info, err := os.Lstat(cleanDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write pairing.code: data directory %q is a symlink", cleanDir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("refusing to write pairing.code: data directory %q is not a directory", cleanDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lstat data directory for pairing.code: %w", err)
+	}
+	if err := os.MkdirAll(cleanDir, 0o750); err != nil {
+		return fmt.Errorf("create data directory for pairing.code: %w", err)
+	}
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		return fmt.Errorf("lstat data directory after create: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing to write pairing.code: data directory %q is not a real directory", cleanDir)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("refusing to write pairing.code: data directory %q is group- or world-writable (mode %04o)", cleanDir, info.Mode().Perm())
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("refusing to write pairing.code: data directory %q owner uid %d does not match process euid %d", cleanDir, st.Uid, os.Geteuid())
+	}
+	return nil
+}
+
+// WritePairingCodeFile atomically persists an auto-generated pairing code to <dataDir>/pairing.code
+// with strict 0600 permissions before writing any secret bytes, fsyncs, validates dataDir ownership/
+// permissions/non-symlink status, rejects symlink/hardlink targets, and replaces atomically via rename.
+func WritePairingCodeFile(dataDir, code string) (string, error) {
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
+		return "", fmt.Errorf("data directory is required to store pairing.code")
+	}
+	trimmedCode := strings.TrimSpace(code)
+	if trimmedCode == "" {
+		return "", fmt.Errorf("pairing code is required")
+	}
+	if err := validatePairingDataDir(dir); err != nil {
+		return "", err
+	}
+	codePath := filepath.Join(filepath.Clean(dir), "pairing.code")
+	if err := rejectUnsafePairingTarget(codePath); err != nil {
+		return "", err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".pairing.code.*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp pairing.code: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	// Enforce exact 0600 BEFORE writing any secret bytes (immune to permissive umask).
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod 0600 temp pairing.code: %w", err)
+	}
+	if st, err := tmp.Stat(); err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o600 {
+		_ = tmp.Close()
+		return "", fmt.Errorf("verify temp pairing.code mode 0600 failed")
+	}
+	if _, err := tmp.WriteString(trimmedCode + "\n"); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write pairing.code: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("sync pairing.code: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close pairing.code: %w", err)
+	}
+	if err := rejectUnsafePairingTarget(codePath); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, codePath); err != nil {
+		return "", fmt.Errorf("rename pairing.code: %w", err)
+	}
+	cleanup = false
+	return codePath, nil
 }
 
 func ensureSettingSecret(ctx context.Context, st *store.Store, key, override string, randBytes int) (string, error) {

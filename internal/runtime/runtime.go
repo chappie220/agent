@@ -82,7 +82,7 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		cfg:              cfg,
 		store:            st,
 		tools:            tr,
-		ctxBuilder:       contextbuilder.New(st, cfg.AppName),
+		ctxBuilder:       contextbuilder.NewWithMemoryPolicy(st, cfg.AppName, cfg.AllowSharedGlobalMemory),
 		mcpMgr:           mcpclient.NewManager(st, cfg.MaxMCPServers),
 		approvalSvc:      approvalSvc,
 		reviewMode:       reviewMode,
@@ -414,7 +414,19 @@ func (r *Runtime) ControlTask(ctx context.Context, taskID, action, instruction s
 	}
 
 	if (action == "steer" || action == "resume") && instruction != "" {
-		_, _ = r.store.AppendMessage(ctx, task.SessionID, task.ID, "user", "[User control: "+action+"] "+instruction, "", "", "")
+		ctrlMsg := "[User control: " + action + "] " + instruction
+		_, _ = r.store.AppendMessage(ctx, task.SessionID, task.ID, "user", ctrlMsg, "", "", "")
+		provState, ok, perr := r.store.GetTaskProviderState(ctx, task.ID)
+		if perr != nil {
+			return domain.Task{}, fmt.Errorf("load Responses continuation state: %w", perr)
+		}
+		if ok && len(provState.StateItems) > 0 {
+			provState.StateItems = append(provState.StateItems, provider.ResponsesUserMessageItem(ctrlMsg))
+			provState.PreviousResponseID = ""
+			if serr := r.store.SaveTaskProviderState(ctx, provState); serr != nil {
+				return domain.Task{}, fmt.Errorf("persist Responses steering continuation state: %w", serr)
+			}
+		}
 	}
 
 	if res.WokenParentID != "" {
@@ -463,22 +475,51 @@ func (r *Runtime) GetProviderConfig(ctx context.Context) (domain.ProviderConfig,
 	if err != nil {
 		return domain.ProviderConfig{}, err
 	}
-	if ok {
-		if !r.cfg.EnvProviderSet && strings.TrimSpace(stored.Name) != "" {
-			pc.Name = strings.TrimSpace(stored.Name)
-		}
-		if !r.cfg.EnvProtocolSet && strings.TrimSpace(stored.Protocol) != "" {
-			pc.Protocol = strings.TrimSpace(stored.Protocol)
-		}
-		if !r.cfg.EnvBaseURLSet && strings.TrimSpace(stored.BaseURL) != "" {
-			pc.BaseURL = strings.TrimSpace(stored.BaseURL)
-		}
-		if !r.cfg.EnvModelSet && strings.TrimSpace(stored.Model) != "" {
-			pc.Model = strings.TrimSpace(stored.Model)
-		}
-		if !r.cfg.EnvReasoningEffortSet && strings.TrimSpace(stored.ReasoningEffort) != "" {
-			pc.ReasoningEffort = strings.TrimSpace(stored.ReasoningEffort)
-		}
+
+	fieldSources := map[string]string{
+		"name":             "default",
+		"protocol":         "default",
+		"base_url":         "default",
+		"model":            "default",
+		"reasoning_effort": "default",
+		"api_key":          "none",
+	}
+	var lockedFields []string
+
+	if r.cfg.EnvProviderSet {
+		fieldSources["name"] = "env"
+		lockedFields = append(lockedFields, "name")
+	} else if ok && strings.TrimSpace(stored.Name) != "" {
+		pc.Name = strings.TrimSpace(stored.Name)
+		fieldSources["name"] = "store"
+	}
+	if r.cfg.EnvProtocolSet {
+		fieldSources["protocol"] = "env"
+		lockedFields = append(lockedFields, "protocol")
+	} else if ok && strings.TrimSpace(stored.Protocol) != "" {
+		pc.Protocol = strings.TrimSpace(stored.Protocol)
+		fieldSources["protocol"] = "store"
+	}
+	if r.cfg.EnvBaseURLSet {
+		fieldSources["base_url"] = "env"
+		lockedFields = append(lockedFields, "base_url")
+	} else if ok && strings.TrimSpace(stored.BaseURL) != "" {
+		pc.BaseURL = strings.TrimSpace(stored.BaseURL)
+		fieldSources["base_url"] = "store"
+	}
+	if r.cfg.EnvModelSet {
+		fieldSources["model"] = "env"
+		lockedFields = append(lockedFields, "model")
+	} else if ok && strings.TrimSpace(stored.Model) != "" {
+		pc.Model = strings.TrimSpace(stored.Model)
+		fieldSources["model"] = "store"
+	}
+	if r.cfg.EnvReasoningEffortSet {
+		fieldSources["reasoning_effort"] = "env"
+		lockedFields = append(lockedFields, "reasoning_effort")
+	} else if ok && strings.TrimSpace(stored.ReasoningEffort) != "" {
+		pc.ReasoningEffort = strings.TrimSpace(stored.ReasoningEffort)
+		fieldSources["reasoning_effort"] = "store"
 	}
 
 	canonicalBase, activeOrigin, err := provider.NormalizeOrigin(pc.BaseURL)
@@ -503,11 +544,13 @@ func (r *Runtime) GetProviderConfig(ctx context.Context) (domain.ProviderConfig,
 
 	// Credential resolution with strict origin isolation:
 	// - Env API key is strictly bound to envOrigin; it is NEVER sent to a different SQLite Base URL origin.
-	// - When activeOrigin == envOrigin and envAPIKey is set, env takes precedence over SQLite.
+	// - When activeOrigin == envOrigin and envAPIKey is set, env takes precedence over SQLite and locks api_key.
 	// - Otherwise, only the SQLite credential scoped to (provider, activeOrigin) is used.
 	if envAPIKey != "" && envOriginErr == nil && activeOrigin == envOrigin {
 		pc.APIKey = envAPIKey
 		pc.CredentialSource = "env"
+		fieldSources["api_key"] = "env"
+		lockedFields = append(lockedFields, "api_key")
 	} else {
 		if envAPIKey != "" && (envOriginErr != nil || activeOrigin != envOrigin) {
 			pc.EnvKeyConflict = true
@@ -517,20 +560,17 @@ func (r *Runtime) GetProviderConfig(ctx context.Context) (domain.ProviderConfig,
 		} else if found {
 			pc.APIKey = key
 			pc.CredentialSource = "store"
-		} else if ok && strings.TrimSpace(stored.APIKey) != "" && strings.TrimSpace(stored.BaseURL) != "" {
-			// Legacy backward-compatibility: honor pre-v7 stored.APIKey ONLY if its stored BaseURL
-			// resolves to the exact same active origin.
-			if _, storedOrigin, serr := provider.NormalizeOrigin(stored.BaseURL); serr == nil && storedOrigin == activeOrigin {
-				pc.APIKey = strings.TrimSpace(stored.APIKey)
-				pc.CredentialSource = "store"
-			}
+			fieldSources["api_key"] = "store"
 		}
 		if pc.CredentialSource == "" {
 			pc.CredentialSource = "none"
+			fieldSources["api_key"] = "none"
 		}
 	}
 
 	pc.HasKey = pc.APIKey != ""
+	pc.FieldSources = fieldSources
+	pc.LockedFields = lockedFields
 	return pc, nil
 }
 
@@ -554,6 +594,34 @@ func (r *Runtime) UpdateProviderConfig(ctx context.Context, in domain.ProviderCo
 			Model:           r.cfg.DefaultModel,
 			ReasoningEffort: r.cfg.DefaultReasoningEffort,
 		}
+	}
+
+	// Reject explicit edits to env-locked fields rather than silently ignoring them
+	// and returning a misleading success response.
+	var lockedViolations []string
+	if r.cfg.EnvProviderSet && strings.TrimSpace(in.Name) != "" && !strings.EqualFold(strings.TrimSpace(in.Name), cur.Name) {
+		lockedViolations = append(lockedViolations, "name (NEW_AGENT_PROVIDER)")
+	}
+	if r.cfg.EnvProtocolSet && strings.TrimSpace(in.Protocol) != "" && !strings.EqualFold(strings.TrimSpace(in.Protocol), cur.Protocol) {
+		lockedViolations = append(lockedViolations, "protocol (NEW_AGENT_PROVIDER_PROTOCOL)")
+	}
+	if r.cfg.EnvBaseURLSet && strings.TrimSpace(in.BaseURL) != "" {
+		inBase, _, berr := provider.NormalizeOrigin(in.BaseURL)
+		if berr != nil {
+			return domain.ProviderConfig{}, fmt.Errorf("%w: %v", store.ErrInvalidInput, berr)
+		}
+		if inBase != cur.BaseURL {
+			lockedViolations = append(lockedViolations, "base_url (NEW_AGENT_BASE_URL)")
+		}
+	}
+	if r.cfg.EnvModelSet && strings.TrimSpace(in.Model) != "" && strings.TrimSpace(in.Model) != cur.Model {
+		lockedViolations = append(lockedViolations, "model (NEW_AGENT_MODEL)")
+	}
+	if r.cfg.EnvReasoningEffortSet && strings.TrimSpace(in.ReasoningEffort) != "" && !strings.EqualFold(strings.TrimSpace(in.ReasoningEffort), cur.ReasoningEffort) {
+		lockedViolations = append(lockedViolations, "reasoning_effort (NEW_AGENT_REASONING_EFFORT)")
+	}
+	if len(lockedViolations) > 0 {
+		return domain.ProviderConfig{}, fmt.Errorf("%w: cannot modify environment-locked provider settings: %s", store.ErrInvalidTransition, strings.Join(lockedViolations, ", "))
 	}
 
 	next := domain.ProviderConfig{
@@ -584,6 +652,14 @@ func (r *Runtime) UpdateProviderConfig(ctx context.Context, in domain.ProviderCo
 		return domain.ProviderConfig{}, fmt.Errorf("%w: %v", store.ErrInvalidInput, err)
 	}
 	next.BaseURL = canonicalBase
+
+	// Check whether api_key is locked by environment for the target origin.
+	_, envOrigin, envOriginErr := provider.NormalizeOrigin(r.cfg.DefaultBaseURL)
+	if strings.TrimSpace(r.cfg.DefaultAPIKey) != "" && envOriginErr == nil && newOrigin == envOrigin {
+		if clearKey || strings.TrimSpace(in.APIKey) != "" {
+			return domain.ProviderConfig{}, fmt.Errorf("%w: cannot modify environment-locked provider setting: api_key (NEW_AGENT_API_KEY) for origin %s", store.ErrInvalidTransition, newOrigin)
+		}
+	}
 
 	caps, err := provider.ResolveCapabilities(next.Name, next.Protocol, next.BaseURL, next.Model, next.ReasoningEffort)
 	if err != nil {
@@ -713,6 +789,7 @@ func (r *Runtime) executeTask(taskID string) {
 	lastFailSig := ""
 	repeatFailCount := 0
 	startedAt := time.Now()
+	var pendingRespDelta []json.RawMessage
 
 	for {
 		if runCtx.Err() != nil {
@@ -756,13 +833,94 @@ func (r *Runtime) executeTask(taskID string) {
 			Tools:    r.tools.Definitions(),
 		}
 
+		isResponsesProto := pc.ResolvedProtocol == string(provider.ProtocolResponses)
+		var provState store.TaskProviderState
+		if isResponsesProto {
+			req.Stateless = r.cfg.ResponsesStateless
+			req.CompactThreshold = r.cfg.ResponsesCompactThreshold
+			loaded, ok, serr := r.store.GetTaskProviderState(runCtx, task.ID)
+			if serr != nil {
+				r.failRun(task.ID, run.ID, currentRev, "Corrupt or unreadable Responses continuation state", serr.Error(), usage)
+				return
+			}
+			if ok {
+				if len(loaded.StateItems) == 0 && strings.TrimSpace(loaded.PreviousResponseID) == "" {
+					r.failRun(task.ID, run.ID, currentRev, "Corrupt Responses continuation state", "persisted Responses continuation state is empty (neither state_items nor previous_response_id present)", usage)
+					return
+				}
+				provState = loaded
+			} else if usage.Steps > 0 {
+				r.failRun(task.ID, run.ID, currentRev, "Missing Responses continuation state", fmt.Sprintf("task has %d prior step(s) but persisted Responses continuation state is missing", usage.Steps), usage)
+				return
+			} else {
+				provState.StateItems = seedResponsesStateItems(msgs)
+			}
+			// Perform stateless compaction via /responses/compact when configured threshold is exceeded
+			// without mutating user-visible messages or exposing internal reasoning/compaction blobs.
+			if r.cfg.ResponsesCompactThreshold > 0 && len(provState.StateItems) > 2 &&
+				estimateRawItemsTokens(provState.StateItems) >= r.cfg.ResponsesCompactThreshold {
+				if compactor, ok := prov.(provider.Compactor); ok {
+					if compacted, cerr := compactor.Compact(runCtx, pc.Model, provider.ExtractSystemInstructions(msgs), provState.StateItems); cerr == nil && len(compacted) > 0 {
+						provState.StateItems = compacted
+						provState.PreviousResponseID = ""
+						pendingRespDelta = nil
+						provState.TaskID = task.ID
+						provState.RunID = run.ID
+						provState.Protocol = pc.ResolvedProtocol
+						provState.Stateless = req.Stateless
+						if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+							r.failRun(task.ID, run.ID, currentRev, "Failed to persist compacted Responses state", saveErr.Error(), usage)
+							return
+						}
+					}
+				}
+			}
+
+			if !req.Stateless && strings.TrimSpace(provState.PreviousResponseID) != "" && len(pendingRespDelta) > 0 {
+				req.PreviousResponseID = strings.TrimSpace(provState.PreviousResponseID)
+				req.ContinuationInput = pendingRespDelta
+			} else if len(provState.StateItems) > 0 {
+				req.ReplayInputItems = provState.StateItems
+			}
+		}
+
 		resp, err := callProviderWithRetry(runCtx, prov, req)
+		if err != nil && isResponsesProto && req.PreviousResponseID != "" && isPreviousResponseRecoveryError(err) {
+			// Automatic recovery fallback: server rejected or expired previous_response_id;
+			// replay exact persisted Responses output items (reasoning, compaction, function_call,
+			// function_call_output) statelessly without failing the task.
+			req.PreviousResponseID = ""
+			req.ContinuationInput = nil
+			req.ReplayInputItems = provState.StateItems
+			provState.PreviousResponseID = ""
+			resp, err = callProviderWithRetry(runCtx, prov, req)
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || runCtx.Err() != nil {
 				return
 			}
 			r.failRun(task.ID, run.ID, currentRev, "Model call failed", err.Error(), usage)
 			return
+		}
+
+		if isResponsesProto {
+			if len(resp.RawOutputItems) > 0 {
+				provState.StateItems = append(provState.StateItems, resp.RawOutputItems...)
+			}
+			provState.TaskID = task.ID
+			provState.RunID = run.ID
+			provState.Protocol = pc.ResolvedProtocol
+			provState.Stateless = req.Stateless
+			if !req.Stateless && strings.TrimSpace(resp.ResponseID) != "" {
+				provState.PreviousResponseID = strings.TrimSpace(resp.ResponseID)
+			} else {
+				provState.PreviousResponseID = ""
+			}
+			pendingRespDelta = nil
+			if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+				r.failRun(task.ID, run.ID, currentRev, "Failed to persist Responses continuation state", saveErr.Error(), usage)
+				return
+			}
 		}
 
 		usage.Steps++
@@ -825,6 +983,11 @@ func (r *Runtime) executeTask(taskID string) {
 					_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Tool failed: "+tc.Name, "failed", toolErr.Error(), "Adjust parameters or retry")
 					errPayload := fmt.Sprintf("ERROR executing %s: %s", tc.Name, toolErr.Error())
 					_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", errPayload, "", tc.ID, tc.Name)
+					if isResponsesProto {
+						fco := provider.ResponsesFunctionCallOutputItem(tc.ID, errPayload)
+						provState.StateItems = append(provState.StateItems, fco)
+						pendingRespDelta = append(pendingRespDelta, fco)
+					}
 
 					if repeatFailCount >= maxRepeatFailureCount {
 						reason := fmt.Sprintf("tool %s failed %d consecutive times with identical arguments: %s", tc.Name, repeatFailCount, toolErr.Error())
@@ -844,6 +1007,18 @@ func (r *Runtime) executeTask(taskID string) {
 
 				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Executed "+tc.Name, "completed", toolRes.Output, "Continue with tool observation")
 				_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", toolRes.Output, "", tc.ID, tc.Name)
+				if isResponsesProto {
+					fco := provider.ResponsesFunctionCallOutputItem(tc.ID, toolRes.Output)
+					provState.StateItems = append(provState.StateItems, fco)
+					pendingRespDelta = append(pendingRespDelta, fco)
+				}
+			}
+
+			if isResponsesProto && len(pendingRespDelta) > 0 {
+				if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+					r.failRun(task.ID, run.ID, currentRev, "Failed to persist Responses tool-output continuation state", saveErr.Error(), usage)
+					return
+				}
 			}
 
 			if len(spawnedSubtaskIDs) > 0 {
@@ -890,6 +1065,15 @@ func (r *Runtime) executeTask(taskID string) {
 				}
 				if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "user", evCheck.Feedback, "", "", ""); err != nil {
 					return
+				}
+				if isResponsesProto {
+					fbItem := provider.ResponsesUserMessageItem(evCheck.Feedback)
+					provState.StateItems = append(provState.StateItems, fbItem)
+					pendingRespDelta = append(pendingRespDelta, fbItem)
+					if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+						r.failRun(task.ID, run.ID, currentRev, "Failed to persist Responses feedback continuation state", saveErr.Error(), usage)
+						return
+					}
 				}
 				updated, uerr := r.store.UpdateTaskFromRun(runCtx, task.ID, run.ID, currentRev, domain.TaskRunning, evCheck.NextStep, "", usage, nil)
 				if uerr != nil {
@@ -976,23 +1160,49 @@ func (r *Runtime) evaluateExecutionCompletion(ctx context.Context, task domain.T
 			list := evByFP[rule.Fingerprint]
 			satisfied := false
 			lastFailure := ""
-			for i := len(list) - 1; i >= 0; i-- {
-				ev := list[i]
-				if ev.TaskID != task.ID || ev.CriterionFingerprint != rule.Fingerprint || domain.CriterionFingerprint(ev.CriterionText) != rule.Fingerprint {
-					continue
+			if rule.Kind == domain.RuleTestResult {
+				// For test_result rules, ONLY the latest recorded attempt is authoritative:
+				// a newer PENDING or FAIL attempt supersedes any earlier PASS and blocks completion.
+				if len(list) > 0 {
+					ev := list[len(list)-1]
+					if ev.EvidenceKind == store.EvidenceKindTestResultPending {
+						lastFailure = "latest test_result attempt is incomplete/pending (did not finalize); re-run tests and record a passing test_result"
+					} else if ev.EvidenceKind == store.EvidenceKindTestResultFailed {
+						lastFailure = "latest test_result attempt failed; re-run tests and record a passing test_result"
+					} else if ev.TaskID == task.ID && ev.CriterionFingerprint == rule.Fingerprint && domain.CriterionFingerprint(ev.CriterionText) == rule.Fingerprint {
+						art, ok := artByID[ev.ArtifactID]
+						if !ok || art.TaskID != task.ID || !art.Verified || art.Kind != "test_result" {
+							lastFailure = "latest test_result artifact is missing or unverified"
+						} else if art.Path == "" || art.SHA256 == "" || art.Path != ev.ArtifactPath || art.SHA256 != ev.ArtifactSHA256 {
+							lastFailure = "latest test_result artifact hash/path mismatch"
+						} else if verr := r.verifyRuleAgainstCurrentArtifact(task.ID, rule, art, ev); verr == nil {
+							satisfied = true
+						} else {
+							lastFailure = verr.Error()
+						}
+					} else {
+						lastFailure = "latest test_result evidence identity mismatch"
+					}
 				}
-				art, ok := artByID[ev.ArtifactID]
-				if !ok || art.TaskID != task.ID || !art.Verified || art.Kind == "command_log" {
-					continue
-				}
-				if art.Path == "" || art.SHA256 == "" || art.Path != ev.ArtifactPath || art.SHA256 != ev.ArtifactSHA256 {
-					continue
-				}
-				if verr := r.verifyRuleAgainstCurrentArtifact(task.ID, rule, art, ev); verr == nil {
-					satisfied = true
-					break
-				} else {
-					lastFailure = verr.Error()
+			} else {
+				for i := len(list) - 1; i >= 0; i-- {
+					ev := list[i]
+					if ev.TaskID != task.ID || ev.CriterionFingerprint != rule.Fingerprint || domain.CriterionFingerprint(ev.CriterionText) != rule.Fingerprint {
+						continue
+					}
+					art, ok := artByID[ev.ArtifactID]
+					if !ok || art.TaskID != task.ID || !art.Verified || art.Kind == "command_log" {
+						continue
+					}
+					if art.Path == "" || art.SHA256 == "" || art.Path != ev.ArtifactPath || art.SHA256 != ev.ArtifactSHA256 {
+						continue
+					}
+					if verr := r.verifyRuleAgainstCurrentArtifact(task.ID, rule, art, ev); verr == nil {
+						satisfied = true
+						break
+					} else {
+						lastFailure = verr.Error()
+					}
 				}
 			}
 			if !satisfied {
@@ -1017,7 +1227,7 @@ func (r *Runtime) evaluateExecutionCompletion(ctx context.Context, task domain.T
 			"Verification gate: execution task cannot complete until every immutable server-side acceptance rule is satisfied by current verified on-disk evidence.",
 			"Unsatisfied rules:",
 			strings.Join(unsatisfied, "\n"),
-			"Call verify_file on the exact required workspace-relative file with the exact criterion text in 'criterion'. Tool arguments are claims only and cannot redefine server rules. Command logs from exec_cmd are never completion evidence solely because exit status is 0. Unknown or unsupported rules never auto-pass; explain any blocker truthfully.",
+			"Call verify_file on the exact required workspace-relative file with the exact criterion text in 'criterion' for file rules, or exec_cmd with the exact required command and criterion text in 'criterion' for test_result rules. Tool arguments are claims only and cannot redefine server rules. Command logs from exec_cmd are never completion evidence solely because exit status is 0. Unknown or unsupported rules never auto-pass; explain any blocker truthfully.",
 		}, "\n")
 		return executionCompletionCheck{
 			Satisfied: false,
@@ -1094,8 +1304,8 @@ func (r *Runtime) allowedArtifactRoots() []string {
 // server-side acceptance rule directly against the current on-disk file path and bytes.
 func (r *Runtime) verifyRuleAgainstCurrentArtifact(taskID string, rule domain.AcceptanceRule, art domain.Artifact, ev domain.CompletionEvidence) error {
 	if rule.Kind == domain.RuleTestResult {
-		if ev.EvidenceKind != "test_result" || art.Kind != "test_result" {
-			return fmt.Errorf("test_result rule requires tightly bound test_result evidence")
+		if ev.EvidenceKind != store.EvidenceKindTestResult || art.Kind != "test_result" {
+			return fmt.Errorf("test_result rule requires tightly bound passing test_result evidence")
 		}
 		data, digest, err := r.readConfinedArtifactBytes(art.Path, 2<<20)
 		if err != nil {
@@ -1113,6 +1323,19 @@ func (r *Runtime) verifyRuleAgainstCurrentArtifact(taskID string, rule domain.Ac
 		}
 		if strings.TrimSpace(tr.Target) != rule.ExpectedValue {
 			return fmt.Errorf("test_result target mismatch: expected %q, got %q", rule.ExpectedValue, tr.Target)
+		}
+		if strings.TrimSpace(tr.WorkspaceFingerprint) == "" {
+			return fmt.Errorf("test_result missing workspace/input fingerprint")
+		}
+		if len(tr.InputPaths) > 0 {
+			return fmt.Errorf("test_result evidence must bind whole-workspace fingerprint; narrowed input_paths are not allowed")
+		}
+		curFP, fperr := store.ComputeWorkspaceFingerprint(r.cfg.WorkspaceDir, nil)
+		if fperr != nil {
+			return fmt.Errorf("stale: unable to compute workspace/input fingerprint: %v", fperr)
+		}
+		if curFP != tr.WorkspaceFingerprint {
+			return fmt.Errorf("stale: workspace/input files changed after test_result pass; re-run tests")
 		}
 		return nil
 	}
@@ -1311,4 +1534,68 @@ func summarizeToolCalls(calls []provider.ToolCall) string {
 		names = append(names, c.Name)
 	}
 	return strings.Join(names, ", ")
+}
+
+func seedResponsesStateItems(msgs []provider.ChatMessage) []json.RawMessage {
+	items := make([]json.RawMessage, 0, len(msgs))
+	for _, m := range msgs {
+		switch strings.ToLower(strings.TrimSpace(m.Role)) {
+		case "system":
+			continue
+		case "user":
+			items = append(items, provider.ResponsesUserMessageItem(m.Content))
+		case "assistant":
+			if m.Content != "" {
+				raw, _ := json.Marshal(map[string]any{
+					"type": "message",
+					"role": "assistant",
+					"content": []map[string]any{
+						{"type": "output_text", "text": m.Content},
+					},
+				})
+				items = append(items, raw)
+			}
+			for _, tc := range m.ToolCalls {
+				args := tc.Arguments
+				if strings.TrimSpace(args) == "" {
+					args = "{}"
+				}
+				raw, _ := json.Marshal(map[string]any{
+					"type":      "function_call",
+					"call_id":   tc.ID,
+					"name":      tc.Name,
+					"arguments": args,
+				})
+				items = append(items, raw)
+			}
+		case "tool":
+			if strings.TrimSpace(m.ToolCallID) != "" {
+				items = append(items, provider.ResponsesFunctionCallOutputItem(m.ToolCallID, m.Content))
+			}
+		}
+	}
+	return items
+}
+
+func estimateRawItemsTokens(items []json.RawMessage) int {
+	totalChars := 0
+	for _, item := range items {
+		totalChars += len(item)
+	}
+	return totalChars / 4
+}
+
+func isPreviousResponseRecoveryError(err error) bool {
+	var pe *provider.ProviderError
+	if !errors.As(err, &pe) {
+		return false
+	}
+	if pe.StatusCode != 400 && pe.StatusCode != 404 {
+		return false
+	}
+	msg := strings.ToLower(pe.Message)
+	return strings.Contains(msg, "previous_response") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "expired") ||
+		strings.Contains(msg, "unknown response")
 }

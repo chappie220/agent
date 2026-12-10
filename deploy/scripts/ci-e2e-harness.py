@@ -41,10 +41,76 @@ class DeterministicMockHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 
+    def _send_responses_sse(self, resp_obj, delta_text=""):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if delta_text:
+            self.wfile.write(f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'delta': delta_text})}\n\n".encode("utf-8"))
+            self.wfile.flush()
+        self.wfile.write(f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': resp_obj})}\n\n".encode("utf-8"))
+        self.wfile.flush()
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
         body = json.loads(raw.decode("utf-8"))
+
+        if self.path == "/v1/responses":
+            prev_id = body.get("previous_response_id") or ""
+            if not prev_id:
+                self._send_responses_sse({
+                    "id": "resp_e2e_1",
+                    "status": "completed",
+                    "output": [
+                        {"id": "rs_e2e_1", "type": "reasoning", "encrypted_content": "INTERNAL_E2E_REASONING_HIDDEN"},
+                        {
+                            "id": "fc_e2e_1",
+                            "type": "function_call",
+                            "call_id": "call_resp_write",
+                            "name": "file_write",
+                            "arguments": json.dumps({"path": "resp_out.txt", "content": "RESPONSES_OK\n"}),
+                        },
+                    ],
+                    "usage": {"input_tokens": 25, "output_tokens": 12, "total_tokens": 37},
+                })
+            elif prev_id == "resp_e2e_1":
+                self._send_responses_sse({
+                    "id": "resp_e2e_2",
+                    "status": "completed",
+                    "output": [
+                        {"id": "rs_e2e_2", "type": "reasoning", "encrypted_content": "INTERNAL_E2E_REASONING_HIDDEN_2"},
+                        {
+                            "id": "fc_e2e_2",
+                            "type": "function_call",
+                            "call_id": "call_resp_verify",
+                            "name": "verify_file",
+                            "arguments": json.dumps({
+                                "path": "resp_out.txt",
+                                "contains": "RESPONSES_OK",
+                                "criterion": "resp_out.txt contains RESPONSES_OK",
+                            }),
+                        },
+                    ],
+                    "usage": {"input_tokens": 30, "output_tokens": 14, "total_tokens": 44},
+                })
+            else:
+                self._send_responses_sse({
+                    "id": "resp_e2e_3",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "msg_e2e_3",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Responses API multi-turn verified."}],
+                        }
+                    ],
+                    "usage": {"input_tokens": 32, "output_tokens": 8, "total_tokens": 40},
+                }, delta_text="Responses API multi-turn verified.")
+            return
+
         msgs = body.get("messages") or []
         sys_prompt = msgs[0].get("content", "") if msgs else ""
         user_texts = [m.get("content", "") for m in msgs if m.get("role") == "user"]
@@ -191,7 +257,7 @@ def wait_terminal(base_url, token, task_id, timeout=20.0):
     raise RuntimeError(f"task {task_id} did not reach terminal state within {timeout}s")
 
 
-def start_app(binary, app_port, mock_port, data_dir, ws_dir, pair_code, log_path):
+def start_app(binary, app_port, mock_port, data_dir, ws_dir, pair_code, log_path, extra_env=None):
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(data_dir),
@@ -205,6 +271,8 @@ def start_app(binary, app_port, mock_port, data_dir, ws_dir, pair_code, log_path
         "NEW_AGENT_MAX_HEAVY_TOOLS": "1",
         "NEW_AGENT_TOOL_REVIEW_MODE": "full_access",
     }
+    if extra_env:
+        env.update(extra_env)
     log_f = open(log_path, "ab")
     proc = subprocess.Popen([binary], env=env, stdout=log_f, stderr=subprocess.STDOUT)
     return proc, log_f
@@ -251,7 +319,14 @@ def main():
             token = json.loads(raw_pair)["token"]
             log_text = raw_log.read_text(encoding="utf-8", errors="replace")
             assert pair_code not in log_text, "pairing code leaked into startup logs!"
-            results["checks"]["auth_and_log_hygiene"] = "passed"
+            # Verify env-locked provider fields expose locked_fields and reject edits with 409.
+            code_prov, raw_prov = http_req(base_url, "GET", "/api/settings/provider", token=token)
+            assert code_prov == 200, f"GET provider failed: {code_prov} {raw_prov}"
+            prov_obj = json.loads(raw_prov)["provider"]
+            assert "base_url" in (prov_obj.get("locked_fields") or []) and "model" in (prov_obj.get("locked_fields") or []), f"expected env-locked fields: {prov_obj}"
+            code_lock, _ = http_req(base_url, "PUT", "/api/settings/provider", {"base_url": prov_obj["base_url"], "model": "other-model"}, token=token)
+            assert code_lock == 409, f"expected 409 on env-locked model update, got {code_lock}"
+            results["checks"]["auth_log_hygiene_and_env_locks"] = "passed"
 
             # 2a. Negative file verification: notes.txt cannot satisfy "report.txt contains PASS".
             code, raw = http_req(base_url, "POST", "/api/tasks", {
@@ -356,6 +431,48 @@ def main():
             can_det = wait_terminal(base_url, token, can_id, timeout=10.0)
             assert can_det["task"]["status"] == "cancelled", f"expected cancelled, got {can_det['task']}"
             results["checks"]["task_cancellation"] = "passed"
+
+            # 7. Multi-turn Responses API real-process check (previous_response_id chaining + no reasoning leak).
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+            log_f.close()
+            proc = None
+            log_f = None
+
+            resp_data = pathlib.Path(tmp) / "resp-data"
+            resp_ws = pathlib.Path(tmp) / "resp-ws"
+            resp_data.mkdir()
+            resp_ws.mkdir()
+            proc, log_f = start_app(
+                args.binary,
+                args.app_port,
+                args.mock_port,
+                resp_data,
+                resp_ws,
+                pair_code,
+                raw_log,
+                extra_env={
+                    "NEW_AGENT_PROVIDER": "openai",
+                    "NEW_AGENT_PROVIDER_PROTOCOL": "responses",
+                    "NEW_AGENT_MODEL": "gpt-6-luna",
+                },
+            )
+            wait_health(base_url)
+            _, raw_pair_r = http_req(base_url, "POST", "/api/auth/pair", {"pairing_code": pair_code})
+            token_r = json.loads(raw_pair_r)["token"]
+            code_rt, raw_rt = http_req(base_url, "POST", "/api/tasks", {
+                "session_id": "ci-responses",
+                "mode": "execution",
+                "goal": "Write and verify resp_out.txt via Responses API",
+                "acceptance_criteria": "resp_out.txt contains RESPONSES_OK",
+            }, token=token_r)
+            assert code_rt == 201, f"create responses task: {code_rt} {raw_rt}"
+            rt_det = wait_terminal(base_url, token_r, json.loads(raw_rt)["task"]["id"])
+            assert rt_det["task"]["status"] == "completed", f"responses multi-turn task failed: {rt_det['task']}"
+            _, snap_r = http_req(base_url, "GET", "/api/snapshot?session_id=ci-responses", token=token_r)
+            assert "INTERNAL_E2E_REASONING_HIDDEN" not in snap_r, "internal reasoning leaked into snapshot!"
+            assert "Responses API multi-turn verified." in snap_r, f"missing final Responses reply: {snap_r}"
+            results["checks"]["responses_api_multi_turn_chaining"] = "passed"
 
             # Sanitize logs before writing artifact.
             final_logs = raw_log.read_text(encoding="utf-8", errors="replace")

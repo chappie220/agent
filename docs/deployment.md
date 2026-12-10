@@ -8,7 +8,7 @@ GitHub Actions (`.github/workflows/ci.yml`) builds a static `CGO_ENABLED=0` Linu
 
 Recommended filesystem layout:
 - Binary: `/usr/local/bin/new-agent` (`0755`)
-- Environment secrets: `/etc/new-agent/new-agent.env` (`0600`, owned by `newagent:newagent`)
+- Environment secrets: `/etc/new-agent/new-agent.env` (regular non-symlink file, mode `0600`, owned by `root:root`; OpenRC `start_pre()` validates root ownership, non-symlink file/parent, and `0600` before sourcing as root and dropping privileges to `newagent:newagent`)
 - Persistent data: `/var/lib/new-agent/data/` (`agent.db`, `agent.db-wal`, `agent.db-shm`, `artifacts/`, `skills/`)
 - Agent workspace: `/var/lib/new-agent/workspace/`
 - Logs (OpenRC): `/var/log/new-agent/new-agent.log` (systemd uses journald)

@@ -6,9 +6,10 @@ import (
 )
 
 type migration struct {
-	version int
-	name    string
-	sql     string
+	version  int
+	name     string
+	sql      string
+	postHook func(*sql.Tx) error
 }
 
 var migrations = []migration{
@@ -312,6 +313,40 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_task_acceptance_rules_task_fp
 CREATE INDEX IF NOT EXISTS idx_task_acceptance_rules_task
 	ON task_acceptance_rules(task_id, rule_index);
 `,
+		postHook: migrateLegacyProviderCredentialsTx,
+	},
+	{
+		version: 8,
+		name:    "provider_state_and_legacy_credential_migration",
+		sql: `
+CREATE TABLE IF NOT EXISTS task_provider_state (
+	task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+	run_id TEXT NOT NULL DEFAULT '',
+	protocol TEXT NOT NULL DEFAULT '',
+	previous_response_id TEXT NOT NULL DEFAULT '',
+	stateless INTEGER NOT NULL DEFAULT 0,
+	state_items_json TEXT NOT NULL DEFAULT '[]',
+	updated_at TEXT NOT NULL
+);
+`,
+		postHook: migrateLegacyProviderCredentialsTx,
+	},
+	{
+		version: 9,
+		name:    "quarantine_ambiguous_legacy_memory_scopes",
+		sql: `
+-- Because pre-v9 memories lacked an owner session_id column and legacy ACLs allowed both
+-- "session:<sid>" and raw "<sid>", ownership of legacy non-global scopes (e.g. "session:alpha"
+-- vs session literally named "session:alpha") cannot be inferred reliably from schema.
+-- Fail closed by quarantining all legacy non-global, non-v2 rows under "quarantine:legacy:"
+-- so data is preserved for explicit owner review and can never be injected into a wrong session.
+UPDATE memories
+SET scope = 'quarantine:legacy:' || TRIM(scope)
+WHERE TRIM(scope) != ''
+  AND TRIM(scope) != 'global'
+  AND TRIM(scope) NOT LIKE 'sess:v2:%'
+  AND TRIM(scope) NOT LIKE 'quarantine:legacy:%';
+`,
 	},
 }
 
@@ -341,6 +376,12 @@ func applyMigrations(db *sql.DB) error {
 		if _, err := tx.Exec(m.sql); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
+		}
+		if m.postHook != nil {
+			if err := m.postHook(tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("post-hook migration %d (%s): %w", m.version, m.name, err)
+			}
 		}
 		if _, err := tx.Exec(
 			`INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, datetime('now'))`,

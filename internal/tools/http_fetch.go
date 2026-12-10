@@ -23,32 +23,32 @@ const (
 )
 
 var httpFetchBlockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),         // Unspecified / current network
-	netip.MustParsePrefix("10.0.0.0/8"),        // RFC 1918 private
-	netip.MustParsePrefix("100.64.0.0/10"),     // CGNAT (RFC 6598)
-	netip.MustParsePrefix("127.0.0.0/8"),       // Loopback
-	netip.MustParsePrefix("169.254.0.0/16"),    // Link-local & cloud metadata
-	netip.MustParsePrefix("172.16.0.0/12"),     // RFC 1918 private
-	netip.MustParsePrefix("192.0.0.0/24"),      // IETF protocol assignments
-	netip.MustParsePrefix("192.0.2.0/24"),      // TEST-NET-1
-	netip.MustParsePrefix("192.88.99.0/24"),    // 6to4 relay anycast
-	netip.MustParsePrefix("192.168.0.0/16"),    // RFC 1918 private
-	netip.MustParsePrefix("198.18.0.0/15"),     // Benchmarking
-	netip.MustParsePrefix("198.51.100.0/24"),   // TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),    // TEST-NET-3
-	netip.MustParsePrefix("224.0.0.0/4"),       // Multicast
-	netip.MustParsePrefix("240.0.0.0/4"),       // Reserved
+	netip.MustParsePrefix("0.0.0.0/8"),       // Unspecified / current network
+	netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918 private
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC 6598)
+	netip.MustParsePrefix("127.0.0.0/8"),     // Loopback
+	netip.MustParsePrefix("169.254.0.0/16"),  // Link-local & cloud metadata
+	netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918 private
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // 6to4 relay anycast
+	netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918 private
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // Multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
 	netip.MustParsePrefix("255.255.255.255/32"),
-	netip.MustParsePrefix("::/128"),          // Unspecified
-	netip.MustParsePrefix("::1/128"),         // Loopback
-	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
-	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
-	netip.MustParsePrefix("100::/64"),        // Discard-only
-	netip.MustParsePrefix("2001::/32"),       // Teredo
-	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
-	netip.MustParsePrefix("fc00::/7"),        // Unique local
-	netip.MustParsePrefix("fe80::/10"),       // Link-local
-	netip.MustParsePrefix("ff00::/8"),        // Multicast
+	netip.MustParsePrefix("::/128"),         // Unspecified
+	netip.MustParsePrefix("::1/128"),        // Loopback
+	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use
+	netip.MustParsePrefix("100::/64"),       // Discard-only
+	netip.MustParsePrefix("2001::/32"),      // Teredo
+	netip.MustParsePrefix("2001:db8::/32"),  // Documentation
+	netip.MustParsePrefix("fc00::/7"),       // Unique local
+	netip.MustParsePrefix("fe80::/10"),      // Link-local
+	netip.MustParsePrefix("ff00::/8"),       // Multicast
 }
 
 type httpFetchTool struct {
