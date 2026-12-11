@@ -53,14 +53,14 @@ def run_case(binary, case):
             if role == "parent":
                 if turn == 1:
                     tool("spawn_subtask", goal="retry-child", max_steps=4)
-                    if case != "stale":
+                    if case not in {"stale", "restart"}:
                         tool("spawn_subtask", goal="peer-child", max_steps=5)
                 else:
                     summaries = [m["content"] for m in messages if m.get("role") == "user"
                                  and m["content"].startswith("[Subtask results]\n")]
                     summary = summaries[-1] if summaries else ""
                     final_inputs.append(summary)
-                    if case == "stale" and turn == 2:
+                    if case in {"stale", "restart"} and turn == 2:
                         old_sent.set()
                         release_old.wait(15)
                     status = "completed" if "status=completed" in summary else "failed"
@@ -150,7 +150,7 @@ def run_case(binary, case):
 
             child = eventually(lambda: next((task for task in detail(root)["subtasks"]
                                  if task["goal"] == "retry-child" and task["status"] == "failed"), None))["id"]
-            assert (old_sent if case == "stale" else peer_sent).wait(10), case
+            assert (old_sent if case in {"stale", "restart"} else peer_sent).wait(10), case
             endpoint = f"/api/tasks/{child}/control"
             if case == "duplicate":
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -177,6 +177,20 @@ def run_case(binary, case):
                         lambda i: req("POST", endpoint, {"action": "resume"}, auth=devices[i % 3]), range(20)
                     ))
                 reply_fences = [(r["task"]["revision"], r["task"].get("active_run_id")) for r in replies]
+
+            if case == "restart":
+                parent_waiting = detail(root)["task"]
+                assert parent_waiting["status"] == "waiting" and child in parent_waiting["wakeup"]["ref_id"]
+                req("POST", f"/api/tasks/{root}/control", {"action": "steer", "instruction": "Prefer current evidence"})
+                assert detail(root)["task"]["status"] == "waiting"
+                proc.terminate()
+                proc.wait(timeout=8)
+                log.close()
+                release_old.set()
+                proc, log = helpers["start_app"](binary, port, server.server_port, dbdir, ws, pair,
+                                                  directory / "agent.log", {"NEW_AGENT_MAX_TURNS": "4"})
+                helpers["wait_health"](base)
+                assert detail(root)["task"]["status"] == "waiting"
 
             release_retry.set()
             child_final = helpers["wait_terminal"](base, token, child)
@@ -227,18 +241,23 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True)
     parser.add_argument("--output", required=True, type=pathlib.Path)
+    parser.add_argument("--case", choices=("nested", "stale", "duplicate", "restart"), action="append")
     args = parser.parse_args()
     results = [run_case(str(pathlib.Path(args.binary).absolute()), case)
-               for case in ("nested", "stale", "duplicate")]
+               for case in (args.case or ("nested", "stale", "duplicate", "restart"))]
     args.output.write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))
-    nested, stale, duplicate = results
-    assert nested["reservation_at_retry"][0] == 1 and nested["child_charges"][0] == 2
-    assert nested["grandchild_charges"][0] == 2 and nested["child_status"] == "failed"
-    assert stale["parent_answer"] == "summary:completed" and "verified child" in stale["latest_parent_summary"]
-    assert duplicate["replies_kept_fence"] and duplicate["requests"]["retry-child"] == 3
-    assert duplicate["child_runs"] == 2 and duplicate["child_snapshot_steps"] == 2 and duplicate["child_snapshot_cost"] == 0.06
-    assert all(r["unfinished_child_runs"] == 0 and r["root_reserved_steps"] == 0 for r in results)
+    for result in results:
+        case = result["case"]
+        if case == "nested":
+            assert result["reservation_at_retry"][0] == 1 and result["child_charges"][0] == 2
+            assert result["grandchild_charges"][0] == 2 and result["child_status"] == "failed"
+        elif case in {"stale", "restart"}:
+            assert result["parent_answer"] == "summary:completed" and "verified child" in result["latest_parent_summary"]
+        elif case == "duplicate":
+            assert result["replies_kept_fence"] and result["requests"]["retry-child"] == 3
+            assert result["child_runs"] == 2 and result["child_snapshot_steps"] == 2 and result["child_snapshot_cost"] == 0.06
+        assert result["unfinished_child_runs"] == 0 and result["root_reserved_steps"] == 0
 
 
 if __name__ == "__main__":

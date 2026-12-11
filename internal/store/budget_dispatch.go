@@ -21,6 +21,7 @@ type childBudgetCapacity struct {
 	parentKey   string
 	available   budgetAmount
 	rootCeiling budgetAmount
+	possible    budgetAmount
 }
 
 func normalizeChildBudget(b domain.TaskBudget) domain.TaskBudget {
@@ -54,6 +55,7 @@ func childBudgetCapacityTx(ctx context.Context, tx *sql.Tx, parent domain.Task, 
 		available:   budgetAmount{ledger.AvailableSteps, ledger.AvailableToolCalls, ledger.AvailableTokens, ledger.AvailableCostUSD},
 		rootCeiling: budgetAmount{ledger.MaxSteps, ledger.MaxToolCalls, ledger.MaxTokens, ledger.MaxCostUSD},
 	}
+	c.possible = c.rootCeiling.remaining(budgetAmount{ledger.UsedSteps, ledger.UsedToolCalls, ledger.UsedTokens, ledger.UsedCostUSD})
 	if parent.ID == root.ID {
 		return c, nil
 	}
@@ -105,6 +107,9 @@ func restoreChildReservationTx(ctx context.Context, tx *sql.Tx, child *domain.Ta
 		return err
 	}
 	if !fits {
+		if capacity.rootID != "" && !capacity.canFundAfterRelease() {
+			return fmt.Errorf("%w: shared budget exhausted after preserving parent completion capacity", ErrInvalidTransition)
+		}
 		child.Status = domain.TaskWaiting
 		child.NextStep = "Waiting for shared task budget"
 		child.Wakeup = &domain.WakeupCondition{Kind: budgetWakeupKind}
@@ -215,6 +220,11 @@ func budgetBatchShare(c childBudgetCapacity, count int) budgetAmount {
 	}
 }
 
+func (c childBudgetCapacity) canFundAfterRelease() bool {
+	c.available = c.possible
+	return budgetBatchShare(c, 1).runnable()
+}
+
 func isBudgetWaiter(task domain.Task) bool {
 	return task.Status == domain.TaskWaiting && task.Wakeup != nil && task.Wakeup.Kind == budgetWakeupKind
 }
@@ -296,7 +306,7 @@ func (s *Store) dispatchChildBatchTx(ctx context.Context, tx *sql.Tx, parent dom
 	for _, child := range children {
 		if isBudgetWaiter(child) {
 			waiters = append(waiters, child)
-		} else if !isTerminalTaskStatus(child.Status) {
+		} else if !isTerminalTaskStatus(child.Status) && child.Status != domain.TaskReconcilePending {
 			otherChildren++
 		}
 	}
@@ -313,7 +323,7 @@ func (s *Store) dispatchChildBatchTx(ctx context.Context, tx *sql.Tx, parent dom
 		if err != nil && !exhausted {
 			return nil, nil, err
 		}
-		if !fits && !exhausted && otherChildren != 0 {
+		if !fits && !exhausted && otherChildren != 0 && capacity.canFundAfterRelease() {
 			continue
 		}
 

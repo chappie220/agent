@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -24,19 +25,21 @@ func TestTreeRetryFencesStaleParentAndDuplicateResume(t *testing.T) {
 		for _, scenario := range []struct {
 			name, staleTool string
 			childFirst      bool
+			priorEffect     bool
 		}{
-			{"child_before_old_text", "", true},
-			{"old_write_before_child", "file_write", false},
-			{"child_before_old_spawn", "spawn_subtask", true},
+			{"child_before_old_text", "", true, false},
+			{"old_write_before_child", "file_write", false, false},
+			{"child_before_old_spawn", "spawn_subtask", true, false},
+			{"reuse_confirmed_effect", "", true, true},
 		} {
 			t.Run(protocol+"/"+scenario.name, func(t *testing.T) {
-				testTreeRetry(t, protocol, scenario.staleTool, scenario.childFirst)
+				testTreeRetry(t, protocol, scenario.staleTool, scenario.childFirst, scenario.priorEffect)
 			})
 		}
 	}
 }
 
-func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
+func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst, priorEffect bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -49,6 +52,13 @@ func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
 	defer releaseChild()
 	var parentCalls, childCalls atomic.Int32
 	var latest, oldRequest atomic.Value
+	var continuedSummary atomic.Value
+	const writeArgs = `{"path":"confirmed.txt","content":"original verified write"}`
+	oldTurn, expectedParentSteps := int32(2), int32(3)
+	if priorEffect {
+		oldTurn, expectedParentSteps = 3, 5
+	}
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var wire map[string]any
 		if err := json.NewDecoder(req.Body).Decode(&wire); err != nil {
@@ -75,10 +85,17 @@ func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
 			}
 			return
 		}
-		switch parentCalls.Add(1) {
-		case 1:
+		turn := parentCalls.Add(1)
+		switch {
+		case turn == 1:
 			write("parent-spawn", "", "spawn_subtask", `{"goal":"Verify the result"}`)
-		case 2:
+		case priorEffect && (turn == 2 || turn == 4):
+			if turn == 4 {
+				latest.Store(string(raw))
+				continuedSummary.Store(lastResultStatus(wire))
+			}
+			write(fmt.Sprintf("confirmed-write-%d", turn), "", "file_write", writeArgs)
+		case turn == oldTurn:
 			oldRequest.Store(string(raw))
 			close(oldStarted)
 			select {
@@ -91,8 +108,18 @@ func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
 			}
 			write("parent-stale", "summary:"+lastResultStatus(wire), staleTool, args[staleTool])
 		default:
-			latest.Store(string(raw))
-			write("parent-current", "summary:"+lastResultStatus(wire), "", "")
+			status := lastResultStatus(wire)
+			if priorEffect && protocol == "responses" {
+				if wire["previous_response_id"] != "confirmed-write-4" ||
+					!strings.Contains(string(raw), "This operation already ran") {
+					t.Errorf("unexpected Responses continuation after reusing receipt: %s", raw)
+				} else if saved, ok := continuedSummary.Load().(string); ok {
+					status = saved
+				}
+			} else {
+				latest.Store(string(raw))
+			}
+			write("parent-current", "summary:"+status, "", "")
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -121,6 +148,15 @@ func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
 		}
 	}
 	wait(oldStarted, "initial failure summary request")
+	if priorEffect {
+		path := filepath.Join(workspace, "confirmed.txt")
+		if data, err := os.ReadFile(path); err != nil || string(data) != "original verified write" {
+			t.Fatalf("first side effect was missing: %q err=%v", data, err)
+		}
+		if err := os.WriteFile(path, []byte("newer external edit"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if !strings.Contains(oldRequest.Load().(string), "status=failed") {
 		t.Fatal("the first parent summary did not contain the child's failed outcome")
 	}
@@ -173,7 +209,7 @@ func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
 	parent = waitForTaskTerminal(t, st, parent.ID, 5*time.Second)
 	child = waitForTaskTerminal(t, st, child.ID, 5*time.Second)
 	if parent.Status != domain.TaskCompleted || child.Status != domain.TaskCompleted ||
-		parentCalls.Load() != 3 || childCalls.Load() != 3 {
+		parentCalls.Load() != expectedParentSteps || childCalls.Load() != 3 {
 		t.Fatalf("parent=%+v child=%+v requests=%d/%d", parent, child, parentCalls.Load(), childCalls.Load())
 	}
 	if got, _ := latest.Load().(string); !strings.Contains(got, "fresh-child-evidence") ||
@@ -198,6 +234,13 @@ func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
 	if children, err := st.ListChildTasks(ctx, parent.ID); err != nil || len(children) != 1 {
 		t.Errorf("stale spawn changed the task tree: %+v err=%v", children, err)
 	}
+	if priorEffect {
+		data, err := os.ReadFile(filepath.Join(workspace, "confirmed.txt"))
+		if err != nil || string(data) != "newer external edit" {
+			t.Errorf("confirmed side effect was replayed: %q err=%v", data, err)
+		}
+	}
+
 	if protocol == "responses" {
 		state, ok, err := st.GetTaskProviderState(ctx, parent.ID)
 		raw, _ := json.Marshal(state.StateItems)
@@ -221,8 +264,8 @@ func testTreeRetry(t *testing.T, protocol, staleTool string, childFirst bool) {
 		}
 	}
 	ledger, err := st.GetTaskBudgetLedger(ctx, parent.ID)
-	if err != nil || ledger.UsedSteps != 5 || math.Abs(ledger.UsedCostUSD-0.15) > 1e-9 || ledger.ReservedSteps != 0 ||
-		parent.Usage.Steps != 3 || math.Abs(parent.Usage.CostUSD-0.09) > 1e-9 ||
+	if err != nil || ledger.UsedSteps != int(expectedParentSteps)+2 || math.Abs(ledger.UsedCostUSD-0.03*float64(expectedParentSteps+2)) > 1e-9 || ledger.ReservedSteps != 0 ||
+		parent.Usage.Steps != int(expectedParentSteps) || math.Abs(parent.Usage.CostUSD-0.03*float64(expectedParentSteps)) > 1e-9 ||
 		child.Usage.Steps != 2 || math.Abs(child.Usage.CostUSD-0.06) > 1e-9 {
 		t.Errorf("usage parent=%+v child=%+v ledger=%+v err=%v", parent.Usage, child.Usage, ledger, err)
 	}
