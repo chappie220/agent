@@ -32,6 +32,10 @@ func (a budgetAmount) nonzero() bool {
 	return a.steps != 0 || a.tools != 0 || a.tokens != 0 || a.cost > costEpsilon
 }
 
+func (a budgetAmount) taskBudget() domain.TaskBudget {
+	return domain.TaskBudget{MaxSteps: a.steps, MaxToolCalls: a.tools, MaxTokens: a.tokens, MaxCostUSD: a.cost}
+}
+
 func budgetLimit(b domain.TaskBudget) budgetAmount {
 	return budgetAmount{b.MaxSteps, b.MaxToolCalls, b.MaxTokens, b.MaxCostUSD}
 }

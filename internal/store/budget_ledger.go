@@ -667,7 +667,7 @@ func (s *Store) CreateSubtaskAtomic(ctx context.Context, in CreateSubtaskAtomicI
 	}
 
 	if !in.DeferReservation {
-		if err := reserveChildBudgetTx(ctx, tx, capacity, child, now); err != nil {
+		if err := reserveChildBudgetTx(ctx, tx, capacity, child, budgetLimit(child.Budget), now); err != nil {
 			_ = tx.Rollback()
 			return domain.Task{}, false, err
 		}

@@ -69,7 +69,7 @@ func subtaskDependency(children []domain.Task, previous *domain.WakeupCondition)
 	return &domain.WakeupCondition{Kind: "subtask", RefID: strings.Join(ids, ","), Condition: "all_subtasks_terminal"}
 }
 
-func resumeTaskTx(ctx context.Context, tx *sql.Tx, task *domain.Task, children []domain.Task) error {
+func resumeTaskTx(ctx context.Context, tx *sql.Tx, task *domain.Task, children []domain.Task, now time.Time) error {
 	ambiguous, err := hasAmbiguousSideEffectTx(ctx, tx, task.ID)
 	if err != nil {
 		return err
@@ -96,6 +96,9 @@ func resumeTaskTx(ctx context.Context, tx *sql.Tx, task *domain.Task, children [
 		return nil
 	}
 	task.Wakeup = nil
+	if task.ParentTaskID != "" {
+		return restoreChildReservationTx(ctx, tx, task, now)
+	}
 	return nil
 }
 
@@ -150,7 +153,7 @@ func (s *Store) controlDescendantsTx(ctx context.Context, tx *sql.Tx, parent dom
 				if err != nil {
 					return err
 				}
-				if err := resumeTaskTx(ctx, tx, &child, grandchildren); err != nil {
+				if err := resumeTaskTx(ctx, tx, &child, grandchildren, now); err != nil {
 					return err
 				}
 				queue = append(queue, child)

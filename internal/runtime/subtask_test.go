@@ -663,3 +663,120 @@ func TestThreeChildrenShareOneModelTurnBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeFailedSubtaskRetriesModelWhileSiblingRuns(t *testing.T) {
+	const retryGoal = "retry-provider-child"
+	const siblingGoal = "blocked-peer-child"
+	siblingStarted := make(chan struct{})
+	releaseSibling := make(chan struct{})
+	retryStarted := make(chan struct{})
+	var retryCalls atomic.Int32
+	var startSibling sync.Once
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		system, messages := decodeMockRequest(req)
+		switch {
+		case strings.Contains(system, "Parent Task ID:") && strings.Contains(system, retryGoal):
+			switch retryCalls.Add(1) {
+			case 1:
+				http.Error(w, "first request rejected by fixture", http.StatusBadRequest)
+			case 2:
+				close(retryStarted)
+				writeToolCallJSON(w, "verify_after_retry", "verify_file", `{"path":"retry-result.txt"}`)
+			default:
+				writeFinalJSON(w, "The retried child verified its result")
+			}
+		case strings.Contains(system, "Parent Task ID:"):
+			startSibling.Do(func() { close(siblingStarted) })
+			select {
+			case <-releaseSibling:
+				writeFinalJSON(w, "Peer request released")
+			case <-req.Context().Done():
+			}
+		case !strings.Contains(messages, "[Subtask results]"):
+			w.Header().Set("Content-Type", "application/json")
+			var calls []map[string]any
+			for _, goal := range []string{retryGoal, siblingGoal} {
+				calls = append(calls, map[string]any{
+					"id": goal, "type": "function", "function": map[string]string{
+						"name": "spawn_subtask", "arguments": `{"goal":"` + goal + `"}`,
+					},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{"tool_calls": calls}, "finish_reason": "tool_calls"}},
+				"usage":   map[string]any{"prompt_tokens": 50, "completion_tokens": 25, "cost": 0.015},
+			})
+		default:
+			writeFinalJSON(w, "Parent integrated the results")
+		}
+	}))
+	t.Cleanup(server.Close)
+	rt, st, workspace := setupSingleSlotRuntime(t, server.URL, 2)
+	defer close(releaseSibling)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if err := os.WriteFile(filepath.Join(workspace, "retry-result.txt"), []byte("fixture output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	parent, _, err := rt.SubmitGoal(ctx, SubmitGoalInput{
+		SessionID: "retry-sibling-batch", Mode: domain.TaskModeConversation, Goal: "Run two children",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-siblingStarted:
+	case <-ctx.Done():
+		t.Fatal("sibling never reached the model")
+	}
+	children, err := st.ListChildTasks(ctx, parent.ID)
+	if err != nil || len(children) != 2 {
+		t.Fatalf("children=%+v err=%v", children, err)
+	}
+	var retryID, siblingID string
+	for _, child := range children {
+		if child.Goal == retryGoal {
+			retryID = child.ID
+		} else if child.Goal == siblingGoal {
+			siblingID = child.ID
+		}
+	}
+	if retryID == "" || siblingID == "" {
+		t.Fatalf("missing children: %+v", children)
+	}
+	failed := waitForTaskTerminal(t, st, retryID, 5*time.Second)
+	if failed.Status != domain.TaskFailed || failed.Usage != (domain.TaskUsage{}) ||
+		!strings.Contains(failed.ErrorReason, "status=400") || retryCalls.Load() != 1 {
+		t.Fatalf("first attempt = %+v, requests=%d", failed, retryCalls.Load())
+	}
+	assertWaitingParent := func() {
+		t.Helper()
+		waiting, err := st.GetTask(ctx, parent.ID)
+		if err != nil || waiting.Status != domain.TaskWaiting {
+			t.Fatalf("parent=%+v err=%v", waiting, err)
+		}
+		sibling, err := st.GetTask(ctx, siblingID)
+		if err != nil || sibling.Status != domain.TaskRunning {
+			t.Fatalf("sibling=%+v err=%v", sibling, err)
+		}
+	}
+	assertWaitingParent()
+	resumed, err := rt.ControlTask(ctx, retryID, "resume", "")
+	if err != nil || resumed.Status != domain.TaskQueued {
+		t.Fatalf("resume=%+v err=%v", resumed, err)
+	}
+	select {
+	case <-retryStarted:
+	case <-ctx.Done():
+		retry, _ := st.GetTask(context.Background(), retryID)
+		t.Fatalf("resume did not send a second model request: status=%s reason=%q", retry.Status, retry.ErrorReason)
+	}
+	if done := waitForTaskTerminal(t, st, retryID, 5*time.Second); done.Status != domain.TaskCompleted {
+		t.Fatalf("retried task status=%s reason=%q", done.Status, done.ErrorReason)
+	}
+	assertWaitingParent()
+}

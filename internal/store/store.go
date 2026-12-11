@@ -1279,7 +1279,7 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 			_ = tx.Rollback()
 			return ControlResult{}, err
 		}
-		if err := resumeTaskTx(ctx, tx, &task, children); err != nil {
+		if err := resumeTaskTx(ctx, tx, &task, children, now); err != nil {
 			_ = tx.Rollback()
 			return ControlResult{}, err
 		}

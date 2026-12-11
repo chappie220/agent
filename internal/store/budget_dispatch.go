@@ -73,6 +73,48 @@ func childBudgetCapacityTx(ctx context.Context, tx *sql.Tx, parent domain.Task, 
 	return c, nil
 }
 
+// restoreChildReservationTx admits a resumed child or puts it back in the
+// shared-budget queue. Existing active holds already account for the child.
+func restoreChildReservationTx(ctx context.Context, tx *sql.Tx, child *domain.Task, now time.Time) error {
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM task_budget_entries WHERE task_id = ? AND entry_kind = 'child_reserve' AND settled = 0
+	)`, child.ID).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return nil
+	}
+	parent, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskCols+" FROM tasks WHERE id = ?", child.ParentTaskID))
+	if err != nil {
+		return err
+	}
+	capacity, err := childBudgetCapacityTx(ctx, tx, parent, now)
+	if err != nil && !errors.Is(err, ErrBudgetExhausted) {
+		return err
+	}
+	previousBudget := child.Budget
+	fits, err := allocateChildBudgetTx(ctx, tx, child, capacity, 1, now)
+	if err != nil {
+		return err
+	}
+	if !fits {
+		child.Status = domain.TaskWaiting
+		child.NextStep = "Waiting for shared task budget"
+		child.Wakeup = &domain.WakeupCondition{Kind: budgetWakeupKind}
+		return nil
+	}
+	if child.Budget != previousBudget {
+		raw, err := json.Marshal(child.Budget)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE tasks SET budget_json = ? WHERE id = ?", string(raw), child.ID)
+		return err
+	}
+	return nil
+}
+
 func fitChildBudget(requested domain.TaskBudget, available budgetAmount) (domain.TaskBudget, bool) {
 	out := domain.TaskBudget{
 		MaxSteps:     min(requested.MaxSteps, available.steps),
@@ -83,16 +125,50 @@ func fitChildBudget(requested domain.TaskBudget, available budgetAmount) (domain
 	return out, out.MaxSteps > 0 && out.MaxToolCalls > 0 && out.MaxTokens > 0 && out.MaxCostUSD > costEpsilon
 }
 
-func reserveChildBudgetTx(ctx context.Context, tx *sql.Tx, capacity childBudgetCapacity, child domain.Task, now time.Time) error {
-	b := budgetLimit(child.Budget)
-	_, err := tx.ExecContext(ctx, `
+// allocateChildBudgetTx reserves only the unused portion of a child's budget.
+// Durable ledger entries cover usage recorded before a task snapshot was saved.
+func allocateChildBudgetTx(ctx context.Context, tx *sql.Tx, child *domain.Task, capacity childBudgetCapacity, batchSize int, now time.Time) (bool, error) {
+	recorded, err := totaledBudgetEntries(ctx, tx, "task_id", child.ID)
+	if err != nil {
+		return false, err
+	}
+	used := usageAmount(child.Usage)
+	used = used.plus(recorded.remaining(used))
+	remaining := budgetLimit(child.Budget).remaining(used)
+	allocation, fits := fitChildBudget(remaining.taskBudget(), budgetBatchShare(capacity, batchSize))
+	if !fits {
+		return false, nil
+	}
+	reserved := budgetLimit(allocation)
+	if err := reserveChildBudgetTx(ctx, tx, capacity, *child, reserved, now); err != nil {
+		return false, err
+	}
+	child.Budget = used.plus(reserved).taskBudget()
+	return true, nil
+}
+
+func reserveChildBudgetTx(ctx context.Context, tx *sql.Tx, capacity childBudgetCapacity, child domain.Task, b budgetAmount, now time.Time) error {
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO task_budget_entries(idempotency_key, root_task_id, task_id, parent_task_id, entry_kind,
 			steps, tool_calls, tokens, cost_usd, rem_steps, rem_tool_calls, rem_tokens, rem_cost_usd, settled, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 'child_reserve', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+		VALUES (?, ?, ?, ?, 'child_reserve', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		ON CONFLICT(idempotency_key) DO UPDATE SET
+			steps = excluded.steps, tool_calls = excluded.tool_calls, tokens = excluded.tokens, cost_usd = excluded.cost_usd,
+			rem_steps = excluded.rem_steps, rem_tool_calls = excluded.rem_tool_calls,
+			rem_tokens = excluded.rem_tokens, rem_cost_usd = excluded.rem_cost_usd,
+			settled = 0, updated_at = excluded.updated_at
+		WHERE task_budget_entries.settled = 1`,
 		"reserve:"+child.ID, capacity.rootID, child.ID, child.ParentTaskID, b.steps, b.tools, b.tokens, b.cost,
 		b.steps, b.tools, b.tokens, b.cost, nowStr(now), nowStr(now))
 	if err != nil {
 		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrRevisionConflict
 	}
 	if capacity.parentKey != "" {
 		_, err = tx.ExecContext(ctx, `
@@ -217,7 +293,10 @@ func (s *Store) dispatchChildBatchTx(ctx context.Context, tx *sql.Tx, parent dom
 		if err != nil && !errors.Is(err, ErrBudgetExhausted) {
 			return nil, nil, err
 		}
-		budget, fits := fitChildBudget(child.Budget, budgetBatchShare(capacity, len(waiters)-i))
+		fits, err := allocateChildBudgetTx(ctx, tx, &child, capacity, len(waiters)-i, now)
+		if err != nil {
+			return nil, nil, err
+		}
 		if !fits && otherChildren != 0 {
 			break
 		}
@@ -226,12 +305,8 @@ func (s *Store) dispatchChildBatchTx(ctx context.Context, tx *sql.Tx, parent dom
 		child.UpdatedAt = now
 		child.Wakeup = nil
 		if fits {
-			child.Budget = budget
 			child.Status = domain.TaskQueued
 			child.NextStep = "Analyze goal and execute first step"
-			if err := reserveChildBudgetTx(ctx, tx, capacity, child, now); err != nil {
-				return nil, nil, err
-			}
 			queued = append(queued, child.ID)
 			otherChildren++
 		} else {
