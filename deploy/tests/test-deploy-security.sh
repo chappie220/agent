@@ -470,7 +470,11 @@ EOF
 		fail "restore-alpine-arm64.sh succeeded despite SIGKILL after_swap_artifacts"
 	fi
 	[ -f "${alp_data}/.maintenance.lock" ] || fail "Alpine SIGKILL should keep .maintenance.lock"
-	[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine SIGKILL should keep restore journal"
+	if [ "$(id -u)" -eq 0 ]; then
+		[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine SIGKILL should keep restore journal"
+	else
+		sudo -n test -f "${alp_data}/.restore-state/journal" || fail "Alpine SIGKILL should keep restore journal"
+	fi
 	ALPINE_ARGS="--allow-non-arm64 --recover"
 	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
 	# Idempotent second --recover
