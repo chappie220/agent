@@ -159,7 +159,7 @@ func (t *spawnSubtaskTool) Execute(ctx context.Context, tc tools.ToolContext, ar
 	if maxTools > remTools {
 		maxTools = remTools
 	}
-	maxTokens := 100000
+	maxTokens := int64(100000)
 	if maxTokens > remTokens {
 		maxTokens = remTokens
 	}
