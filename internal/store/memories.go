@@ -828,7 +828,7 @@ func (s *Store) ListMemoryMigrations(ctx context.Context, limit, offset int) ([]
 	return out, total, hasMore, nil
 }
 
-func scanMemoryMigration(s scanner) (domain.MemoryMigrationRecord, error) {
+func scanMemoryMigration(s interface{ Scan(dest ...any) error }) (domain.MemoryMigrationRecord, error) {
 	var rec domain.MemoryMigrationRecord
 	var supJSON, createdAt string
 	err := s.Scan(

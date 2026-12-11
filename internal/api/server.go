@@ -517,6 +517,9 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		approvals = []domain.ToolApproval{}
 	}
 	task = sanitizeTaskForAPI(task)
+	for i := range runs {
+		runs[i].Error = review.RedactSecrets(runs[i].Error)
+	}
 	for i := range steps {
 		steps[i] = sanitizeStepForAPI(steps[i])
 	}
@@ -1191,7 +1194,7 @@ func decodeJSON(r *http.Request, dst any) error {
 }
 
 func sanitizeTaskForAPI(t domain.Task) domain.Task {
-	t.LastError = review.RedactSecrets(t.LastError)
+	t.ErrorReason = review.RedactSecrets(t.ErrorReason)
 	t.NextStep = review.RedactSecrets(t.NextStep)
 	return t
 }
@@ -1218,8 +1221,8 @@ func sanitizeMessageForAPI(m domain.Message) domain.Message {
 }
 
 func sanitizeEventForAPI(ev domain.Event) domain.Event {
-	if len(ev.Payload) > 0 {
-		ev.Payload = json.RawMessage(review.RedactJSON(string(ev.Payload)))
+	if len(ev.PayloadJSON) > 0 {
+		ev.PayloadJSON = json.RawMessage(review.RedactJSON(string(ev.PayloadJSON)))
 	}
 	return ev
 }
