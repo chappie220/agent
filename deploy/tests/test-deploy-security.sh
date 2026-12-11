@@ -365,7 +365,7 @@ SHIM
 	assert_cs_live_intact "term:after_swap_db"
 
 	# 6c-3. Injected SIGKILL right between moving agent.db and moving agent.db-wal MUST preserve
-	# uncommitted WAL rows (never discarding the unmoved live -wal into failed/)!
+	# uncheckpointed WAL rows (both when PREPARE checkpoints WAL and when -wal is still live at SWAPPING)!
 	python3 - "$cs_db" <<'PYEOF'
 import os, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
@@ -383,9 +383,51 @@ PYEOF
 	fi
 	[ -f "${cs_data}/.maintenance.lock" ] || fail "SIGKILL between_db_and_wal_move should keep .maintenance.lock"
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
-	[ "$(sqlite3 "$cs_db" "SELECT COUNT(*) FROM items WHERE val='uncheckpointed-wal-only-row';")" = "1" ] || fail "recover after SIGKILL between_db_and_wal_move lost uncheckpointed WAL row"
+	[ "$(sqlite3 "$cs_db" "SELECT COUNT(*) FROM items WHERE val='uncheckpointed-wal-only-row';")" = "1" ] || fail "recover after SIGKILL between_db_and_wal_move lost WAL row"
 	sqlite3 "$cs_db" "DELETE FROM items WHERE val='uncheckpointed-wal-only-row';"
 	chmod 0640 "$cs_db"
+
+	# 6c-3a. Direct inter-rename crash state: orig/agent.db moved, stage/agent.db NOT yet placed,
+	# and uncheckpointed agent.db-wal STILL at live path -> recover MUST NOT move live -wal into failed/!
+	wal_crash_dir="${TMP_ROOT}/wal-inter-rename"
+	mkdir -p "${wal_crash_dir}/.restore-state/orig" "${wal_crash_dir}/.restore-state/stage"
+	wal_crash_db="${wal_crash_dir}/agent.db"
+	sqlite3 "$wal_crash_db" "PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items(val) VALUES ('base-row');"
+	python3 - "$wal_crash_db" <<'PYEOF'
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA wal_autocheckpoint=0")
+conn.execute("INSERT INTO items(val) VALUES ('inter-rename-wal-only-row')")
+conn.commit()
+os._exit(0)
+PYEOF
+	[ -s "${wal_crash_db}-wal" ] || fail "expected non-empty WAL for inter-rename crash fixture"
+	cp -p "${cs_snap}/agent.db" "${wal_crash_dir}/.restore-state/stage/agent.db"
+	mv "$wal_crash_db" "${wal_crash_dir}/.restore-state/orig/agent.db"
+	printf 'pid=999999\n' > "${wal_crash_dir}/.maintenance.lock"
+	cat > "${wal_crash_dir}/.restore-state/journal" <<EOF
+PHASE=SWAPPING
+PID=999999
+HAD_DB=1
+HAD_WAL=1
+HAD_SHM=1
+HAD_ARTIFACTS=0
+HAD_SKILLS=0
+HAS_STAGE_ARTIFACTS=0
+HAS_STAGE_SKILLS=0
+DATA_DIR_MODE=750
+DB_MODE=640
+DB_OWNER=
+ART_MODE=750
+ART_OWNER=
+SKILLS_MODE=750
+SKILLS_OWNER=
+PRE_DIR=/tmp/nonexistent-pre
+EOF
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$wal_crash_dir" recover >/dev/null 2>&1
+	[ "$(sqlite3 "$wal_crash_db" "SELECT COUNT(*) FROM items WHERE val='inter-rename-wal-only-row';")" = "1" ] || fail "inter-rename WAL recovery discarded unmoved live agent.db-wal"
+	[ ! -e "${wal_crash_dir}/.maintenance.lock" ] || fail "inter-rename WAL recovery left .maintenance.lock behind"
 
 	# 6c-3b. Injected SIGKILL after DB swap + after artifacts swap -> verify lock+journal preserved -> recover restores everything & is idempotent!
 	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then

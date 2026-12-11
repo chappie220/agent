@@ -710,9 +710,14 @@ else
 fi
 
 # Phase 2: SWAPPING — atomic same-FS renames; preserve originals & WAL/SHM.
+# Refresh HAD_WAL/HAD_SHM after PREPARE sqlite3 .backup (which may checkpoint & remove -wal/-shm).
 check_no_active_db_process "$DB_PATH"
 inject_fault "before_swap_db"
 [ "$SIGNAL_ABORT" -eq 0 ] || exit 143
+HAD_WAL=0
+HAD_SHM=0
+[ -e "${DB_PATH}-wal" ] && HAD_WAL=1
+[ -e "${DB_PATH}-shm" ] && HAD_SHM=1
 write_journal "SWAPPING"
 
 if [ -e "$DB_PATH" ]; then mv "$DB_PATH" "${STATE_DIR}/orig/agent.db"; fi
