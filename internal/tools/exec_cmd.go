@@ -251,28 +251,57 @@ func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON stri
 		return ToolResult{}, fmt.Errorf("input_paths is not permitted on exec_cmd; test_result verification always binds the whole workspace fingerprint")
 	}
 	var testRule *domain.AcceptanceRule
-	if strings.TrimSpace(args.Criterion) != "" {
-		if tc.Store == nil || strings.TrimSpace(tc.TaskID) == "" {
-			return ToolResult{}, fmt.Errorf("test_result verification requires a task store context")
-		}
+	if strings.TrimSpace(args.Criterion) != "" && (tc.Store == nil || strings.TrimSpace(tc.TaskID) == "") {
+		return ToolResult{}, fmt.Errorf("test_result verification requires a task store context")
+	}
+	if tc.Store != nil && strings.TrimSpace(tc.TaskID) != "" {
 		rules, err := tc.Store.ListAcceptanceRules(ctx, tc.TaskID)
 		if err != nil {
 			return ToolResult{}, fmt.Errorf("load server-side acceptance rules: %w", err)
 		}
-		rule, ok := domain.MatchAcceptanceRule(rules, args.Criterion)
-		if !ok || rule.Kind != domain.RuleTestResult {
-			return ToolResult{}, fmt.Errorf("criterion must exactly match a server-side test_result acceptance rule")
-		}
 		argv := append([]string{args.Command}, args.Args...)
-		for _, arg := range argv {
-			if strings.ContainsAny(arg, " \t\r\n") {
-				return ToolResult{}, fmt.Errorf("test_result command arguments must be individual whitespace-free tokens")
+		commandLine := strings.Join(argv, " ")
+		if strings.TrimSpace(args.Criterion) != "" {
+			rule, ok := domain.MatchAcceptanceRule(rules, args.Criterion)
+			if !ok || rule.Kind != domain.RuleTestResult {
+				return ToolResult{}, fmt.Errorf("criterion must exactly match a server-side test_result acceptance rule")
+			}
+			if commandLine != rule.ExpectedValue {
+				return ToolResult{}, fmt.Errorf("executed command does not match server-side test_result target %q", rule.ExpectedValue)
+			}
+			testRule = &rule
+		} else {
+			var matches []domain.AcceptanceRule
+			for _, rule := range rules {
+				if rule.Kind == domain.RuleTestResult && rule.ExpectedValue == commandLine {
+					matches = append(matches, rule)
+				}
+			}
+			if len(matches) == 1 {
+				testRule = &matches[0]
+			} else if len(matches) > 1 {
+				// The command was re-run but maps to multiple criteria. Invalidate every
+				// prior pass rather than allowing ambiguous old evidence to complete the task.
+				fp, fpErr := store.ComputeWorkspaceFingerprint(t.ws, nil)
+				if fpErr != nil {
+					fp = "unavailable"
+				}
+				for _, rule := range matches {
+					_, _, recordErr := tc.Store.RecordTestResultEvidence(ctx, rule.RawText, store.TestResultPayload{TaskID: tc.TaskID, RunID: tc.RunID, ActionID: tc.ActionID, Target: rule.ExpectedValue, Command: args.Command, Args: append([]string(nil), args.Args...), ExitCode: -1, Passed: false, FailureReason: "ambiguous exact command matched multiple acceptance rules", WorkspaceFingerprint: fp, VerifiedAt: time.Now().UTC()})
+					if recordErr != nil {
+						return ToolResult{}, fmt.Errorf("ambiguous test_result command; failed to persist blocking evidence: %w", recordErr)
+					}
+				}
+				return ToolResult{Heavy: true}, fmt.Errorf("test command matches multiple test_result rules; provide an explicit criterion")
 			}
 		}
-		if strings.Join(argv, " ") != rule.ExpectedValue {
-			return ToolResult{}, fmt.Errorf("executed command does not match server-side test_result target %q", rule.ExpectedValue)
+		if testRule != nil {
+			for _, arg := range argv {
+				if strings.ContainsAny(arg, " \t\r\n") {
+					return ToolResult{}, fmt.Errorf("test_result command arguments must be individual whitespace-free tokens")
+				}
+			}
 		}
-		testRule = &rule
 	}
 
 	var (

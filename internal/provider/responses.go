@@ -85,7 +85,7 @@ func (p *OpenAIResponses) Complete(ctx context.Context, req CompletionRequest, o
 				Message:    "provider cross-origin redirect blocked",
 			}
 		}
-		return CompletionResponse{}, &ProviderError{Retryable: true, Message: err.Error()}
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "provider request failed"}
 	}
 	defer resp.Body.Close()
 
@@ -101,9 +101,10 @@ func (p *OpenAIResponses) Complete(ctx context.Context, req CompletionRequest, o
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		retryable := resp.StatusCode == 429 || resp.StatusCode >= 500
 		return CompletionResponse{}, &ProviderError{
-			StatusCode: resp.StatusCode,
-			Retryable:  retryable,
-			Message:    sanitizeProviderErrorBody(resp.StatusCode, b),
+			StatusCode:              resp.StatusCode,
+			Retryable:               retryable,
+			Message:                 sanitizeProviderErrorBody(resp.StatusCode, b),
+			PreviousResponseInvalid: isExpiredPreviousResponseBody(resp.StatusCode, b),
 		}
 	}
 
@@ -155,7 +156,7 @@ func (p *OpenAIResponses) Compact(ctx context.Context, model, instructions strin
 		if errors.Is(err, errCrossOriginRedirect) {
 			return nil, &ProviderError{StatusCode: 400, Retryable: false, Message: "provider cross-origin redirect blocked"}
 		}
-		return nil, &ProviderError{Retryable: true, Message: err.Error()}
+		return nil, &ProviderError{Retryable: true, Message: "provider compaction request failed"}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -737,19 +738,29 @@ func parseResponsesObject(raw responsesWireObject, streamedText string, streamed
 }
 
 func sanitizeProviderErrorBody(status int, body []byte) string {
-	var apiErr struct {
+	_ = body // Upstream error payloads are untrusted and may contain credentials.
+	return fmt.Sprintf("provider returned HTTP %d", status)
+}
+
+// isExpiredPreviousResponseBody classifies a 400/404 Responses API error internally
+// without ever copying untrusted upstream bytes into ProviderError.Message or logs.
+func isExpiredPreviousResponseBody(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusNotFound {
+		return false
+	}
+	var parsed struct {
 		Error struct {
 			Message string `json:"message"`
-			Type    string `json:"type"`
 			Code    string `json:"code"`
+			Param   string `json:"param"`
 		} `json:"error"`
 	}
-	if json.Unmarshal(body, &apiErr) == nil && strings.TrimSpace(apiErr.Error.Message) != "" {
-		msg := strings.TrimSpace(apiErr.Error.Message)
-		if len(msg) > 400 {
-			msg = msg[:400]
-		}
-		return msg
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
 	}
-	return fmt.Sprintf("provider returned HTTP %d", status)
+	combined := strings.ToLower(parsed.Error.Param + " " + parsed.Error.Code + " " + parsed.Error.Message)
+	return strings.Contains(combined, "previous_response") ||
+		strings.Contains(combined, "not found") ||
+		strings.Contains(combined, "expired") ||
+		strings.Contains(combined, "unknown response")
 }

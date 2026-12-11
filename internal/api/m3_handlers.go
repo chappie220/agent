@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/local/new-agent/internal/domain"
 	"github.com/local/new-agent/internal/store"
@@ -199,9 +200,16 @@ func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Reque
 	sessionID := resolveRequestSessionID(r, "")
 	includeDeleted := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleted")), "true")
 	includeSuperseded := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_superseded")), "true")
+	includeQuarantined := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_quarantined")), "true")
+	if includeQuarantined && (explicitSID != "" || scope != "" || q != "" || category != "") {
+		writeAPIError(w, http.StatusBadRequest, "invalid_input", "quarantined legacy review is owner-only and cannot be combined with session/scope filters")
+		return
+	}
 
 	var allowedScopes []string
-	if scope != "" {
+	if includeQuarantined {
+		allowedScopes = nil
+	} else if scope != "" {
 		if !isValidQueryableMemoryScope(scope) {
 			writeAPIError(w, http.StatusBadRequest, "invalid_input", "memory scope must be 'global', canonical 'sess:v2:<escaped-id>', or owner-only 'quarantine:legacy:*'")
 			return
@@ -228,7 +236,9 @@ func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Reque
 
 	var mems []domain.Memory
 	var err error
-	if len(allowedScopes) > 0 {
+	if includeQuarantined {
+		mems, err = s.store.ListQuarantinedMemories(r.Context(), limit)
+	} else if len(allowedScopes) > 0 {
 		if q != "" {
 			mems, err = s.store.SearchMemories(r.Context(), store.MemorySearchInput{
 				Query:    q,
@@ -313,6 +323,65 @@ func (s *Server) checkOwnerMemoryPolicy(r *http.Request, bodySessionID string, m
 		}
 	}
 	return 0, ""
+}
+
+func (s *Server) handleListMessageHistory(w http.ResponseWriter, r *http.Request) {
+	sessionID := resolveRequestSessionID(r, r.URL.Query().Get("session_id"))
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err != nil || n < 1 || n > 200 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_input", "limit must be between 1 and 200")
+			return
+		} else {
+			limit = n
+		}
+	}
+	beforeCreatedAt := strings.TrimSpace(r.URL.Query().Get("before_created_at"))
+	beforeID := strings.TrimSpace(r.URL.Query().Get("before_id"))
+	if (beforeCreatedAt == "") != (beforeID == "") {
+		writeAPIError(w, http.StatusBadRequest, "invalid_input", "both before_created_at and before_id are required for pagination")
+		return
+	}
+	if beforeCreatedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, beforeCreatedAt); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_input", "before_created_at must be RFC3339Nano")
+			return
+		}
+	}
+	messages, hasMore, err := s.store.ListMessagesPage(r.Context(), sessionID, limit, beforeCreatedAt, beforeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var nextBefore any
+	if len(messages) > 0 {
+		nextBefore = map[string]string{
+			"created_at": messages[0].CreatedAt.UTC().Format(time.RFC3339Nano),
+			"id":         messages[0].ID,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session_id": sessionID, "messages": messages, "has_more": hasMore, "next_before": nextBefore})
+}
+
+func (s *Server) handleMigrateQuarantinedMemory(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		TargetSessionID string `json:"target_session_id"`
+		Confirm         bool   `json:"confirm"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.TargetSessionID) == "" || !req.Confirm {
+		writeAPIError(w, http.StatusBadRequest, "confirmation_required", "explicit target_session_id and confirm=true are required; legacy ownership is never inferred")
+		return
+	}
+	m, err := s.store.MigrateQuarantinedMemory(r.Context(), r.PathValue("id"), req.TargetSessionID)
+	if err != nil {
+		writeMappedError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"memory": m})
 }
 
 func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request) {

@@ -12,7 +12,11 @@ fi
 
 TMP_ROOT="$(mktemp -d)"
 cleanup() {
-	rm -rf "$TMP_ROOT"
+	rm -rf "$TMP_ROOT" 2>/dev/null || {
+		if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+			sudo -n rm -rf "$TMP_ROOT" 2>/dev/null || true
+		fi
+	}
 }
 trap cleanup EXIT INT TERM
 
@@ -242,6 +246,71 @@ SHIM
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$data_dir" restore "$snap_dir"
 	cnt="$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body IN ('wal-row-1','wal-row-2');")"
 	[ "$cnt" = "2" ] || fail "expected 2 restored rows after WAL restore, got ${cnt}"
+
+	# 6a. A separate SQLite process reconnects and commits after the safety .backup.
+	# Both restore paths must detect this drift, refuse replacement, and preserve the new row.
+	sqlite3 "$db" "INSERT INTO notes(body) VALUES ('pre-race-live-row');"
+	sqlite3_real="$(command -v sqlite3)"
+	race_shim="${TMP_ROOT}/race-shim"
+	race_marker="${TMP_ROOT}/race-writer-fired"
+	mkdir -p "$race_shim"
+	cat > "${race_shim}/sqlite3" <<'SHIM'
+#!/bin/sh
+"$REAL_SQLITE3" "$@"
+rc="$?"
+[ "$rc" -eq 0 ] || exit "$rc"
+backup_cmd=0
+safety_target=0
+for arg in "$@"; do
+	case "$arg" in .backup*) backup_cmd=1 ;; esac
+	case "$arg" in *pre-restore*/agent.db*) case "$arg" in *agent.db.recheck*) ;; *) safety_target=1 ;; esac ;; esac
+done
+if [ "$backup_cmd" -eq 1 ] && [ "$safety_target" -eq 1 ] && [ ! -e "$RACE_MARKER" ]; then
+	"$REAL_SQLITE3" "$RACE_DB" "INSERT INTO notes(body) VALUES ('committed-after-safety-snapshot');" || exit 1
+	touch "$RACE_MARKER"
+fi
+exit 0
+SHIM
+	chmod 0755 "${race_shim}/sqlite3"
+	if REAL_SQLITE3="$sqlite3_real" RACE_DB="$db" RACE_MARKER="$race_marker" PATH="${race_shim}:${PATH}" sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$data_dir" restore "$snap_dir" >/dev/null 2>&1; then
+		fail "backup-restore.sh replaced the DB after a concurrent post-snapshot commit"
+	fi
+	[ -e "$race_marker" ] || fail "SQLite race shim did not commit after safety snapshot"
+	cnt="$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")"
+	[ "$cnt" = "1" ] || fail "backup-restore.sh lost concurrent committed row"
+	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='pre-race-live-row';")" = "1" ] || fail "backup-restore.sh altered the live DB before refusing a stale restore"
+
+	# Repeat against restore-alpine-arm64.sh using isolated fixture paths and the same real SQLite writer.
+	alpine_data="${TMP_ROOT}/alpine-data"
+	alpine_safety="${TMP_ROOT}/alpine-safety"
+	alpine_env="${TMP_ROOT}/alpine-env"
+	alpine_db="${alpine_data}/agent.db"
+	mkdir -p "$alpine_data" "$alpine_safety"
+	sqlite3 "$alpine_db" "PRAGMA journal_mode=WAL; CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES ('alpine-pre-race-row');"
+	rm -f "$race_marker"
+	if [ "$(id -u)" -eq 0 ]; then
+		REAL_SQLITE3="$sqlite3_real" RACE_DB="$alpine_db" RACE_MARKER="$race_marker" PATH="${race_shim}:${PATH}" NEW_AGENT_DATA_DIR="$alpine_data" NEW_AGENT_SAFETY_ROOT="$alpine_safety" NEW_AGENT_ENV_FILE="$alpine_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" sh "${REPO_ROOT}/deploy/scripts/restore-alpine-arm64.sh" --allow-non-arm64 --backup-dir "$snap_dir" >/dev/null 2>&1 && alpine_restore_status=0 || alpine_restore_status=$?
+	else
+		sudo -n env REAL_SQLITE3="$sqlite3_real" RACE_DB="$alpine_db" RACE_MARKER="$race_marker" PATH="${race_shim}:${PATH}" NEW_AGENT_DATA_DIR="$alpine_data" NEW_AGENT_SAFETY_ROOT="$alpine_safety" NEW_AGENT_ENV_FILE="$alpine_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" sh "${REPO_ROOT}/deploy/scripts/restore-alpine-arm64.sh" --allow-non-arm64 --backup-dir "$snap_dir" >/dev/null 2>&1 && alpine_restore_status=0 || alpine_restore_status=$?
+		sudo -n chown -R "$(id -u):$(id -g)" "$alpine_data" "$alpine_safety" "$race_marker" 2>/dev/null || true
+	fi
+	[ "${alpine_restore_status:-0}" -ne 0 ] || fail "restore-alpine-arm64.sh replaced the DB after a concurrent post-snapshot commit"
+	[ -e "$race_marker" ] || fail "Alpine SQLite race shim did not commit after safety snapshot"
+	[ "$(sqlite3 "$alpine_db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")" = "1" ] || fail "restore-alpine-arm64.sh lost concurrent committed row"
+	[ "$(sqlite3 "$alpine_db" "SELECT COUNT(*) FROM notes WHERE body='alpine-pre-race-row';")" = "1" ] || fail "restore-alpine-arm64.sh altered the live DB before refusing a stale restore"
+
+	# 6b. Failure during formal replacement phase (corrupt artifacts.tar.gz after DB swap) rolls back to preserved original DB.
+	bad_art_snap="${TMP_ROOT}/snap-bad-artifacts"
+	mkdir -p "$bad_art_snap"
+	cp -p "${snap_dir}/agent.db" "${bad_art_snap}/agent.db"
+	printf 'not-a-valid-gzip-archive\n' > "${bad_art_snap}/artifacts.tar.gz"
+	(cd "$bad_art_snap" && sha256sum agent.db artifacts.tar.gz > SHA256SUMS)
+	if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$data_dir" restore "$bad_art_snap" >/dev/null 2>&1; then
+		fail "backup-restore.sh restore succeeded with corrupt artifacts.tar.gz"
+	fi
+	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")" = "1" ] || fail "formal-phase rollback did not restore committed-after-safety-snapshot row"
+	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='pre-race-live-row';")" = "1" ] || fail "formal-phase rollback did not restore pre-race-live-row"
+	[ ! -e "${data_dir}/.maintenance.lock" ] || fail "maintenance lock left behind after formal-phase rollback"
 
 	# 7. Complete bundle SHA256SUMS coverage + installer/upgrader dry-run verification.
 	bundle_dir="${TMP_ROOT}/bundle-check"

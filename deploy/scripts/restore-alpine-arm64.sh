@@ -8,11 +8,11 @@
 set -eu
 
 BACKUP_DIR=""
-DATA_DIR="/var/lib/new-agent/data"
-ENV_FILE="/etc/new-agent/new-agent.env"
-SERVICE_USER="newagent"
-SERVICE_GROUP="newagent"
-SAFETY_ROOT="/var/backups/new-agent"
+DATA_DIR="${NEW_AGENT_DATA_DIR:-/var/lib/new-agent/data}"
+ENV_FILE="${NEW_AGENT_ENV_FILE:-/etc/new-agent/new-agent.env}"
+SERVICE_USER="${NEW_AGENT_SERVICE_USER:-newagent}"
+SERVICE_GROUP="${NEW_AGENT_SERVICE_GROUP:-newagent}"
+SAFETY_ROOT="${NEW_AGENT_SAFETY_ROOT:-/var/backups/new-agent}"
 RESTORE_ENV=0
 DRY_RUN=0
 ALLOW_NON_ARM64=0
@@ -197,70 +197,83 @@ if ! (set -C; printf 'pid=%s\nstarted=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)
 fi
 
 SERVICE_WAS_RUNNING=0
+DB_MODIFIED=0
+ORIG_DB_SAVED=0
+ORIG_WAL_SAVED=0
+ORIG_SHM_SAVED=0
+ENV_MODIFIED=0
+ENV_WAS_PRESENT=0
+rollback() {
+	trap - EXIT INT TERM
+	rm -f "${DATA_DIR}/agent.db.restoring"
+	if [ "$DB_MODIFIED" -eq 1 ]; then
+		DB_MODIFIED=0
+		if check_no_active_db_process "${DATA_DIR}/agent.db"; then
+			echo "warning: formal database changed; restoring preserved originals from ${SAFETY_DIR}" >&2
+			[ ! -e "${DATA_DIR}/agent.db" ] || mv "${DATA_DIR}/agent.db" "${SAFETY_DIR}/failed-agent.db" || true
+			[ ! -e "${DATA_DIR}/agent.db-wal" ] || mv "${DATA_DIR}/agent.db-wal" "${SAFETY_DIR}/failed-agent.db-wal" || true
+			[ ! -e "${DATA_DIR}/agent.db-shm" ] || mv "${DATA_DIR}/agent.db-shm" "${SAFETY_DIR}/failed-agent.db-shm" || true
+			[ "$ORIG_DB_SAVED" -ne 1 ] || { mv "${SAFETY_DIR}/original-agent.db" "${DATA_DIR}/agent.db" && chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db" && chmod 0640 "${DATA_DIR}/agent.db"; } || true
+			[ "$ORIG_WAL_SAVED" -ne 1 ] || { mv "${SAFETY_DIR}/original-agent.db-wal" "${DATA_DIR}/agent.db-wal" && chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db-wal"; } || true
+			[ "$ORIG_SHM_SAVED" -ne 1 ] || { mv "${SAFETY_DIR}/original-agent.db-shm" "${DATA_DIR}/agent.db-shm" && chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db-shm"; } || true
+		else
+			echo "error: active DB process prevents rollback; preserved files remain in ${SAFETY_DIR}" >&2
+		fi
+	fi
+	if [ "$ENV_MODIFIED" -eq 1 ]; then
+		ENV_MODIFIED=0
+		if [ "$ENV_WAS_PRESENT" -eq 1 ] && [ -f "${SAFETY_DIR}/new-agent.env" ]; then install -m 0600 -o root -g root "${SAFETY_DIR}/new-agent.env" "$ENV_FILE" || true; else rm -f "$ENV_FILE"; fi
+	fi
+	rm -f "$MAINT_LOCK"
+	if [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
+		SERVICE_WAS_RUNNING=0
+		rc-service new-agent start >/dev/null 2>&1 || true
+	fi
+}
+trap rollback EXIT INT TERM
 if command -v rc-service >/dev/null 2>&1 && rc-service new-agent status >/dev/null 2>&1; then
 	SERVICE_WAS_RUNNING=1
 	rc-service new-agent stop
 fi
 
-ROLLBACK_NEEDED=1
-rollback() {
-	if [ "$ROLLBACK_NEEDED" -eq 1 ]; then
-		echo "warning: restore failed; rolling back from ${SAFETY_DIR}" >&2
-		rm -f "${DATA_DIR}/agent.db.restoring"
-		if [ -f "${SAFETY_DIR}/agent.db" ]; then
-			rm -f "${DATA_DIR}/agent.db-wal" "${DATA_DIR}/agent.db-shm"
-			if sqlite3 "${SAFETY_DIR}/agent.db" ".timeout 10000" ".backup '${DATA_DIR}/agent.db.rollback'" >/dev/null 2>&1; then
-				chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db.rollback" || true
-				chmod 0640 "${DATA_DIR}/agent.db.rollback" || true
-				mv -f "${DATA_DIR}/agent.db.rollback" "${DATA_DIR}/agent.db" || true
-			fi
-		fi
-		if [ "$RESTORE_ENV" -eq 1 ] && [ -f "${SAFETY_DIR}/new-agent.env" ]; then
-			install -m 0600 -o root -g root "${SAFETY_DIR}/new-agent.env" "$ENV_FILE" || true
-		fi
-	fi
-	rm -f "$MAINT_LOCK"
-	if [ "$ROLLBACK_NEEDED" -eq 1 ] && [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
-		rc-service new-agent start >/dev/null 2>&1 || true
-	fi
-}
-trap rollback EXIT INT TERM
-
+# Preparation phase: snapshot existing state, stage the candidate, and check that
+# the formal DB still matches its safety snapshot before touching DB/WAL/SHM.
 check_no_active_db_process "${DATA_DIR}/agent.db"
-
+BASE_DB_PRESENT=0
 if [ -f "${DATA_DIR}/agent.db" ]; then
+	BASE_DB_PRESENT=1
 	sqlite3 "${DATA_DIR}/agent.db" ".timeout 10000" ".backup '${SAFETY_DIR}/agent.db'"
 	safety_chk="$(sqlite3 "${SAFETY_DIR}/agent.db" "PRAGMA integrity_check;" | head -n 1)"
-	if [ "$safety_chk" != "ok" ]; then
-		echo "error: pre-restore safety snapshot failed integrity check (${safety_chk:-empty})" >&2
-		exit 1
-	fi
+	if [ "$safety_chk" != "ok" ]; then echo "error: pre-restore safety snapshot failed integrity check (${safety_chk:-empty})" >&2; exit 1; fi
 fi
 if [ -f "$ENV_FILE" ] && [ ! -L "$ENV_FILE" ]; then
+	ENV_WAS_PRESENT=1
 	cp -p "$ENV_FILE" "${SAFETY_DIR}/new-agent.env"
 	chmod 0600 "${SAFETY_DIR}/new-agent.env"
 fi
-
-# Stage a clean self-contained SQLite file and verify integrity BEFORE replacing live DB.
 sqlite3 "${BACKUP_DIR}/agent.db" ".timeout 10000" ".backup '${DATA_DIR}/agent.db.restoring'"
 chk="$(sqlite3 "${DATA_DIR}/agent.db.restoring" "PRAGMA integrity_check;" | head -n 1)"
-if [ "$chk" != "ok" ]; then
-	echo "error: staged restored database failed integrity check (${chk:-empty})" >&2
-	exit 1
-fi
+if [ "$chk" != "ok" ]; then echo "error: staged restored database failed integrity check (${chk:-empty})" >&2; exit 1; fi
 chown "${SERVICE_USER}:${SERVICE_GROUP}" "${DATA_DIR}/agent.db.restoring"
 chmod 0640 "${DATA_DIR}/agent.db.restoring"
-
-# Immediately re-verify no active DB process right before replacing live agent.db.
 check_no_active_db_process "${DATA_DIR}/agent.db"
-
-rm -f "${DATA_DIR}/agent.db-wal" "${DATA_DIR}/agent.db-shm"
-mv -f "${DATA_DIR}/agent.db.restoring" "${DATA_DIR}/agent.db"
-chk="$(sqlite3 "${DATA_DIR}/agent.db" "PRAGMA integrity_check;" | head -n 1)"
-if [ "$chk" != "ok" ]; then
-	echo "error: restored database failed integrity check (${chk:-empty})" >&2
-	exit 1
+if [ "$BASE_DB_PRESENT" -eq 1 ]; then
+	if [ ! -f "${DATA_DIR}/agent.db" ]; then echo "error: live database disappeared after safety snapshot; refusing restore" >&2; exit 1; fi
+	sqlite3 "${DATA_DIR}/agent.db" ".timeout 10000" ".backup '${SAFETY_DIR}/agent.db.recheck'"
+	if ! cmp -s "${SAFETY_DIR}/agent.db" "${SAFETY_DIR}/agent.db.recheck"; then echo "error: live database changed after safety snapshot; refusing restore" >&2; exit 1; fi
+else
+	if [ -e "${DATA_DIR}/agent.db" ]; then echo "error: live database appeared after safety snapshot; refusing restore" >&2; exit 1; fi
 fi
+
+# Formal replacement phase. Rename, never unlink, original DB and sidecars.
+check_no_active_db_process "${DATA_DIR}/agent.db"
+if [ -e "${DATA_DIR}/agent.db" ]; then mv "${DATA_DIR}/agent.db" "${SAFETY_DIR}/original-agent.db"; ORIG_DB_SAVED=1; DB_MODIFIED=1; fi
+if [ -e "${DATA_DIR}/agent.db-wal" ]; then mv "${DATA_DIR}/agent.db-wal" "${SAFETY_DIR}/original-agent.db-wal"; ORIG_WAL_SAVED=1; DB_MODIFIED=1; fi
+if [ -e "${DATA_DIR}/agent.db-shm" ]; then mv "${DATA_DIR}/agent.db-shm" "${SAFETY_DIR}/original-agent.db-shm"; ORIG_SHM_SAVED=1; DB_MODIFIED=1; fi
+mv "${DATA_DIR}/agent.db.restoring" "${DATA_DIR}/agent.db"
+DB_MODIFIED=1
+chk="$(sqlite3 "${DATA_DIR}/agent.db" "PRAGMA integrity_check;" | head -n 1)"
+if [ "$chk" != "ok" ]; then echo "error: restored database failed integrity check (${chk:-empty})" >&2; exit 1; fi
 
 if [ -d "${BACKUP_DIR}/artifacts" ]; then
 	mkdir -p "${DATA_DIR}/artifacts"
@@ -269,10 +282,8 @@ if [ -d "${BACKUP_DIR}/artifacts" ]; then
 fi
 
 if [ "$RESTORE_ENV" -eq 1 ] && [ -f "${BACKUP_DIR}/new-agent.env" ]; then
-	if [ -L "$ENV_FILE" ]; then
-		echo "error: refusing to restore over symlinked env file $ENV_FILE" >&2
-		exit 1
-	fi
+	if [ -L "$ENV_FILE" ]; then echo "error: refusing to restore over symlinked env file $ENV_FILE" >&2; exit 1; fi
+	ENV_MODIFIED=1
 	install -m 0600 -o root -g root "${BACKUP_DIR}/new-agent.env" "$ENV_FILE"
 fi
 
@@ -280,6 +291,7 @@ rm -f "$MAINT_LOCK"
 if [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
 	rc-service new-agent start
 fi
-
-ROLLBACK_NEEDED=0
+DB_MODIFIED=0
+ENV_MODIFIED=0
+SERVICE_WAS_RUNNING=0
 echo "restore completed successfully (pre-restore snapshot saved in $SAFETY_DIR)"

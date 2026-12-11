@@ -480,13 +480,14 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string, limit int) (
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at
-		FROM messages WHERE session_id = ? ORDER BY created_at ASC LIMIT ?`, sessionID, limit,
-	)
+		FROM (SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at
+		      FROM messages WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?) AS newest
+		ORDER BY created_at ASC, id ASC`, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []domain.Message
+	out := make([]domain.Message, 0)
 	for rows.Next() {
 		var m domain.Message
 		var cStr string
@@ -497,6 +498,45 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string, limit int) (
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// ListMessagesPage returns the newest page (or the page immediately before the stable
+// (created_at,id) cursor) in chronological order, plus whether older rows remain.
+func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, limit int, beforeCreatedAt, beforeID string) ([]domain.Message, bool, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	var rows *sql.Rows
+	var err error
+	if beforeCreatedAt == "" && beforeID == "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM (SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM messages WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?) AS newest ORDER BY created_at ASC, id ASC`, sessionID, limit+1)
+	} else if beforeCreatedAt != "" && beforeID != "" {
+		rows, err = s.db.QueryContext(ctx, `SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM (SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM messages WHERE session_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?) AS older ORDER BY created_at ASC, id ASC`, sessionID, beforeCreatedAt, beforeCreatedAt, beforeID, limit+1)
+	} else {
+		return nil, false, fmt.Errorf("both history cursor fields are required")
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	items := make([]domain.Message, 0, limit+1)
+	for rows.Next() {
+		var m domain.Message
+		var cStr string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.TaskID, &m.Role, &m.Content, &m.ToolCallsJSON, &m.ToolCallID, &m.ToolName, &cStr); err != nil {
+			return nil, false, err
+		}
+		m.CreatedAt = parseTime(cStr)
+		items = append(items, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[1:]
+	} // Drop the extra oldest row; its existence proves another page remains.
+	return items, hasMore, nil
 }
 
 func (s *Store) ListMessagesByTask(ctx context.Context, taskID string, limit int) ([]domain.Message, error) {
@@ -1387,6 +1427,26 @@ func (s *Store) ListInvocations(ctx context.Context, taskID string) ([]domain.To
 		out = append(out, inv)
 	}
 	return out, rows.Err()
+}
+
+// CountTaskToolInvocations returns the number of durable tool_invocation rows recorded for taskID
+// so crash recovery and pause/resume cannot reset consumed tool-call budget below durable history.
+func (s *Store) CountTaskToolInvocations(ctx context.Context, taskID string) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tool_invocations WHERE task_id = ?`, taskID).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// CountTaskModelSteps returns the number of durable model-turn steps recorded for taskID
+// so crash recovery and pause/resume cannot reset consumed step budget below durable history.
+func (s *Store) CountTaskModelSteps(ctx context.Context, taskID string) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM steps WHERE task_id = ? AND kind = 'model'`, taskID).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func (s *Store) SaveArtifactBytes(ctx context.Context, taskID, runID, name, kind, mimeType string, data []byte, verified bool) (domain.Artifact, error) {

@@ -196,6 +196,71 @@ func TestExecCmdResourceBoundsTimeoutAndMinimalEnv(t *testing.T) {
 		}
 	})
 
+	t.Run("test_result_retry_without_criterion_supersedes_previous_pass", func(t *testing.T) {
+		tr.SetExecLimitsForTest(5*time.Second, 64*1024, 256*1024)
+		runnerDir := t.TempDir()
+		runnerScript := filepath.Join(runnerDir, "runner.sh")
+		stateFile := filepath.Join(runnerDir, "already-passed")
+		script := "#!/bin/sh\nif [ -e '" + stateFile + "' ]; then exit 1; fi\n: > '" + stateFile + "'\nexit 0\n"
+		if err := os.WriteFile(runnerScript, []byte(script), 0o700); err != nil {
+			t.Fatalf("write external runner: %v", err)
+		}
+		criterion := "test_result:sh " + runnerScript
+		task, _, err := st.CreateTask(ctx, store.CreateTaskInput{SessionID: "exec-test-retry-no-criterion", Goal: "Record every attempt of the exact test command", AcceptanceCriteria: criterion})
+		if err != nil {
+			t.Fatalf("create retry evidence task: %v", err)
+		}
+		run, _, err := st.StartRun(ctx, task.ID, task.Revision)
+		if err != nil {
+			t.Fatalf("start retry evidence run: %v", err)
+		}
+		tc := ToolContext{SessionID: task.SessionID, TaskID: task.ID, RunID: run.ID}
+		makeArgs := func(includeCriterion bool) string {
+			payload := map[string]any{"command": "sh", "args": []string{runnerScript}}
+			if includeCriterion {
+				payload["criterion"] = criterion
+			}
+			raw, _ := json.Marshal(payload)
+			return string(raw)
+		}
+		if _, _, err := tr.Run(ctx, tc, "act-retry-pass", "exec_cmd", makeArgs(true)); err != nil {
+			t.Fatalf("first successful test run: %v", err)
+		}
+		if _, _, err := tr.Run(ctx, tc, "act-retry-fail-no-criterion", "exec_cmd", makeArgs(false)); err == nil {
+			t.Fatal("expected repeated test command to fail without criterion")
+		}
+		evidence, err := st.ListCompletionEvidence(ctx, task.ID)
+		if err != nil || len(evidence) != 2 {
+			t.Fatalf("expected both attempts persisted, got %+v err=%v", evidence, err)
+		}
+		if evidence[0].EvidenceKind != store.EvidenceKindTestResult || evidence[1].EvidenceKind != store.EvidenceKindTestResultFailed {
+			t.Fatalf("latest omitted-criterion failure did not supersede PASS: %+v", evidence)
+		}
+		for i, ev := range evidence {
+			art, err := st.GetArtifact(ctx, ev.ArtifactID)
+			if err != nil {
+				t.Fatalf("get attempt %d artifact: %v", i, err)
+			}
+			raw, err := os.ReadFile(art.Path)
+			if err != nil {
+				t.Fatalf("read attempt %d: %v", i, err)
+			}
+			var payload store.TestResultPayload
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				t.Fatalf("decode attempt %d: %v", i, err)
+			}
+			if payload.Command != "sh" || strings.Join(append([]string{payload.Command}, payload.Args...), " ") != strings.TrimPrefix(criterion, "test_result:") {
+				t.Fatalf("attempt %d lost exact command binding: %+v", i, payload)
+			}
+			if i == 0 && !payload.Passed {
+				t.Fatalf("first attempt should pass: %+v", payload)
+			}
+			if i == 1 && payload.Passed {
+				t.Fatalf("latest failed attempt must not be stored as pass: %+v", payload)
+			}
+		}
+	})
+
 	t.Run("test_result_persists_failed_exit_timeout_output_limit_and_start_error", func(t *testing.T) {
 		readLatestPayload := func(t *testing.T, taskID string) (store.TestResultPayload, string) {
 			t.Helper()

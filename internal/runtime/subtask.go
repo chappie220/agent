@@ -12,7 +12,10 @@ import (
 	"github.com/local/new-agent/internal/tools"
 )
 
-const maxSubtaskDepth = 3
+const (
+	maxSubtaskDepth      = 3
+	maxSubtasksPerParent = 8
+)
 
 type spawnSubtaskTool struct {
 	store *store.Store
@@ -67,9 +70,14 @@ func (t *spawnSubtaskTool) Execute(ctx context.Context, tc tools.ToolContext, ar
 		return tools.ToolResult{}, fmt.Errorf("subtask nesting depth limit (%d) exceeded", maxSubtaskDepth)
 	}
 
+	parent, perr := t.store.GetTask(ctx, tc.TaskID)
+	if perr != nil {
+		return tools.ToolResult{}, fmt.Errorf("load parent task: %w", perr)
+	}
+
 	sessionID := tc.SessionID
 	if sessionID == "" {
-		if parent, perr := t.store.GetTask(ctx, tc.TaskID); perr == nil && parent.SessionID != "" {
+		if parent.SessionID != "" {
 			sessionID = parent.SessionID
 		} else {
 			sessionID = "default"
@@ -83,12 +91,81 @@ func (t *spawnSubtaskTool) Execute(ctx context.Context, tc tools.ToolContext, ar
 		idemKey = "subtask:" + tc.ActionID
 	}
 
+	children, cerr := t.store.ListChildTasks(ctx, tc.TaskID)
+	if cerr != nil {
+		return tools.ToolResult{}, fmt.Errorf("list existing subtasks: %w", cerr)
+	}
+	for _, existing := range children {
+		if idemKey != "" && existing.IdempotencyKey == idemKey {
+			return tools.ToolResult{
+				Output: fmt.Sprintf("spawned subtask %s (title=%q, status=%s, duplicate=%v); parent will wait until subtasks complete",
+					existing.ID, existing.Title, existing.Status, true),
+				SubtaskID: existing.ID,
+			}, nil
+		}
+	}
+	if len(children) >= maxSubtasksPerParent {
+		return tools.ToolResult{}, fmt.Errorf("subtask count limit (%d per parent) exceeded", maxSubtasksPerParent)
+	}
+
+	// Cap subtask budget strictly within the parent's remaining budget (accounting for
+	// parent usage, the current spawn_subtask tool call, and existing children's consumed/reserved budgets).
+	durableTools, _ := t.store.CountTaskToolInvocations(ctx, tc.TaskID)
+	usedTools := parent.Usage.ToolCalls
+	if durableTools > usedTools {
+		usedTools = durableTools
+	}
+	if usedTools == parent.Usage.ToolCalls {
+		// Account for this in-flight spawn_subtask call if not yet reflected in parent.Usage.
+		usedTools++
+	}
+	usedSteps := parent.Usage.Steps
+	usedTokens := parent.Usage.TokensIn + parent.Usage.TokensOut
+	usedCost := parent.Usage.CostUSD
+	for _, c := range children {
+		if c.Status == domain.TaskCompleted || c.Status == domain.TaskFailed || c.Status == domain.TaskCancelled {
+			usedSteps += c.Usage.Steps
+			usedTools += c.Usage.ToolCalls
+			usedTokens += c.Usage.TokensIn + c.Usage.TokensOut
+			usedCost += c.Usage.CostUSD
+		} else {
+			usedSteps += c.Budget.MaxSteps
+			usedTools += c.Budget.MaxToolCalls
+			usedTokens += c.Budget.MaxTokens
+			usedCost += c.Budget.MaxCostUSD
+		}
+	}
+
+	remSteps := parent.Budget.MaxSteps - usedSteps
+	remTools := parent.Budget.MaxToolCalls - usedTools
+	remTokens := parent.Budget.MaxTokens - usedTokens
+	remCost := parent.Budget.MaxCostUSD - usedCost
+	if remSteps <= 0 || remTools <= 0 || remTokens <= 0 || (parent.Budget.MaxCostUSD > 0 && remCost <= 0) {
+		return tools.ToolResult{}, fmt.Errorf("parent remaining budget exhausted (steps=%d, tool_calls=%d, tokens=%d); cannot spawn subtask",
+			remSteps, remTools, remTokens)
+	}
+
 	maxSteps := args.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = 8
 	}
 	if maxSteps > 16 {
 		maxSteps = 16
+	}
+	if maxSteps > remSteps {
+		maxSteps = remSteps
+	}
+	maxTools := maxSteps * 2
+	if maxTools > remTools {
+		maxTools = remTools
+	}
+	maxTokens := 100000
+	if maxTokens > remTokens {
+		maxTokens = remTokens
+	}
+	maxCost := 0.5
+	if parent.Budget.MaxCostUSD > 0 && maxCost > remCost {
+		maxCost = remCost
 	}
 
 	child, dup, err := t.store.CreateTask(ctx, store.CreateTaskInput{
@@ -100,9 +177,9 @@ func (t *spawnSubtaskTool) Execute(ctx context.Context, tc tools.ToolContext, ar
 		AcceptanceCriteria: strings.TrimSpace(args.AcceptanceCriteria),
 		Budget: domain.TaskBudget{
 			MaxSteps:     maxSteps,
-			MaxToolCalls: maxSteps * 2,
-			MaxTokens:    100000,
-			MaxCostUSD:   0.5,
+			MaxToolCalls: maxTools,
+			MaxTokens:    maxTokens,
+			MaxCostUSD:   maxCost,
 		},
 		IdempotencyKey: idemKey,
 	})

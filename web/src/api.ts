@@ -3,6 +3,7 @@ import type {
   AuthStatusResponse,
   CatchupPolicy,
   Memory,
+  Message,
   ProviderConfig,
   Schedule,
   Skill,
@@ -65,6 +66,19 @@ export function logout(): Promise<{ authenticated: boolean }> {
 export function getSnapshot(sessionId = 'default'): Promise<SnapshotResponse> {
   const q = new URLSearchParams({ session_id: sessionId });
   return request<SnapshotResponse>(`/api/snapshot?${q.toString()}`);
+}
+
+export interface MessageHistoryPage {
+  session_id: string;
+  messages: Message[];
+  has_more: boolean;
+  next_before?: { created_at: string; id: string } | null;
+}
+
+export function getMessageHistory(sessionId = 'default', limit = 100, before?: { created_at: string; id: string }): Promise<MessageHistoryPage> {
+  const params = new URLSearchParams({ session_id: sessionId, limit: String(limit) });
+  if (before) { params.set('before_created_at', before.created_at); params.set('before_id', before.id); }
+  return request<MessageHistoryPage>(`/api/messages?${params.toString()}`);
 }
 
 export interface CreateTaskPayload {
@@ -240,6 +254,7 @@ export function importPersonasText(
 // --- Memories ---
 
 export interface CreateMemoryPayload {
+  session_id?: string;
   category?: string;
   scope?: string;
   key?: string;
@@ -249,15 +264,22 @@ export interface CreateMemoryPayload {
 }
 
 export function listOrSearchMemories(params: {
+  session_id?: string;
   q?: string;
   category?: string;
   scope?: string;
   limit?: number;
+  include_quarantined?: boolean;
 }): Promise<{ memories: Memory[] }> {
   const sp = new URLSearchParams();
-  if (params.q) sp.set('q', params.q);
-  if (params.category) sp.set('category', params.category);
-  if (params.scope) sp.set('scope', params.scope);
+  if (params.include_quarantined) {
+    sp.set('include_quarantined', 'true');
+  } else {
+    if (params.session_id) sp.set('session_id', params.session_id);
+    if (params.q) sp.set('q', params.q);
+    if (params.category) sp.set('category', params.category);
+    if (params.scope) sp.set('scope', params.scope);
+  }
   if (params.limit) sp.set('limit', String(params.limit));
   const qs = sp.toString();
   return request<{ memories: Memory[] }>(`/api/memories${qs ? `?${qs}` : ''}`);
@@ -278,6 +300,13 @@ export function correctMemory(
   return request<{ memory: Memory }>(`/api/memories/${encodeURIComponent(memoryId)}/correct`, {
     method: 'POST',
     body: JSON.stringify({ content, source }),
+  });
+}
+
+export function migrateQuarantinedMemory(memoryId: string, targetSessionID: string, confirm: boolean): Promise<{ memory: Memory }> {
+  return request<{ memory: Memory }>(`/api/memories/${encodeURIComponent(memoryId)}/migrate`, {
+    method: 'POST',
+    body: JSON.stringify({ target_session_id: targetSessionID, confirm }),
   });
 }
 

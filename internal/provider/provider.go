@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/local/new-agent/internal/review"
 )
 
 type ToolDef struct {
@@ -64,13 +66,19 @@ type CompletionResponse struct {
 }
 
 type ProviderError struct {
-	StatusCode int
-	Retryable  bool
-	Message    string
+	StatusCode              int
+	Retryable               bool
+	Message                 string
+	PreviousResponseInvalid bool
 }
 
 func (e *ProviderError) Error() string {
-	return fmt.Sprintf("provider error (status=%d retryable=%v): %s", e.StatusCode, e.Retryable, e.Message)
+	// Never allow credentials to escape through ProviderError.Error().
+	safeMsg := strings.TrimSpace(review.RedactSecrets(e.Message))
+	if safeMsg == "" {
+		return fmt.Sprintf("provider error (status=%d retryable=%v)", e.StatusCode, e.Retryable)
+	}
+	return fmt.Sprintf("provider error (status=%d retryable=%v): %s", e.StatusCode, e.Retryable, safeMsg)
 }
 
 type Provider interface {
@@ -214,7 +222,7 @@ func (p *OpenAICompatible) Complete(ctx context.Context, req CompletionRequest, 
 				Message:    "provider cross-origin redirect blocked",
 			}
 		}
-		return CompletionResponse{}, &ProviderError{Retryable: true, Message: err.Error()}
+		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "provider request failed"}
 	}
 	defer resp.Body.Close()
 
@@ -227,12 +235,12 @@ func (p *OpenAICompatible) Complete(ctx context.Context, req CompletionRequest, 
 	}
 
 	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		retryable := resp.StatusCode == 429 || resp.StatusCode >= 500
 		return CompletionResponse{}, &ProviderError{
 			StatusCode: resp.StatusCode,
 			Retryable:  retryable,
-			Message:    strings.TrimSpace(string(b)),
+			Message:    fmt.Sprintf("provider returned HTTP %d", resp.StatusCode),
 		}
 	}
 

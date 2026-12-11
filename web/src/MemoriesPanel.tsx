@@ -1,24 +1,27 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { correctMemory, createMemory, deleteMemory, listOrSearchMemories } from './api';
+import { correctMemory, createMemory, deleteMemory, listOrSearchMemories, migrateQuarantinedMemory } from './api';
 import type { Memory } from './types';
 
 interface MemoriesPanelProps {
+  sessionId: string;
   initialMemories: Memory[];
   onChanged: () => Promise<void>;
   onError: (msg: string) => void;
 }
 
-export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesPanelProps) {
+export function MemoriesPanel({ sessionId, initialMemories, onChanged, onError }: MemoriesPanelProps) {
   const [memories, setMemories] = useState<Memory[]>(initialMemories);
   const [query, setQuery] = useState('');
   const [scopeFilter, setScopeFilter] = useState('');
   const [catFilter, setCatFilter] = useState('');
   const [busy, setBusy] = useState(false);
+  const [showQuarantined, setShowQuarantined] = useState(false);
+  const [migrationTargets, setMigrationTargets] = useState<Record<string, string>>({});
+  const [migrationConfirmed, setMigrationConfirmed] = useState<Record<string, boolean>>({});
 
   // Create form
   const [category, setCategory] = useState('fact');
-  const [scope, setScope] = useState('session:default');
   const [keyName, setKeyName] = useState('');
   const [source, setSource] = useState('user');
   const [content, setContent] = useState('');
@@ -28,28 +31,34 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
   const [correctContent, setCorrectContent] = useState('');
 
   useEffect(() => {
-    if (!query && !scopeFilter && !catFilter) {
+    if (!showQuarantined && !query && !scopeFilter && !catFilter) {
       setMemories(initialMemories);
     }
-  }, [initialMemories, query, scopeFilter, catFilter]);
+  }, [initialMemories, query, scopeFilter, catFilter, showQuarantined]);
 
   const runSearch = useCallback(async () => {
     setBusy(true);
     onError('');
     try {
-      const res = await listOrSearchMemories({
-        q: query.trim() || undefined,
-        scope: scopeFilter.trim() || undefined,
-        category: catFilter.trim() || undefined,
-        limit: 25,
-      });
+      const res = showQuarantined
+        ? await listOrSearchMemories({
+            include_quarantined: true,
+            limit: 100,
+          })
+        : await listOrSearchMemories({
+            session_id: sessionId,
+            q: query.trim() || undefined,
+            scope: scopeFilter.trim() || undefined,
+            category: catFilter.trim() || undefined,
+            limit: 25,
+          });
       setMemories(res.memories);
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to query memories');
     } finally {
       setBusy(false);
     }
-  }, [query, scopeFilter, catFilter, onError]);
+  }, [sessionId, query, scopeFilter, catFilter, showQuarantined, onError]);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -59,7 +68,7 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
     try {
       await createMemory({
         category: category.trim() || 'fact',
-        scope: scope.trim() || 'session:default',
+        session_id: sessionId,
         key: keyName.trim() || undefined,
         source: source.trim() || 'user',
         content: content.trim(),
@@ -108,6 +117,47 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
     }
   };
 
+  const handleMigrate = async (id: string) => {
+    const targetSessionID = migrationTargets[id]?.trim() || '';
+    if (!targetSessionID || !migrationConfirmed[id] || busy) return;
+    setBusy(true);
+    onError('');
+    try {
+      await migrateQuarantinedMemory(id, targetSessionID, true);
+      setMigrationTargets((prev) => ({ ...prev, [id]: '' }));
+      setMigrationConfirmed((prev) => ({ ...prev, [id]: false }));
+      await onChanged();
+      await runSearch();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to migrate legacy memory');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleQuarantineReview = async () => {
+    const next = !showQuarantined;
+    setShowQuarantined(next);
+    setQuery('');
+    setScopeFilter('');
+    setCatFilter('');
+    if (!next) {
+      setMemories(initialMemories);
+      await onChanged();
+      return;
+    }
+    setBusy(true);
+    onError('');
+    try {
+      const result = await listOrSearchMemories({ include_quarantined: true, limit: 100 });
+      setMemories(result.memories);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to review quarantined memories');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <main className="panel-grid">
       <section className="card">
@@ -133,14 +183,7 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
               </select>
             </div>
             <div className="field" style={{ flex: 1, minWidth: '120px' }}>
-              <label htmlFor="mem-scope">Scope</label>
-              <input
-                id="mem-scope"
-                className="input mono"
-                value={scope}
-                onChange={(e) => setScope(e.target.value)}
-                placeholder="global"
-              />
+              <span className="muted">Session-only memory: {sessionId} (the server creates its canonical isolated scope)</span>
             </div>
           </div>
           <div className="row">
@@ -184,38 +227,53 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
 
       <section className="card">
         <h2>Bounded Memory Search ({memories.length})</h2>
-        <form
-          className="row"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void runSearch();
-          }}
-        >
-          <input
-            className="input"
-            style={{ flex: 2, minWidth: '160px' }}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search Chinese or English substrings..."
-          />
-          <input
-            className="input mono"
-            style={{ flex: 1, minWidth: '100px' }}
-            value={scopeFilter}
-            onChange={(e) => setScopeFilter(e.target.value)}
-            placeholder="scope"
-          />
-          <input
-            className="input mono"
-            style={{ flex: 1, minWidth: '100px' }}
-            value={catFilter}
-            onChange={(e) => setCatFilter(e.target.value)}
-            placeholder="category"
-          />
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            Search
-          </button>
-        </form>
+        <button type="button" className="btn" disabled={busy} onClick={() => void handleToggleQuarantineReview()}>
+          {showQuarantined ? 'Return to current-session memories' : 'Review isolated legacy memories'}
+        </button>
+        {showQuarantined ? (
+          <div className="field" style={{ gap: '0.5rem' }}>
+            <div className="notice-box">
+              Legacy ownership is unknown. Nothing is assigned automatically; enter a target session
+              ID and explicitly confirm each migration.
+            </div>
+            <button type="button" className="btn" disabled={busy} onClick={() => void runSearch()}>
+              Refresh isolated legacy memories
+            </button>
+          </div>
+        ) : (
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void runSearch();
+            }}
+          >
+            <input
+              className="input"
+              style={{ flex: 2, minWidth: '160px' }}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search Chinese or English substrings..."
+            />
+            <input
+              className="input mono"
+              style={{ flex: 1, minWidth: '100px' }}
+              value={scopeFilter}
+              onChange={(e) => setScopeFilter(e.target.value)}
+              placeholder="scope"
+            />
+            <input
+              className="input mono"
+              style={{ flex: 1, minWidth: '100px' }}
+              value={catFilter}
+              onChange={(e) => setCatFilter(e.target.value)}
+              placeholder="category"
+            />
+            <button type="submit" className="btn btn-primary" disabled={busy}>
+              Search
+            </button>
+          </form>
+        )}
 
         {memories.length === 0 ? (
           <p className="muted">No active memories matched.</p>
@@ -234,7 +292,17 @@ export function MemoriesPanel({ initialMemories, onChanged, onError }: MemoriesP
                 <div className="muted mono">
                   scope={m.scope} · source={m.source || '—'} · {m.id}
                 </div>
-                {correctingId === m.id ? (
+                {m.scope.startsWith('quarantine:legacy:') ? (
+                  <div className="field" style={{ marginTop: '0.35rem' }}>
+                    <p className="muted">This legacy row is isolated because its session cannot be inferred. Review its content before assigning it.</p>
+                    <input className="input mono" value={migrationTargets[m.id] || ''} onChange={(e) => setMigrationTargets((prev) => ({ ...prev, [m.id]: e.target.value }))} placeholder="Explicit target session ID" />
+                    <label className="row"><input type="checkbox" checked={migrationConfirmed[m.id] || false} onChange={(e) => setMigrationConfirmed((prev) => ({ ...prev, [m.id]: e.target.checked }))} /> I reviewed this memory and explicitly chose the target session.</label>
+                    <div className="row">
+                      <button type="button" className="btn btn-primary" disabled={busy || !migrationTargets[m.id]?.trim() || !migrationConfirmed[m.id]} onClick={() => void handleMigrate(m.id)}>Migrate into selected session</button>
+                      <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void handleDelete(m.id)}>Delete isolated memory</button>
+                    </div>
+                  </div>
+                ) : correctingId === m.id ? (
                   <div className="field" style={{ marginTop: '0.35rem' }}>
                     <textarea
                       className="textarea"

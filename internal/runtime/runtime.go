@@ -448,7 +448,7 @@ func (p *configErrorProvider) Complete(_ context.Context, _ provider.CompletionR
 	return provider.CompletionResponse{}, &provider.ProviderError{
 		StatusCode: 400,
 		Retryable:  false,
-		Message:    p.err.Error(),
+		Message:    review.RedactSecrets(p.err.Error()),
 	}
 }
 
@@ -783,6 +783,14 @@ func (r *Runtime) executeTask(taskID string) {
 	}()
 
 	usage := task.Usage
+	// Recovery budget floor: if a previous run crashed or was interrupted mid-turn before
+	// flushing task.Usage, durable tool_invocations and model steps still count against budget.
+	if durableTools, derr := r.store.CountTaskToolInvocations(runCtx, task.ID); derr == nil && durableTools > usage.ToolCalls {
+		usage.ToolCalls = durableTools
+	}
+	if durableSteps, serr := r.store.CountTaskModelSteps(runCtx, task.ID); serr == nil && durableSteps > usage.Steps {
+		usage.Steps = durableSteps
+	}
 	baseDurationMs := task.Usage.DurationMs
 	currentRev := task.Revision
 	lastVerificationBlocker := ""
@@ -945,6 +953,15 @@ func (r *Runtime) executeTask(taskID string) {
 				if runCtx.Err() != nil {
 					return
 				}
+				// Re-check tool/token/cost budget before every side effect; one provider turn can contain a batch.
+				if isToolExecutionBudgetExhausted(usage, task.Budget) {
+					verificationBlocker := ""
+					if completionCheck, checkErr := r.evaluateExecutionCompletion(runCtx, task); checkErr == nil && !completionCheck.Satisfied {
+						verificationBlocker = completionCheck.Feedback
+					}
+					r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, verificationBlocker)
+					return
+				}
 				actionID := stableActionID(task.ID, usage.Steps, i, tc.Name, tc.Arguments)
 				inv, toolRes, toolErr := r.tools.Run(runCtx, tools.ToolContext{
 					SessionID:       task.SessionID,
@@ -966,9 +983,10 @@ func (r *Runtime) executeTask(taskID string) {
 					if errors.Is(toolErr, context.Canceled) || runCtx.Err() != nil {
 						return
 					}
+					safeToolErr := review.RedactSecrets(toolErr.Error())
 					if inv.Status == domain.InvocationReconcilePending {
-						_, _ = r.store.AddStep(context.Background(), task.ID, run.ID, stepKind, "Tool requires reconciliation: "+tc.Name, "failed", toolErr.Error(), "Reconcile external side effect")
-						_, _, _ = r.store.UpdateTaskFromRunWithWakeup(context.Background(), task.ID, run.ID, currentRev, domain.TaskReconcilePending, "Reconcile interrupted tool invocation", toolErr.Error(), usage, &domain.WakeupCondition{Kind: "reconcile", RefID: inv.ActionID})
+						_, _ = r.store.AddStep(context.Background(), task.ID, run.ID, stepKind, "Tool requires reconciliation: "+tc.Name, "failed", safeToolErr, "Reconcile external side effect")
+						_, _, _ = r.store.UpdateTaskFromRunWithWakeup(context.Background(), task.ID, run.ID, currentRev, domain.TaskReconcilePending, "Reconcile interrupted tool invocation", safeToolErr, usage, &domain.WakeupCondition{Kind: "reconcile", RefID: inv.ActionID})
 						return
 					}
 
@@ -980,8 +998,8 @@ func (r *Runtime) executeTask(taskID string) {
 						repeatFailCount = 1
 					}
 
-					_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Tool failed: "+tc.Name, "failed", toolErr.Error(), "Adjust parameters or retry")
-					errPayload := fmt.Sprintf("ERROR executing %s: %s", tc.Name, toolErr.Error())
+					_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Tool failed: "+tc.Name, "failed", safeToolErr, "Adjust parameters or retry")
+					errPayload := fmt.Sprintf("ERROR executing %s: %s", tc.Name, safeToolErr)
 					_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", errPayload, "", tc.ID, tc.Name)
 					if isResponsesProto {
 						fco := provider.ResponsesFunctionCallOutputItem(tc.ID, errPayload)
@@ -990,7 +1008,7 @@ func (r *Runtime) executeTask(taskID string) {
 					}
 
 					if repeatFailCount >= maxRepeatFailureCount {
-						reason := fmt.Sprintf("tool %s failed %d consecutive times with identical arguments: %s", tc.Name, repeatFailCount, toolErr.Error())
+						reason := fmt.Sprintf("tool %s failed %d consecutive times with identical arguments: %s", tc.Name, repeatFailCount, safeToolErr)
 						r.failRun(task.ID, run.ID, currentRev, "Stopped repeated failing action", reason, usage)
 						return
 					}
@@ -1094,7 +1112,16 @@ func (r *Runtime) executeTask(taskID string) {
 }
 
 func isBudgetExhausted(usage domain.TaskUsage, budget domain.TaskBudget) bool {
-	return usage.Steps >= budget.MaxSteps || usage.ToolCalls >= budget.MaxToolCalls || (usage.TokensIn+usage.TokensOut) >= budget.MaxTokens
+	return (budget.MaxSteps > 0 && usage.Steps >= budget.MaxSteps) ||
+		(budget.MaxToolCalls > 0 && usage.ToolCalls >= budget.MaxToolCalls) ||
+		(budget.MaxTokens > 0 && (usage.TokensIn+usage.TokensOut) >= budget.MaxTokens) ||
+		(budget.MaxCostUSD > 0 && usage.CostUSD >= budget.MaxCostUSD)
+}
+
+func isToolExecutionBudgetExhausted(usage domain.TaskUsage, budget domain.TaskBudget) bool {
+	return (budget.MaxToolCalls > 0 && usage.ToolCalls >= budget.MaxToolCalls) ||
+		(budget.MaxTokens > 0 && (usage.TokensIn+usage.TokensOut) >= budget.MaxTokens) ||
+		(budget.MaxCostUSD > 0 && usage.CostUSD >= budget.MaxCostUSD)
 }
 
 func (r *Runtime) failBudgetExhausted(taskID, runID string, expectedRev int64, usage domain.TaskUsage, budget domain.TaskBudget, verificationBlocker string) {
@@ -1104,7 +1131,7 @@ func (r *Runtime) failBudgetExhausted(taskID, runID string, expectedRev int64, u
 		usage.TokensIn+usage.TokensOut, budget.MaxTokens,
 	)
 	if strings.TrimSpace(verificationBlocker) != "" {
-		reason += "; completion blocked by unsatisfied verification evidence: " + strings.TrimSpace(verificationBlocker)
+		reason += "; completion blocked by unsatisfied verification evidence: " + strings.TrimSpace(review.RedactSecrets(verificationBlocker))
 	}
 	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", "Budget exhausted", "failed", reason, "")
 	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
@@ -1114,8 +1141,9 @@ func (r *Runtime) failBudgetExhausted(taskID, runID string, expectedRev int64, u
 }
 
 func (r *Runtime) failRun(taskID, runID string, expectedRev int64, title, reason string, usage domain.TaskUsage) {
-	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", title, "failed", reason, "Inspect error and resume or steer task")
-	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", reason, usage, nil)
+	safeReason := review.RedactSecrets(reason)
+	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", title, "failed", safeReason, "Inspect error and resume or steer task")
+	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", safeReason, usage, nil)
 	if wokenParentID != "" {
 		r.Enqueue(wokenParentID)
 	}
@@ -1589,6 +1617,9 @@ func isPreviousResponseRecoveryError(err error) bool {
 	var pe *provider.ProviderError
 	if !errors.As(err, &pe) {
 		return false
+	}
+	if pe.PreviousResponseInvalid {
+		return true
 	}
 	if pe.StatusCode != 400 && pe.StatusCode != 404 {
 		return false

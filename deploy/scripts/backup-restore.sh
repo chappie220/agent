@@ -281,41 +281,61 @@ case "$ACTION" in
 		fi
 
 		PRE_DIR="${DATA_DIR}.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
-		ROLLBACK_NEEDED=1
+		DB_MODIFIED=0
+		ORIG_DB_SAVED=0
+		ORIG_WAL_SAVED=0
+		ORIG_SHM_SAVED=0
 		cleanup_and_rollback() {
-			if [ "$ROLLBACK_NEEDED" -eq 1 ]; then
-				echo "warning: restore failed; rolling back live database from ${PRE_DIR}" >&2
-				rm -f "${DB_PATH}.restoring"
-				if [ -f "${PRE_DIR}/agent.db" ]; then
-					rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
-					if sqlite3 "${PRE_DIR}/agent.db" ".timeout 10000" ".backup '${DB_PATH}.rollback'" >/dev/null 2>&1; then
-						mv -f "${DB_PATH}.rollback" "$DB_PATH" || true
-					fi
+			trap - EXIT INT TERM
+			rm -f "${DB_PATH}.restoring"
+			if [ "$DB_MODIFIED" -eq 1 ]; then
+				DB_MODIFIED=0
+				if check_no_active_db_process "$DB_PATH"; then
+					echo "warning: formal database changed; restoring preserved original files from ${PRE_DIR}" >&2
+					[ ! -e "$DB_PATH" ] || mv "$DB_PATH" "${PRE_DIR}/failed-agent.db" || true
+					[ ! -e "${DB_PATH}-wal" ] || mv "${DB_PATH}-wal" "${PRE_DIR}/failed-agent.db-wal" || true
+					[ ! -e "${DB_PATH}-shm" ] || mv "${DB_PATH}-shm" "${PRE_DIR}/failed-agent.db-shm" || true
+					[ "$ORIG_DB_SAVED" -ne 1 ] || mv "${PRE_DIR}/original-agent.db" "$DB_PATH" || true
+					[ "$ORIG_WAL_SAVED" -ne 1 ] || mv "${PRE_DIR}/original-agent.db-wal" "${DB_PATH}-wal" || true
+					[ "$ORIG_SHM_SAVED" -ne 1 ] || mv "${PRE_DIR}/original-agent.db-shm" "${DB_PATH}-shm" || true
+				else
+					echo "error: active DB process prevents rollback; preserved files remain in ${PRE_DIR}" >&2
 				fi
 			fi
 			rm -f "$MAINT_LOCK"
 		}
 		trap cleanup_and_rollback EXIT INT TERM
 
-		# Re-verify no active process after acquiring maintenance lock.
-		check_no_active_db_process "$DB_PATH"
-
+		# Preparation phase: snapshot the live DB, stage the restore, and verify the
+		# live DB has not changed since the snapshot. Failures here never roll back
+		# or touch the formal DB/WAL/SHM files.
+		mkdir -p "$PRE_DIR"
+		chmod 0700 "$PRE_DIR"
+		BASE_DB_PRESENT=0
 		if [ -f "$DB_PATH" ]; then
-			mkdir -p "$PRE_DIR"
-			chmod 0700 "$PRE_DIR"
+			BASE_DB_PRESENT=1
 			sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${PRE_DIR}/agent.db'"
 			check_integrity "${PRE_DIR}/agent.db"
 		fi
-
-		# Stage a clean self-contained SQLite file and verify integrity BEFORE replacing live DB.
 		sqlite3 "${RESTORE_SRC}/agent.db" ".timeout 10000" ".backup '${DB_PATH}.restoring'"
 		check_integrity "${DB_PATH}.restoring"
-
-		# Immediately re-verify no active DB process right before replacing live agent.db.
 		check_no_active_db_process "$DB_PATH"
+		if [ "$BASE_DB_PRESENT" -eq 1 ]; then
+			if [ ! -f "$DB_PATH" ]; then echo "error: live database disappeared after safety snapshot; refusing restore" >&2; exit 1; fi
+			sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${PRE_DIR}/agent.db.recheck'"
+			if ! cmp -s "${PRE_DIR}/agent.db" "${PRE_DIR}/agent.db.recheck"; then echo "error: live database changed after safety snapshot; refusing restore" >&2; exit 1; fi
+		else
+			if [ -e "$DB_PATH" ]; then echo "error: live database appeared after safety snapshot; refusing restore" >&2; exit 1; fi
+		fi
 
-		rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
-		mv -f "${DB_PATH}.restoring" "$DB_PATH"
+		# Formal replacement phase. Preserve the exact original DB and any existing
+		# SQLite sidecars by rename; never unlink WAL/SHM as part of replacement.
+		check_no_active_db_process "$DB_PATH"
+		if [ -e "$DB_PATH" ]; then mv "$DB_PATH" "${PRE_DIR}/original-agent.db"; ORIG_DB_SAVED=1; DB_MODIFIED=1; fi
+		if [ -e "${DB_PATH}-wal" ]; then mv "${DB_PATH}-wal" "${PRE_DIR}/original-agent.db-wal"; ORIG_WAL_SAVED=1; DB_MODIFIED=1; fi
+		if [ -e "${DB_PATH}-shm" ]; then mv "${DB_PATH}-shm" "${PRE_DIR}/original-agent.db-shm"; ORIG_SHM_SAVED=1; DB_MODIFIED=1; fi
+		mv "${DB_PATH}.restoring" "$DB_PATH"
+		DB_MODIFIED=1
 		check_integrity "$DB_PATH"
 
 		if [ -f "${RESTORE_SRC}/artifacts.tar.gz" ]; then
@@ -325,7 +345,7 @@ case "$ACTION" in
 			tar -C "$DATA_DIR" -xzf "${RESTORE_SRC}/skills.tar.gz"
 		fi
 
-		ROLLBACK_NEEDED=0
+		DB_MODIFIED=0
 		echo "Restore completed into ${DATA_DIR} (pre-restore backup at ${PRE_DIR}). Start new-agent and check /api/health."
 		;;
 esac

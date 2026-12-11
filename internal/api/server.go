@@ -25,6 +25,7 @@ import (
 
 	"github.com/local/new-agent/internal/config"
 	"github.com/local/new-agent/internal/domain"
+	"github.com/local/new-agent/internal/review"
 	"github.com/local/new-agent/internal/runtime"
 	"github.com/local/new-agent/internal/store"
 )
@@ -108,6 +109,7 @@ func (s *Server) registerRoutes() {
 
 	// Authenticated API endpoints
 	s.mux.HandleFunc("GET /api/snapshot", s.requireAuth(s.handleSnapshot))
+	s.mux.HandleFunc("GET /api/messages", s.requireAuth(s.handleListMessageHistory))
 	s.mux.HandleFunc("GET /api/sessions", s.requireAuth(s.handleListSessions))
 	s.mux.HandleFunc("POST /api/sessions", s.requireAuth(s.handleCreateSession))
 	s.mux.HandleFunc("GET /api/tasks", s.requireAuth(s.handleListTasks))
@@ -132,6 +134,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/memories", s.requireAuth(s.handleCreateMemory))
 	s.mux.HandleFunc("GET /api/memories/{id}", s.requireAuth(s.handleGetMemory))
 	s.mux.HandleFunc("POST /api/memories/{id}/correct", s.requireAuth(s.handleCorrectMemory))
+	s.mux.HandleFunc("POST /api/memories/{id}/migrate", s.requireAuth(s.handleMigrateQuarantinedMemory))
 	s.mux.HandleFunc("DELETE /api/memories/{id}", s.requireAuth(s.handleDeleteMemory))
 	s.mux.HandleFunc("GET /api/skills", s.requireAuth(s.handleListSkills))
 	s.mux.HandleFunc("POST /api/skills", s.requireAuth(s.handleCreateSkill))
@@ -1168,7 +1171,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]any{
 		"code":  code,
-		"error": msg,
+		"error": review.RedactSecrets(msg),
 	})
 }
 

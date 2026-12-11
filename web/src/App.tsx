@@ -8,6 +8,7 @@ import {
   createTask,
   deleteSchedule,
   getAuthStatus,
+  getMessageHistory,
   getSnapshot,
   getTaskDetail,
   logout,
@@ -55,6 +56,9 @@ export function App() {
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const loadedOlderMessagesRef = useRef(false);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [personas, setPersonas] = useState<AgentPersona[]>([]);
   const [activePersona, setActivePersona] = useState<AgentPersona | null>(null);
@@ -120,12 +124,22 @@ export function App() {
 
   const refreshSnapshot = useCallback(async () => {
     try {
-      const snap = await getSnapshot('default');
+      const [snap, history] = await Promise.all([getSnapshot('default'), getMessageHistory('default', 100)]);
       setAppName(snap.app_name || 'new-agent');
       setLatestSeq(snap.latest_seq);
       latestSeqRef.current = snap.latest_seq;
       setTasks(snap.tasks);
-      setMessages(snap.messages);
+      if (loadedOlderMessagesRef.current) {
+        setMessages((current) => {
+          if (current.length === 0) return history.messages;
+          const seen = new Set(current.map((m) => m.id));
+          const appended = history.messages.filter((m) => !seen.has(m.id));
+          return appended.length > 0 ? [...current, ...appended] : current;
+        });
+      } else {
+        setMessages(history.messages);
+        setHasOlderMessages(history.has_more);
+      }
       setSchedules(snap.schedules ?? []);
       setPersonas(snap.personas ?? []);
       setActivePersona(snap.active_persona ?? null);
@@ -265,6 +279,7 @@ export function App() {
         'memory.created',
         'memory.corrected',
         'memory.deleted',
+        'memory.legacy_migrated',
         'skill.created',
         'skill.updated',
         'skill.deleted',
@@ -495,11 +510,37 @@ export function App() {
     }
   };
 
+  const loadOlderMessages = async () => {
+    if (loadingOlderMessages || !hasOlderMessages || messages.length === 0) return;
+    const first = messages[0];
+    setLoadingOlderMessages(true);
+    setBannerError('');
+    try {
+      const page = await getMessageHistory('default', 100, { created_at: first.created_at, id: first.id });
+      loadedOlderMessagesRef.current = true;
+      setMessages((current) => {
+        const seen = new Set<string>();
+        return [...page.messages, ...current].filter((message) => {
+          if (seen.has(message.id)) return false;
+          seen.add(message.id);
+          return true;
+        });
+      });
+      setHasOlderMessages(page.has_more);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to load older messages');
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  };
+
   const handleLogout = async () => {
     await logout();
     setAuthenticated(false);
     setTasks([]);
     setMessages([]);
+    setHasOlderMessages(false);
+    loadedOlderMessagesRef.current = false;
     setSchedules([]);
     setPersonas([]);
     setActivePersona(null);
@@ -711,6 +752,7 @@ export function App() {
         />
       ) : view === 'memories' ? (
         <MemoriesPanel
+          sessionId="default"
           initialMemories={memories}
           onChanged={refreshSnapshot}
           onError={setBannerError}
@@ -1202,11 +1244,16 @@ export function App() {
             )}
 
             <h3>Session Feed ({messages.length})</h3>
+            {hasOlderMessages && (
+              <button type="button" className="btn" disabled={loadingOlderMessages} onClick={() => void loadOlderMessages()}>
+                {loadingOlderMessages ? 'Loading…' : 'Load older messages'}
+              </button>
+            )}
             {messages.length === 0 ? (
               <p className="muted">No messages recorded in this session yet.</p>
             ) : (
               <div className="message-list">
-                {messages.slice(-20).map((m) => (
+                {messages.map((m) => (
                   <div key={m.id} className={`message-bubble role-${m.role}`}>
                     <div className="muted" style={{ marginBottom: '0.2rem' }}>
                       {m.role}

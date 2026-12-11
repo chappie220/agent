@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -510,5 +512,292 @@ func TestAPIRejectsPlaceholderSecretsReportsPairingWriteErrorAndEnvLockedProvide
 	_ = respPut.Body.Close()
 	if respPut.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict when modifying env-locked model, got %d", respPut.StatusCode)
+	}
+}
+
+func TestAPI401EchoRedactionQuarantineMigrationAndMessagePagination(t *testing.T) {
+	const secret = "sk-e2e-401-secret-token"
+	const echoed = "Bearer sk-e2e-401-secret-token Authorization: Bearer sk-e2e-401-secret-token"
+
+	upstream401 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = fmt.Fprintf(w, `{"error":{"message":%q}}`, echoed)
+	}))
+	defer upstream401.Close()
+
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "workspace")
+	st, err := store.Open(filepath.Join(dir, "agent.db"), filepath.Join(dir, "artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	tr, err := tools.NewRunner(st, wsDir, 1)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	cfg := config.Config{
+		AppName:         "redaction-quarantine-pages-test",
+		DataDir:         dir,
+		WorkspaceDir:    wsDir,
+		MaxAgentTurns:   1,
+		MaxHeavyTools:   1,
+		PairingCode:     "valid-pair-code-8888",
+		AuthSecret:      "valid-auth-secret-fedcba9876543210",
+		DefaultProvider: "openai-compatible",
+		DefaultProtocol: "chat_completions",
+		DefaultBaseURL:  upstream401.URL + "/v1",
+		DefaultModel:    "test-model",
+		DefaultAPIKey:   secret,
+	}
+	rt := runtime.New(cfg, st, tr)
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("start runtime: %v", err)
+	}
+	defer rt.Stop()
+
+	fakeWeb := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}
+	srv, err := NewServer(cfg, st, rt, fakeWeb)
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pairResp, err := http.Post(ts.URL+"/api/auth/pair", "application/json", bytes.NewBufferString(`{"pairing_code":"valid-pair-code-8888"}`))
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	var pairData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairData)
+	_ = pairResp.Body.Close()
+
+	doReq := func(method, path, body string) (*http.Response, string) {
+		t.Helper()
+		var rdr *bytes.Buffer
+		if body != "" {
+			rdr = bytes.NewBufferString(body)
+		} else {
+			rdr = bytes.NewBuffer(nil)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rdr)
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+pairData.Token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var out bytes.Buffer
+		_, _ = out.ReadFrom(resp.Body)
+		return resp, out.String()
+	}
+
+	// 1. 401 echo redaction across Chat Completions and Responses API into SQLite, events, and REST APIs.
+	for _, proto := range []struct {
+		name     string
+		provider string
+		protocol string
+	}{
+		{name: "chat", provider: "openai-compatible", protocol: "chat_completions"},
+		{name: "responses", provider: "openai", protocol: "responses"},
+	} {
+		putResp, putBody := doReq(http.MethodPut, "/api/settings/provider", fmt.Sprintf(
+			`{"name":%q,"protocol":%q,"base_url":%q,"model":"gpt-6-luna"}`,
+			proto.provider, proto.protocol, upstream401.URL+"/v1",
+		))
+		if putResp.StatusCode != http.StatusOK {
+			t.Fatalf("update provider %s failed: %d %s", proto.name, putResp.StatusCode, putBody)
+		}
+		createResp, createBody := doReq(http.MethodPost, "/api/tasks", fmt.Sprintf(
+			`{"session_id":"err-%s","mode":"conversation","goal":"trigger 401 echo"}`, proto.name,
+		))
+		if createResp.StatusCode != http.StatusCreated {
+			t.Fatalf("create task %s failed: %d %s", proto.name, createResp.StatusCode, createBody)
+		}
+		var created struct {
+			Task domain.Task `json:"task"`
+		}
+		_ = json.Unmarshal([]byte(createBody), &created)
+		deadline := time.Now().Add(5 * time.Second)
+		var detailBody string
+		for time.Now().Before(deadline) {
+			_, detailBody = doReq(http.MethodGet, "/api/tasks/"+created.Task.ID, "")
+			var det struct {
+				Task domain.Task `json:"task"`
+			}
+			_ = json.Unmarshal([]byte(detailBody), &det)
+			if det.Task.Status == domain.TaskFailed {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_, snapBody := doReq(http.MethodGet, "/api/snapshot?session_id=err-"+proto.name, "")
+		events, err := st.ListEventsSince(context.Background(), 0, 500)
+		if err != nil {
+			t.Fatalf("list events: %v", err)
+		}
+		evRaw, _ := json.Marshal(events)
+		for _, surface := range []struct {
+			label string
+			text  string
+		}{
+			{"task_detail", detailBody},
+			{"snapshot", snapBody},
+			{"events", string(evRaw)},
+		} {
+			for _, forbidden := range []string{secret, "Authorization", "Bearer", echoed} {
+				if strings.Contains(surface.text, forbidden) {
+					t.Fatalf("%s (%s) leaked %q: %s", surface.label, proto.name, forbidden, surface.text)
+				}
+			}
+		}
+	}
+
+	// 2. Quarantined legacy memory review + explicit migration without inferred ownership.
+	quar, err := st.CreateMemory(context.Background(), store.CreateMemoryInput{
+		Category: "fact",
+		Scope:    "quarantine:legacy:session:alpha",
+		Key:      "legacy_pref",
+		Content:  "AMBIGUOUS_LEGACY_OWNER_FACT",
+		Source:   "legacy_migration",
+	})
+	if err != nil {
+		t.Fatalf("seed quarantined memory: %v", err)
+	}
+	if resp, _ := doReq(http.MethodGet, "/api/memories?include_quarantined=true&session_id=alpha", ""); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when combining include_quarantined with session_id, got %d", resp.StatusCode)
+	}
+	qResp, qBody := doReq(http.MethodGet, "/api/memories?include_quarantined=true", "")
+	if qResp.StatusCode != http.StatusOK || !strings.Contains(qBody, "AMBIGUOUS_LEGACY_OWNER_FACT") {
+		t.Fatalf("expected quarantined memory in owner review list, got %d %s", qResp.StatusCode, qBody)
+	}
+	// Migration without confirm=true or without explicit target_session_id MUST fail closed.
+	if resp, _ := doReq(http.MethodPost, "/api/memories/"+quar.ID+"/migrate", `{"target_session_id":"alpha","confirm":false}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirm=false, got %d", resp.StatusCode)
+	}
+	if resp, _ := doReq(http.MethodPost, "/api/memories/"+quar.ID+"/migrate", `{"target_session_id":"","confirm":true}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when target_session_id empty, got %d", resp.StatusCode)
+	}
+	migResp, migBody := doReq(http.MethodPost, "/api/memories/"+quar.ID+"/migrate", `{"target_session_id":"alpha","confirm":true}`)
+	if migResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for confirmed explicit migration, got %d %s", migResp.StatusCode, migBody)
+	}
+	var migOut struct {
+		Memory domain.Memory `json:"memory"`
+	}
+	_ = json.Unmarshal([]byte(migBody), &migOut)
+	if migOut.Memory.Scope != store.CanonicalSessionMemoryScope("alpha") {
+		t.Fatalf("expected migrated scope %q, got %q", store.CanonicalSessionMemoryScope("alpha"), migOut.Memory.Scope)
+	}
+	// Quarantined list must no longer include the superseded legacy row; alpha sees it, session:alpha does not.
+	_, qAfter := doReq(http.MethodGet, "/api/memories?include_quarantined=true", "")
+	if strings.Contains(qAfter, quar.ID) {
+		t.Fatalf("superseded quarantined row %s still returned in include_quarantined: %s", quar.ID, qAfter)
+	}
+	_, alphaList := doReq(http.MethodGet, "/api/memories?session_id=alpha", "")
+	if !strings.Contains(alphaList, "AMBIGUOUS_LEGACY_OWNER_FACT") {
+		t.Fatalf("migrated memory missing from alpha session: %s", alphaList)
+	}
+	_, prefixedList := doReq(http.MethodGet, "/api/memories?session_id=session:alpha", "")
+	if strings.Contains(prefixedList, "AMBIGUOUS_LEGACY_OWNER_FACT") {
+		t.Fatalf("migrated alpha memory leaked into session:alpha: %s", prefixedList)
+	}
+
+	// 3. Stable newest-first GET /api/messages pagination across >1000 messages with identical timestamps.
+	const pageSession = "api-history-1050"
+	const totalMsgs = 1050
+	if _, err := st.EnsureSession(context.Background(), pageSession, ""); err != nil {
+		t.Fatalf("ensure pageSession: %v", err)
+	}
+	tx, err := st.DB().BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	tsStr := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	for i := 0; i < totalMsgs; i++ {
+		id := fmt.Sprintf("apimsg-%04d", i)
+		role := "tool"
+		content := fmt.Sprintf("hist-%04d", i)
+		if i == totalMsgs-2 {
+			role, content = "user", "api-latest-user"
+		}
+		if i == totalMsgs-1 {
+			role, content = "assistant", "api-latest-assistant"
+		}
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO messages(id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at) VALUES (?, ?, '', ?, ?, '', '', '', ?)`, id, pageSession, role, content, tsStr); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("insert message %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit messages: %v", err)
+	}
+
+	// Partial cursor or out-of-range limit must fail with 400.
+	if resp, _ := doReq(http.MethodGet, "/api/messages?session_id="+pageSession+"&before_id=apimsg-0500", ""); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for partial cursor, got %d", resp.StatusCode)
+	}
+	if resp, _ := doReq(http.MethodGet, "/api/messages?session_id="+pageSession+"&limit=500", ""); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range limit, got %d", resp.StatusCode)
+	}
+
+	seenIDs := make(map[string]bool, totalMsgs)
+	beforeAt, beforeID := "", ""
+	for pageNum := 0; pageNum < 25; pageNum++ {
+		q := url.Values{"session_id": {pageSession}, "limit": {"100"}}
+		if beforeAt != "" {
+			q.Set("before_created_at", beforeAt)
+			q.Set("before_id", beforeID)
+		}
+		resp, body := doReq(http.MethodGet, "/api/messages?"+q.Encode(), "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/messages page %d failed: %d %s", pageNum, resp.StatusCode, body)
+		}
+		var page struct {
+			Messages   []domain.Message `json:"messages"`
+			HasMore    bool             `json:"has_more"`
+			NextBefore *struct {
+				CreatedAt string `json:"created_at"`
+				ID        string `json:"id"`
+			} `json:"next_before"`
+		}
+		if err := json.Unmarshal([]byte(body), &page); err != nil {
+			t.Fatalf("decode page %d: %v", pageNum, err)
+		}
+		if pageNum == 0 {
+			n := len(page.Messages)
+			if n != 100 || page.Messages[n-2].Content != "api-latest-user" || page.Messages[n-1].Content != "api-latest-assistant" {
+				t.Fatalf("first page did not keep newest turn in chronological order: len=%d tail=%+v", n, page.Messages[max(0, n-2):])
+			}
+		}
+		for i, m := range page.Messages {
+			if seenIDs[m.ID] {
+				t.Fatalf("duplicate message %s on page %d", m.ID, pageNum)
+			}
+			seenIDs[m.ID] = true
+			if i > 0 && page.Messages[i-1].ID >= m.ID {
+				t.Fatalf("non-chronological page %d: %s >= %s", pageNum, page.Messages[i-1].ID, m.ID)
+			}
+		}
+		if !page.HasMore {
+			break
+		}
+		if page.NextBefore == nil || page.NextBefore.CreatedAt == "" || page.NextBefore.ID == "" {
+			t.Fatalf("missing next_before cursor when has_more=true on page %d", pageNum)
+		}
+		beforeAt = page.NextBefore.CreatedAt
+		beforeID = page.NextBefore.ID
+	}
+	if len(seenIDs) != totalMsgs {
+		t.Fatalf("expected %d unique paged messages via API, got %d", totalMsgs, len(seenIDs))
 	}
 }

@@ -338,6 +338,26 @@ func (s *Store) ListMemories(ctx context.Context, filter MemoryFilter) ([]domain
 
 // SearchMemories executes a strictly bounded search over active (non-deleted, non-superseded)
 // memories. Supports exact and tokenized Chinese/UTF-8 substring matching.
+func (s *Store) ListQuarantinedMemories(ctx context.Context, limit int) ([]domain.Memory, error) {
+	if limit <= 0 || limit > maxMemoryListLimit {
+		limit = maxMemoryListLimit
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT "+memoryCols+" FROM memories WHERE scope LIKE ? AND deleted = 0 AND superseded_by = '' ORDER BY updated_at DESC, id DESC LIMIT ?", MemoryScopeQuarantinePrefix+"%", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.Memory, 0)
+	for rows.Next() {
+		m, scanErr := scanMemory(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) SearchMemories(ctx context.Context, in MemorySearchInput) ([]domain.Memory, error) {
 	limit := in.Limit
 	if limit <= 0 {
@@ -452,6 +472,56 @@ func (s *Store) SearchMemories(ctx context.Context, in MemorySearchInput) ([]dom
 // CorrectMemory creates a new versioned memory row superseding an existing active memory.
 // The old record remains in SQLite for audit history with superseded_by pointing to the new ID
 // and is excluded from default active queries/search.
+func (s *Store) MigrateQuarantinedMemory(ctx context.Context, id, targetSessionID string) (domain.Memory, error) {
+	targetScope := CanonicalSessionMemoryScope(targetSessionID)
+	if targetScope == "" || !IsCanonicalSessionMemoryScope(targetScope) {
+		return domain.Memory{}, fmt.Errorf("%w: explicit target session_id is required", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(targetScope) > maxMemoryScopeRunes {
+		return domain.Memory{}, fmt.Errorf("%w: memory scope exceeds %d characters", ErrInvalidInput, maxMemoryScopeRunes)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Memory{}, err
+	}
+	oldMem, err := scanMemory(tx.QueryRowContext(ctx, "SELECT "+memoryCols+" FROM memories WHERE id = ?", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Rollback()
+		return domain.Memory{}, ErrNotFound
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return domain.Memory{}, err
+	}
+	if !IsQuarantinedMemoryScope(oldMem.Scope) || oldMem.Deleted || oldMem.SupersededBy != "" {
+		_ = tx.Rollback()
+		return domain.Memory{}, fmt.Errorf("%w: only active quarantined legacy memories can be migrated", ErrInvalidTransition)
+	}
+	now := time.Now().UTC()
+	newMem := domain.Memory{ID: "mem_" + uuid.NewString()[:12], Category: oldMem.Category, Scope: targetScope, Key: oldMem.Key, Content: oldMem.Content, Source: oldMem.Source, Version: oldMem.Version + 1, CreatedAt: now, UpdatedAt: now}
+	_, err = tx.ExecContext(ctx, "INSERT INTO memories(id, category, scope, key_name, content, source, version, superseded_by, deleted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?)", newMem.ID, newMem.Category, newMem.Scope, newMem.Key, newMem.Content, newMem.Source, newMem.Version, nowStr(now), nowStr(now))
+	if err != nil {
+		_ = tx.Rollback()
+		return domain.Memory{}, err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE memories SET superseded_by = ?, updated_at = ? WHERE id = ?", newMem.ID, nowStr(now), oldMem.ID); err != nil {
+		_ = tx.Rollback()
+		return domain.Memory{}, err
+	}
+	ev, err := s.emitEventTx(tx, "", "", "", "memory.legacy_migrated", map[string]any{"old_id": oldMem.ID, "old_scope": oldMem.Scope, "memory": newMem})
+	if err != nil {
+		_ = tx.Rollback()
+		return domain.Memory{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.Memory{}, err
+	}
+	s.broadcast(ev)
+	return newMem, nil
+}
+
 func (s *Store) CorrectMemory(ctx context.Context, oldID, newContent, newSource string) (domain.Memory, error) {
 	content := strings.TrimSpace(newContent)
 	if content == "" {

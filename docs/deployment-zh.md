@@ -109,10 +109,10 @@ doas sh deploy/scripts/upgrade-alpine-arm64.sh \
 
 ## 6. 备份与恢复
 
-使用独立备份脚本或升级自动产生的备份目录进行恢复：
+使用独立备份脚本或升级自动产生的备份目录进行恢复（强制要求安装 `sqlite3`，使用在线 `.backup` API 与 `PRAGMA integrity_check`，禁止在 WAL 可能活跃时直接 `cp` 主库文件）：
 
 ```sh
-# 预演恢复
+# 预演恢复（严格校验 SHA256SUMS 含 agent.db、完整性校验与活跃进程检查）
 sh deploy/scripts/restore-alpine-arm64.sh \
   --backup-dir /var/backups/new-agent/upgrade-YYYYMMDDTHHMMSSZ \
   --dry-run
@@ -122,7 +122,10 @@ doas sh deploy/scripts/restore-alpine-arm64.sh \
   --backup-dir /var/backups/new-agent/upgrade-YYYYMMDDTHHMMSSZ
 ```
 
-恢复前会自动保存当前状态快照；若恢复失败将自动回滚。
+恢复采用严格两阶段设计：
+1. **准备阶段**：获取独占 `${DATA_DIR}/.maintenance.lock`（OpenRC `start_pre()` 检测到该锁将拒绝重启服务）、校验活跃进程、通过 `sqlite3 .backup` 保存当前状态快照并暂存目标库；正式替换前会再次校验活跃进程并重检 live 库是否相对快照发生并发写入漂移——若检测到并发写入，立即拒绝替换且**不触碰**正式 DB/WAL/SHM。
+2. **正式替换与回滚阶段**：通过 `mv` 保留原 DB 与任何已有 `-wal`/`-shm` 伴随文件（绝不直接删除），替换后执行 `PRAGMA integrity_check`；仅在正式替换阶段失败时才将保留的原文件回滚恢复。
+> 边界说明：`/proc` 与 `fuser` 检查为时点检查，并非内核级排他锁；运维恢复时应确保无未受管外部进程访问 `NEW_AGENT_DATA_DIR`。
 
 ## 7. 安全卸载（默认保留全部用户数据）
 
