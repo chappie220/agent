@@ -159,6 +159,36 @@ func TestVariableWidthRFC3339NanoOrderingAndReconnectGapFill(t *testing.T) {
 		t.Fatalf("unexpected forward page after m2: hasMore=%v len=%d got=%+v", hasMore, len(afterM2), afterM2)
 	}
 
+	// Verify timezone-offset RFC3339 legacy rows (e.g. +08:00) normalize cleanly via migration postHook.
+	const tzSession = "tz-offset-norm"
+	if _, err := st.EnsureSession(ctx, tzSession, ""); err != nil {
+		t.Fatalf("ensure tzSession: %v", err)
+	}
+	// 20:00:00.2+08:00 == 12:00:00.200000000Z (MUST sort before 12:00:00.5Z!)
+	if _, err := st.db.ExecContext(ctx,
+		`INSERT INTO messages(id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at)
+		 VALUES ('tz1', ?, '', 'user', 'offset-first', '', '', '', '2026-12-10T20:00:00.2+08:00'),
+		        ('tz2', ?, '', 'assistant', 'utc-second', '', '', '', '2026-12-10T12:00:00.5Z')`,
+		tzSession, tzSession,
+	); err != nil {
+		t.Fatalf("insert offset rows: %v", err)
+	}
+	txNorm, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin norm tx: %v", err)
+	}
+	if err := normalizeLegacyMessageTimestampsTx(txNorm); err != nil {
+		_ = txNorm.Rollback()
+		t.Fatalf("normalizeLegacyMessageTimestampsTx: %v", err)
+	}
+	if err := txNorm.Commit(); err != nil {
+		t.Fatalf("commit norm tx: %v", err)
+	}
+	tzGot, err := st.ListMessages(ctx, tzSession, 10)
+	if err != nil || len(tzGot) != 2 || tzGot[0].ID != "tz1" || tzGot[1].ID != "tz2" {
+		t.Fatalf("expected offset timestamp tz1 before tz2 after normalization, got %+v err=%v", tzGot, err)
+	}
+
 	// 2. Reconnect gap regression: 200 messages loaded, 150 arrive during disconnect ->
 	// forward cursor gap-fill yields all 350 with zero omissions and zero duplicates.
 	const gapSession = "reconnect-gap-350"

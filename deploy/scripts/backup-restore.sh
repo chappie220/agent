@@ -342,16 +342,25 @@ recover_from_journal() {
 			mkdir -p "${STATE_DIR}/failed"
 			chmod 0700 "${STATE_DIR}/failed"
 
-			# Roll back DB + WAL + SHM without ever creating an empty DB.
+			# Roll back DB + WAL + SHM without ever creating an empty DB or discarding an unmoved original WAL.
 			if [ "$j_had_db" = "1" ]; then
 				if [ ! -f "${STATE_DIR}/orig/agent.db" ] && [ ! -f "$DB_PATH" ]; then
 					print_manual_recovery_instructions "ambiguous DB state: neither live agent.db nor orig/agent.db exists"
 					return 1
 				fi
+				if [ "$j_had_wal" = "1" ] && [ ! -e "${STATE_DIR}/orig/agent.db-wal" ] && [ ! -e "${DB_PATH}-wal" ]; then
+					print_manual_recovery_instructions "ambiguous WAL state: journal recorded HAD_WAL=1 but neither live agent.db-wal nor orig/agent.db-wal exists"
+					return 1
+				fi
 				if [ -f "${STATE_DIR}/orig/agent.db" ]; then
 					[ ! -e "$DB_PATH" ] || mv "$DB_PATH" "${STATE_DIR}/failed/agent.db"
-					[ ! -e "${DB_PATH}-wal" ] || mv "${DB_PATH}-wal" "${STATE_DIR}/failed/agent.db-wal"
-					[ ! -e "${DB_PATH}-shm" ] || mv "${DB_PATH}-shm" "${STATE_DIR}/failed/agent.db-shm"
+					# Only discard live -wal/-shm if the original sidecar is already saved in orig/ OR stage/agent.db was already placed.
+					if [ -e "${DB_PATH}-wal" ] && { [ -e "${STATE_DIR}/orig/agent.db-wal" ] || [ ! -e "${STATE_DIR}/stage/agent.db" ]; }; then
+						mv "${DB_PATH}-wal" "${STATE_DIR}/failed/agent.db-wal"
+					fi
+					if [ -e "${DB_PATH}-shm" ] && { [ -e "${STATE_DIR}/orig/agent.db-shm" ] || [ ! -e "${STATE_DIR}/stage/agent.db" ]; }; then
+						mv "${DB_PATH}-shm" "${STATE_DIR}/failed/agent.db-shm"
+					fi
 					mv "${STATE_DIR}/orig/agent.db" "$DB_PATH"
 					apply_mode_owner "$DB_PATH" "$j_db_mode" "$j_db_owner"
 					if [ -e "${STATE_DIR}/orig/agent.db-wal" ]; then
@@ -594,6 +603,10 @@ case "$ACTION" in
 		fi
 
 		check_no_active_db_process "$DB_PATH"
+		if [ -L "$DATA_DIR" ] || [ -L "$DB_PATH" ] || [ -L "$ARTIFACTS_DIR" ] || [ -L "$SKILLS_DIR" ]; then
+			echo "error: refusing restore when data dir, database, artifacts, or skills path is a symlink" >&2
+			exit 1
+		fi
 		mkdir -p "$DATA_DIR"
 		DATA_DIR_MODE="$(get_file_mode "$DATA_DIR" "750")"
 		if ! (set -C; printf 'pid=%s\nstarted=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MAINT_LOCK") 2>/dev/null; then
@@ -601,7 +614,7 @@ case "$ACTION" in
 			exit 1
 		fi
 
-		PRE_DIR="${DATA_DIR}.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+		PRE_DIR="${DATA_DIR}.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 		HAD_DB=0
 		HAD_WAL=0
 		HAD_SHM=0
@@ -716,6 +729,8 @@ case "$ACTION" in
 		write_journal "SWAPPING"
 
 		if [ -e "$DB_PATH" ]; then mv "$DB_PATH" "${STATE_DIR}/orig/agent.db"; fi
+		inject_fault "between_db_and_wal_move"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 		if [ -e "${DB_PATH}-wal" ]; then mv "${DB_PATH}-wal" "${STATE_DIR}/orig/agent.db-wal"; fi
 		if [ -e "${DB_PATH}-shm" ]; then mv "${DB_PATH}-shm" "${STATE_DIR}/orig/agent.db-shm"; fi
 		mv "${STATE_DIR}/stage/agent.db" "$DB_PATH"

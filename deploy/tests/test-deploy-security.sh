@@ -364,7 +364,30 @@ SHIM
 	fi
 	assert_cs_live_intact "term:after_swap_db"
 
-	# 6c-3. Injected SIGKILL after DB swap + after artifacts swap -> verify lock+journal preserved -> recover restores everything & is idempotent!
+	# 6c-3. Injected SIGKILL right between moving agent.db and moving agent.db-wal MUST preserve
+	# uncommitted WAL rows (never discarding the unmoved live -wal into failed/)!
+	python3 - "$cs_db" <<'PYEOF'
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA wal_autocheckpoint=0")
+conn.execute("INSERT INTO items(val) VALUES ('uncheckpointed-wal-only-row')")
+conn.commit()
+# Exit without SQLite's clean-close checkpoint so the committed row sits ONLY in agent.db-wal.
+os._exit(0)
+PYEOF
+	[ -s "${cs_db}-wal" ] || fail "expected non-empty agent.db-wal before between_db_and_wal_move SIGKILL test"
+	chmod 0640 "$cs_db"
+	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:between_db_and_wal_move sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "restore succeeded despite injected SIGKILL between_db_and_wal_move"
+	fi
+	[ -f "${cs_data}/.maintenance.lock" ] || fail "SIGKILL between_db_and_wal_move should keep .maintenance.lock"
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
+	[ "$(sqlite3 "$cs_db" "SELECT COUNT(*) FROM items WHERE val='uncheckpointed-wal-only-row';")" = "1" ] || fail "recover after SIGKILL between_db_and_wal_move lost uncheckpointed WAL row"
+	sqlite3 "$cs_db" "DELETE FROM items WHERE val='uncheckpointed-wal-only-row';"
+	chmod 0640 "$cs_db"
+
+	# 6c-3b. Injected SIGKILL after DB swap + after artifacts swap -> verify lock+journal preserved -> recover restores everything & is idempotent!
 	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
 		fail "restore succeeded despite injected SIGKILL after_swap_db"
 	fi

@@ -431,7 +431,46 @@ BEGIN
 	WHERE id = NEW.id;
 END;
 `,
+		postHook: normalizeLegacyMessageTimestampsTx,
 	},
+}
+
+// normalizeLegacyMessageTimestampsTx converts any remaining non-30-char or timezone-offset
+// RFC3339/RFC3339Nano timestamps (e.g. "+08:00") in messages.created_at into fixed-width UTC
+// 2006-01-02T15:04:05.000000000Z so SQLite B-tree ordering is exact across all legacy rows.
+func normalizeLegacyMessageTimestampsTx(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT id, created_at FROM messages WHERE length(created_at) != 30 OR created_at NOT LIKE '%Z'`)
+	if err != nil {
+		return err
+	}
+	type pair struct {
+		id  string
+		raw string
+	}
+	var toFix []pair
+	for rows.Next() {
+		var p pair
+		if serr := rows.Scan(&p.id, &p.raw); serr != nil {
+			_ = rows.Close()
+			return serr
+		}
+		toFix = append(toFix, p)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	for _, p := range toFix {
+		norm, nerr := normalizeTimestampCursor(p.raw)
+		if nerr != nil || norm == "" || norm == p.raw {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE messages SET created_at = ? WHERE id = ?`, norm, p.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func applyMigrations(db *sql.DB) error {

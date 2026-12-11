@@ -196,7 +196,7 @@ func RedactResponsesItems(items []json.RawMessage) []json.RawMessage {
 			continue
 		}
 		typ, _ := obj["type"].(string)
-		if typ == "reasoning" {
+		if typ == "reasoning" || typ == "compaction" {
 			cp := make(json.RawMessage, len(raw))
 			copy(cp, raw)
 			out = append(out, cp)

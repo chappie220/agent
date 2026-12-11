@@ -15,6 +15,7 @@ import (
 
 	"github.com/local/new-agent/internal/domain"
 	"github.com/local/new-agent/internal/provider"
+	"github.com/local/new-agent/internal/review"
 	"github.com/local/new-agent/internal/store"
 	"github.com/local/new-agent/internal/tools"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -331,14 +332,14 @@ func (a *mcpToolAdapter) Execute(ctx context.Context, tc tools.ToolContext, args
 			Code:    code,
 			Server:  a.server.cfg.Name,
 			Tool:    a.remoteName,
-			Message: err.Error(),
+			Message: review.RedactSecrets(err.Error()),
 		}
 		a.emitCallEvent(tc, false, mcpErr.Code, time.Since(started), false, nil)
 		return tools.ToolResult{Heavy: true}, mcpErr
 	}
 
 	rawOutput := extractCallToolText(res)
-	capped, truncated := capUTF8Bytes(rawOutput, a.server.maxBytes)
+	capped, truncated := capUTF8Bytes(review.RedactSecrets(rawOutput), a.server.maxBytes)
 
 	var artIDs []string
 	st := tc.Store

@@ -807,7 +807,10 @@ func (r *Runtime) executeTask(taskID string) {
 			r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, lastVerificationBlocker)
 			return
 		}
-		if treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, false); berr == nil && treeExhausted {
+		if treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, false); berr != nil {
+			r.failRun(task.ID, run.ID, currentRev, "Failed to verify shared task-tree budget", berr.Error(), usage)
+			return
+		} else if treeExhausted {
 			blocker := lastVerificationBlocker
 			if blocker == "" {
 				blocker = treeReason
@@ -879,7 +882,7 @@ func (r *Runtime) executeTask(taskID string) {
 				estimateRawItemsTokens(provState.StateItems) >= r.cfg.ResponsesCompactThreshold {
 				if compactor, ok := prov.(provider.Compactor); ok {
 					if compacted, cerr := compactor.Compact(runCtx, pc.Model, provider.ExtractSystemInstructions(msgs), provState.StateItems); cerr == nil && len(compacted) > 0 {
-						provState.StateItems = compacted
+						provState.StateItems = review.RedactResponsesItems(compacted)
 						provState.PreviousResponseID = ""
 						pendingRespDelta = nil
 						provState.TaskID = task.ID
@@ -954,7 +957,10 @@ func (r *Runtime) executeTask(taskID string) {
 			turnTokens = resp.Usage.TotalTokens
 		}
 		modelLedgerKey := fmt.Sprintf("model:%s:%s:s%d", task.ID, run.ID, usage.Steps)
-		_, _, _ = r.store.RecordBudgetUsage(runCtx, task.ID, modelLedgerKey, "model_usage", 1, 0, turnTokens, resp.Usage.CostUSD)
+		if _, _, recErr := r.store.RecordBudgetUsage(context.Background(), task.ID, modelLedgerKey, "model_usage", 1, 0, turnTokens, resp.Usage.CostUSD); recErr != nil {
+			r.failRun(task.ID, run.ID, currentRev, "Failed to persist shared task-tree model budget usage", recErr.Error(), usage)
+			return
+		}
 
 		// Branch A: Model requested tool calls.
 		if len(resp.ToolCalls) > 0 {
@@ -976,7 +982,11 @@ func (r *Runtime) executeTask(taskID string) {
 				// Re-check tool/token/cost budget (both local and shared task-tree ledger) before
 				// every side effect; one provider turn can contain a batch.
 				treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, true)
-				if isToolExecutionBudgetExhausted(usage, task.Budget) || (berr == nil && treeExhausted) {
+				if berr != nil {
+					r.failRun(task.ID, run.ID, currentRev, "Failed to verify shared task-tree tool budget", berr.Error(), usage)
+					return
+				}
+				if isToolExecutionBudgetExhausted(usage, task.Budget) || treeExhausted {
 					verificationBlocker := ""
 					if completionCheck, checkErr := r.evaluateExecutionCompletion(runCtx, task); checkErr == nil && !completionCheck.Satisfied {
 						verificationBlocker = completionCheck.Feedback
@@ -994,7 +1004,10 @@ func (r *Runtime) executeTask(taskID string) {
 				actionID := stableActionID(task.ID, usage.Steps, i, tc.Name, tc.Arguments)
 				// Idempotently deduct this tool call in the shared task-tree ledger before execution
 				// so spawn_subtask immediately sees the accurate post-call remaining budget.
-				_, _, _ = r.store.RecordBudgetUsage(runCtx, task.ID, "tool:"+actionID, "tool_call", 0, 1, 0, 0)
+				if _, _, recErr := r.store.RecordBudgetUsage(context.Background(), task.ID, "tool:"+actionID, "tool_call", 0, 1, 0, 0); recErr != nil {
+					r.failRun(task.ID, run.ID, currentRev, "Failed to persist shared task-tree tool budget usage", recErr.Error(), usage)
+					return
+				}
 				inv, toolRes, toolErr := r.tools.Run(runCtx, tools.ToolContext{
 					SessionID:       task.SessionID,
 					TaskID:          task.ID,
@@ -1112,7 +1125,11 @@ func (r *Runtime) executeTask(taskID string) {
 				lastVerificationBlocker = evCheck.Summary
 				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "verify", "Verification evidence missing", "failed", evCheck.Summary, evCheck.NextStep)
 				treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, false)
-				if isBudgetExhausted(usage, task.Budget) || (berr == nil && treeExhausted) {
+				if berr != nil {
+					r.failRun(task.ID, run.ID, currentRev, "Failed to verify shared task-tree budget", berr.Error(), usage)
+					return
+				}
+				if isBudgetExhausted(usage, task.Budget) || treeExhausted {
 					blocker := lastVerificationBlocker
 					if treeReason != "" {
 						blocker = treeReason + "; " + blocker

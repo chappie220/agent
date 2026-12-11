@@ -1281,6 +1281,17 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 			_ = tx.Rollback()
 			return ControlResult{Task: task}, fmt.Errorf("%w: cannot steer %s task", ErrInvalidTransition, task.Status)
 		}
+		if task.ParentTaskID != "" {
+			authorized, _, ancReason, aerr := validateAncestorChainTx(ctx, tx, task)
+			if aerr != nil {
+				_ = tx.Rollback()
+				return ControlResult{}, aerr
+			}
+			if !authorized {
+				_ = tx.Rollback()
+				return ControlResult{Task: task}, fmt.Errorf("%w: cannot steer subtask: %s", ErrInvalidTransition, ancReason)
+			}
+		}
 		if instruction != "" {
 			if task.Constraints == "" {
 				task.Constraints = "User steering: " + instruction
@@ -1937,7 +1948,7 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 				return nil, nil, aerr
 			}
 			if !authorized {
-				if pendingInvCount > 0 {
+				if pendingInvCount > 0 || t.Status == domain.TaskReconcilePending {
 					_, err = tx.ExecContext(ctx, `
 						UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = 'Reconcile ambiguous side effect after ancestor stopped', error_reason = ?, updated_at = ?
 						WHERE id = ?`, string(domain.TaskReconcilePending), ancReason, nowStr(now), t.ID)
@@ -1975,10 +1986,10 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 					}
 					continue
 				}
-				// Ancestor is paused/reconcile_pending/non-delegating: clear active_run_id but NEVER auto-enqueue child.
+				// Ancestor is paused/reconcile_pending/non-delegating: park child as paused (never auto-enqueue).
 				_, err = tx.ExecContext(ctx, `
 					UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = 'Blocked on recovery until ancestor is active', updated_at = ?
-					WHERE id = ?`, string(domain.TaskQueued), nowStr(now), t.ID)
+					WHERE id = ?`, string(domain.TaskPaused), nowStr(now), t.ID)
 				if err != nil {
 					_ = tx.Rollback()
 					return nil, nil, err
@@ -1989,7 +2000,7 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 
 		newStatus := domain.TaskQueued
 		nextStep := t.NextStep
-		if pendingInvCount > 0 {
+		if pendingInvCount > 0 || t.Status == domain.TaskReconcilePending {
 			newStatus = domain.TaskReconcilePending
 			nextStep = "Reconcile interrupted tool invocation before continuing"
 			reconcileIDs = append(reconcileIDs, t.ID)
@@ -2038,6 +2049,32 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 	_ = waitRows.Close()
 
 	for _, wt := range waitingTasks {
+		if wt.ParentTaskID != "" {
+			authorized, terminalAnc, ancReason, aerr := validateAncestorChainTx(ctx, tx, wt)
+			if aerr != nil {
+				_ = tx.Rollback()
+				return nil, nil, aerr
+			}
+			if !authorized {
+				if terminalAnc {
+					_, err = tx.ExecContext(ctx, `
+						UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = 'Cancelled on recovery: ancestor task is no longer active', error_reason = ?, wakeup_json = '', updated_at = ?
+						WHERE id = ?`, string(domain.TaskCancelled), ancReason, nowStr(now), wt.ID)
+					if err != nil {
+						_ = tx.Rollback()
+						return nil, nil, err
+					}
+					_ = settleChildReservationTx(ctx, tx, wt.ID, now)
+					if _, cEvs, cerr := s.cascadeTerminateDescendantsTx(ctx, tx, wt.ID, "cancel_cascade", ancReason, now); cerr != nil {
+						_ = tx.Rollback()
+						return nil, nil, cerr
+					} else {
+						pendingEvents = append(pendingEvents, cEvs...)
+					}
+				}
+				continue
+			}
+		}
 		if wt.Wakeup == nil || wt.Wakeup.Kind != "subtask" {
 			continue
 		}
@@ -2222,6 +2259,15 @@ func (s *Store) onChildTerminalTx(ctx context.Context, tx *sql.Tx, child domain.
 }
 
 func (s *Store) tryWakeParentTaskTx(ctx context.Context, tx *sql.Tx, parent domain.Task, triggerChildID, triggerStatus string, now time.Time) (bool, []domain.Event, error) {
+	if parent.ParentTaskID != "" {
+		authorized, _, _, aerr := validateAncestorChainTx(ctx, tx, parent)
+		if aerr != nil {
+			return false, nil, aerr
+		}
+		if !authorized {
+			return false, nil, nil
+		}
+	}
 	var awaited []domain.Task
 	refIDs := dedupNonEmpty(strings.Split(parent.Wakeup.RefID, ","))
 	if len(refIDs) > 0 {

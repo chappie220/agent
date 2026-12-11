@@ -13,6 +13,7 @@ export interface MessagePageResult {
 
 export interface ReconcileReconnectResult {
   messages: Message[];
+  fetchedDelta: Message[];
   hasOlder: boolean;
   hasNewer: boolean;
   mode: 'initial' | 'gap_filled' | 'window_reset';
@@ -129,6 +130,7 @@ export async function reconcileMessagesOnReconnect(opts: {
     const { messages, trimmed } = trimMessageWindow(ordered, 'newest', maxWindow);
     return {
       messages,
+      fetchedDelta: messages,
       hasOlder: latest.has_more || trimmed > 0,
       hasNewer: false,
       mode: 'initial',
@@ -142,6 +144,7 @@ export async function reconcileMessagesOnReconnect(opts: {
   if (opts.hasNewer) {
     return {
       messages: opts.current,
+      fetchedDelta: [],
       hasOlder: opts.hasOlder,
       hasNewer: true,
       mode: 'gap_filled',
@@ -178,6 +181,7 @@ export async function reconcileMessagesOnReconnect(opts: {
     const { messages, trimmed } = trimMessageWindow(ordered, 'newest', maxWindow);
     return {
       messages,
+      fetchedDelta: messages,
       hasOlder: latest.has_more || trimmed > 0,
       hasNewer: false,
       mode: 'window_reset',
@@ -190,10 +194,53 @@ export async function reconcileMessagesOnReconnect(opts: {
   const { messages, trimmed } = trimMessageWindow(merged, 'newest', maxWindow);
   return {
     messages,
+    fetchedDelta: accumulated,
     hasOlder: opts.hasOlder || trimmed > 0,
     hasNewer: false,
     mode: 'gap_filled',
     gapFilled: accumulated.length,
     trimmedCount: trimmed,
+  };
+}
+
+/**
+ * Safely merges an asynchronous reconcile result against the LATEST live window state so
+ * concurrent "Load older messages" actions are never clobbered by a stale snapshot refresh.
+ */
+export function applyReconciledMessages(
+  latestCurrent: Message[],
+  latestHasOlder: boolean,
+  latestHasNewer: boolean,
+  reconciled: ReconcileReconnectResult,
+  epochUnchanged: boolean,
+  maxWindow = MAX_DOM_MESSAGES,
+): { messages: Message[]; hasOlder: boolean; hasNewer: boolean } {
+  if (reconciled.mode === 'gap_filled') {
+    if (latestHasNewer || reconciled.fetchedDelta.length === 0) {
+      return {
+        messages: latestCurrent,
+        hasOlder: latestHasOlder,
+        hasNewer: latestHasNewer,
+      };
+    }
+    const merged = mergeChronologicalMessages(latestCurrent, reconciled.fetchedDelta);
+    const { messages, trimmed } = trimMessageWindow(merged, 'newest', maxWindow);
+    return {
+      messages,
+      hasOlder: latestHasOlder || trimmed > 0,
+      hasNewer: false,
+    };
+  }
+  if (!epochUnchanged && latestCurrent.length > 0) {
+    return {
+      messages: latestCurrent,
+      hasOlder: latestHasOlder,
+      hasNewer: latestHasNewer,
+    };
+  }
+  return {
+    messages: reconciled.messages,
+    hasOlder: reconciled.hasOlder,
+    hasNewer: reconciled.hasNewer,
   };
 }

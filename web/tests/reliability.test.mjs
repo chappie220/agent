@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   MAX_DOM_MESSAGES,
+  applyReconciledMessages,
   canonicalizeTimestamp,
   mergeChronologicalMessages,
   prependOlderPage,
@@ -208,4 +209,30 @@ test('legacy memory migration clears confirmation on target change and gates con
     canSubmitMigration({ ...conflicted, conflictResolution: 'merge', mergedContent: 'dark + light' }, validSessions),
     true,
   );
+});
+
+test('concurrent loadOlderMessages is never clobbered by an in-flight snapshot reconnect refresh', async () => {
+  const all = [];
+  for (let i = 0; i < 205; i++) {
+    all.push(makeMsg(i));
+  }
+  // Snapshot refresh started when client held [100..199] and fetched delta [200..204].
+  const staleStart = all.slice(100, 200);
+  const reconciled = await reconcileMessagesOnReconnect({
+    current: staleStart,
+    hasOlder: true,
+    hasNewer: false,
+    pageLimit: 100,
+    fetchAfter: async () => ({ messages: all.slice(200, 205), has_more: false }),
+    fetchLatest: async (limit) => ({ messages: all.slice(-limit), has_more: true }),
+  });
+
+  // Meanwhile, user clicked "Load older messages", expanding live window to [0..199].
+  const liveAfterLoadOlder = all.slice(0, 200);
+  const applied = applyReconciledMessages(liveAfterLoadOlder, false, false, reconciled, false, MAX_DOM_MESSAGES);
+  assert.equal(applied.messages.length, 205);
+  assert.equal(applied.messages[0].id, 'msg-00000');
+  assert.equal(applied.messages[204].id, 'msg-00204');
+  assert.equal(applied.hasOlder, false);
+  assert.equal(applied.hasNewer, false);
 });

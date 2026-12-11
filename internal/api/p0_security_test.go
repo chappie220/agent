@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -1103,5 +1104,238 @@ func TestLegacyMemoryMigrationConflictsPaginationHistoryAndCorrection(t *testing
 	_, sessAAfterUndoRep := doReq(http.MethodGet, "/api/memories?session_id=sess-a", "")
 	if !strings.Contains(sessAAfterUndoRep, "ACTIVE_EDITOR_VSCODE") || strings.Contains(sessAAfterUndoRep, "LEGACY_EDITOR_NEOVIM") {
 		t.Fatalf("undoing replace migration did not restore superseded active target memory: %s", sessAAfterUndoRep)
+	}
+
+	// Adversarial check: if a migrated target memory is later superseded by a newer edit,
+	// undoing the old migration MUST fail closed rather than resurrecting a duplicate active key.
+	var mergeOut struct {
+		Memory    domain.Memory                `json:"memory"`
+		Migration domain.MemoryMigrationRecord `json:"migration"`
+	}
+	_ = json.Unmarshal([]byte(mergeBody), &mergeOut)
+	corrResp, corrBody := doReq(http.MethodPost, "/api/memories/"+mergeOut.Memory.ID+"/correct", `{"content":"LATER_USER_EDIT_NOTES_STYLE","source":"user"}`)
+	if corrResp.StatusCode != http.StatusOK {
+		t.Fatalf("correct merged memory failed: %d %s", corrResp.StatusCode, corrBody)
+	}
+	staleUndoResp, staleUndoBody := doReq(http.MethodPost, "/api/memories/migrations/"+mergeOut.Migration.ID+"/correct", `{"action":"undo","confirm":true}`)
+	if staleUndoResp.StatusCode == http.StatusOK {
+		t.Fatalf("expected stale undo after newer edit to fail closed, got 200 %s", staleUndoBody)
+	}
+	activeNotes, err := st.ListMemories(ctx, store.MemoryFilter{Scope: scopeA, Category: "preference"})
+	if err != nil {
+		t.Fatalf("list active sess-a notes: %v", err)
+	}
+	notesCount := 0
+	for _, m := range activeNotes {
+		if m.Key == "notes_style" {
+			notesCount++
+			if m.Content != "LATER_USER_EDIT_NOTES_STYLE" {
+				t.Fatalf("unexpected active notes_style content after refused stale undo: %q", m.Content)
+			}
+		}
+	}
+	if notesCount != 1 {
+		t.Fatalf("expected exactly 1 active notes_style preference after refused stale undo, got %d", notesCount)
+	}
+}
+
+func TestUnifiedSensitiveDataRedactionEndToEndAcrossDBAPISSEAndModelTurn(t *testing.T) {
+	const sentinelToken = "SENTINEL_E2E_TOKEN_4242"
+	const sentinelPass = "SENTINEL_E2E_PASS_9988"
+
+	var mu sync.Mutex
+	var reqBodies []string
+	var turn int
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		mu.Lock()
+		reqBodies = append(reqBodies, buf.String())
+		turn++
+		curTurn := turn
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if curTurn == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": "",
+						"tool_calls": []map[string]any{{
+							"id":   "call_bad_fetch_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "http_fetch",
+								"arguments": fmt.Sprintf(`{"url":"http://[::1:bad?token=%s&password=%s"}`, sentinelToken, sentinelPass),
+							},
+						}},
+					},
+				}},
+				"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "Fetch failed due to invalid URL; no secret echoed.",
+				},
+			}},
+			"usage": map[string]any{"prompt_tokens": 14, "completion_tokens": 8, "total_tokens": 22},
+		})
+	}))
+	defer mockLLM.Close()
+
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "workspace")
+	st, err := store.Open(filepath.Join(dir, "agent.db"), filepath.Join(dir, "artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	tr, err := tools.NewRunner(st, wsDir, 1)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	cfg := config.Config{
+		AppName:         "redaction-e2e-test",
+		DataDir:         dir,
+		WorkspaceDir:    wsDir,
+		MaxAgentTurns:   1,
+		MaxHeavyTools:   1,
+		PairingCode:     "REDACT-E2E-CODE",
+		AuthSecret:      "REDACT-E2E-SECRET-32BYTES-LONG!!",
+		ToolReviewMode:  "full_access",
+		DefaultProvider: "openai-compatible",
+		DefaultProtocol: "chat_completions",
+		DefaultBaseURL:  mockLLM.URL + "/v1",
+		DefaultModel:    "test-model",
+		DefaultAPIKey:   "sk-test-redaction-e2e-key-123456",
+	}
+	rt := runtime.New(cfg, st, tr)
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("start runtime: %v", err)
+	}
+	defer rt.Stop()
+
+	fakeWeb := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}
+	srv, err := NewServer(cfg, st, rt, fakeWeb)
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pairResp, err := http.Post(ts.URL+"/api/auth/pair", "application/json", bytes.NewBufferString(`{"pairing_code":"REDACT-E2E-CODE"}`))
+	if err != nil || pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("pair failed: err=%v resp=%v", err, pairResp)
+	}
+	var pairData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairData)
+	_ = pairResp.Body.Close()
+
+	doReq := func(method, targetPath, body string) (*http.Response, string) {
+		t.Helper()
+		var rdr *bytes.Buffer
+		if body != "" {
+			rdr = bytes.NewBufferString(body)
+		} else {
+			rdr = bytes.NewBuffer(nil)
+		}
+		req, err := http.NewRequest(method, ts.URL+targetPath, rdr)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+pairData.Token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, targetPath, err)
+		}
+		defer resp.Body.Close()
+		var out bytes.Buffer
+		_, _ = out.ReadFrom(resp.Body)
+		return resp, out.String()
+	}
+
+	createResp, createBody := doReq(http.MethodPost, "/api/tasks", `{"session_id":"redact-e2e","mode":"conversation","goal":"Run invalid fetch tool call"}`)
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create task failed: %d %s", createResp.StatusCode, createBody)
+	}
+	var created struct {
+		Task domain.Task `json:"task"`
+	}
+	_ = json.Unmarshal([]byte(createBody), &created)
+
+	deadline := time.Now().Add(5 * time.Second)
+	var detailBody string
+	for time.Now().Before(deadline) {
+		_, detailBody = doReq(http.MethodGet, "/api/tasks/"+created.Task.ID, "")
+		var det struct {
+			Task domain.Task `json:"task"`
+		}
+		_ = json.Unmarshal([]byte(detailBody), &det)
+		if det.Task.Status == domain.TaskCompleted || det.Task.Status == domain.TaskFailed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	mu.Lock()
+	capturedReqs := append([]string(nil), reqBodies...)
+	mu.Unlock()
+	if len(capturedReqs) < 2 {
+		t.Fatalf("expected at least 2 model turns, got %d", len(capturedReqs))
+	}
+
+	_, snapBody := doReq(http.MethodGet, "/api/snapshot?session_id=redact-e2e", "")
+
+	// Read live SSE catch-up stream from /api/events?after_seq=0 with a short timeout.
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/events?after_seq=0", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+pairData.Token)
+	sseResp, sseErr := http.DefaultClient.Do(sseReq)
+	var sseBuf bytes.Buffer
+	if sseErr == nil {
+		_, _ = sseBuf.ReadFrom(sseResp.Body)
+		_ = sseResp.Body.Close()
+	}
+
+	// Inspect raw SQLite tables directly too!
+	invs, _ := st.ListInvocations(context.Background(), created.Task.ID)
+	msgs, _ := st.ListMessages(context.Background(), "redact-e2e", 50)
+	steps, _ := st.ListSteps(context.Background(), created.Task.ID)
+	events, _ := st.ListEventsSince(context.Background(), 0, 500)
+	invsJSON, _ := json.Marshal(invs)
+	msgsJSON, _ := json.Marshal(msgs)
+	stepsJSON, _ := json.Marshal(steps)
+	eventsJSON, _ := json.Marshal(events)
+
+	surfaces := []struct {
+		name string
+		data string
+	}{
+		{"sqlite_tool_invocations", string(invsJSON)},
+		{"sqlite_messages", string(msgsJSON)},
+		{"sqlite_steps", string(stepsJSON)},
+		{"sqlite_events", string(eventsJSON)},
+		{"api_task_detail", detailBody},
+		{"api_snapshot", snapBody},
+		{"api_sse_events", sseBuf.String()},
+		{"provider_turn2_request", capturedReqs[1]},
+	}
+	for _, sf := range surfaces {
+		for _, secret := range []string{sentinelToken, sentinelPass} {
+			if strings.Contains(sf.data, secret) {
+				t.Fatalf("surface %s leaked secret %q: %s", sf.name, secret, sf.data)
+			}
+		}
 	}
 }

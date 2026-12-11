@@ -17,6 +17,7 @@ import (
 
 	"github.com/local/new-agent/internal/domain"
 	"github.com/local/new-agent/internal/provider"
+	"github.com/local/new-agent/internal/review"
 	"github.com/local/new-agent/internal/store"
 )
 
@@ -468,7 +469,7 @@ func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON stri
 		}
 	}
 
-	boundedCombined := truncateBytesWithMarker(combined.String(), capBytes, "\n...[output truncated]")
+	boundedCombined := review.RedactSecrets(truncateBytesWithMarker(combined.String(), capBytes, "\n...[output truncated]"))
 	toolOut := truncateBytesWithMarker(boundedCombined, MaxToolOutputBytes, "\n...[truncated]")
 
 	var artIDs []string

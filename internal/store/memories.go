@@ -887,8 +887,18 @@ func (s *Store) CorrectMemoryMigration(ctx context.Context, migrationID, action,
 
 	now := time.Now().UTC()
 	// Undo effect on target scope: if migration created a new target memory (none/replace/merge),
-	// soft-delete that mistaken target memory and restore any active memories it superseded.
+	// fail closed if that target memory was already superseded by a later edit (otherwise restoring
+	// SupersededMemoryIDs would create duplicate contradictory active records for the same key).
 	if orig.ConflictResolution != "keep" && strings.TrimSpace(orig.TargetMemoryID) != "" {
+		targetMem, terr := scanMemory(tx.QueryRowContext(ctx, `SELECT `+memoryCols+` FROM memories WHERE id = ?`, orig.TargetMemoryID))
+		if terr != nil && !errors.Is(terr, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			return domain.MemoryMigrationRecord{}, nil, terr
+		}
+		if terr == nil && strings.TrimSpace(targetMem.SupersededBy) != "" {
+			_ = tx.Rollback()
+			return domain.MemoryMigrationRecord{}, nil, fmt.Errorf("%w: cannot undo migration %s because target memory %s was already superseded by %s", ErrInvalidTransition, orig.ID, orig.TargetMemoryID, targetMem.SupersededBy)
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE memories SET deleted = 1, updated_at = ? WHERE id = ?`, nowStr(now), orig.TargetMemoryID); err != nil {
 			_ = tx.Rollback()
 			return domain.MemoryMigrationRecord{}, nil, err

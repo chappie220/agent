@@ -538,4 +538,39 @@ func TestTaskTreeAmbiguousSideEffectDistinctionAndSharedBudgetLedger(t *testing.
 	if err != nil || !exhausted || overLedger.UsedTokens != 250 || overLedger.AvailableTokens >= 0 {
 		t.Fatalf("expected post-response overrun to halt further work, got exhausted=%v reason=%q ledger=%+v err=%v", exhausted, reason, overLedger, err)
 	}
+
+	// Adversarial check 1: steering a subtask under a failed ancestor MUST fail closed.
+	if _, err := st.ApplyUserControl(ctx, childA.ID, "steer", "try to bypass failed root"); err == nil {
+		t.Fatalf("expected steer on child of failed root to fail closed")
+	}
+
+	// Adversarial check 2: a reconcile_pending task with 0 pending invocations MUST NOT be flipped
+	// back to queued on ReconcileOnStartup, and a waiting subtask under a failed grandparent MUST be
+	// cancelled (never woken) on startup recovery.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE tool_invocations SET status = 'failed' WHERE task_id = ?`, childA.ID); err != nil {
+		t.Fatalf("clear childA pending inv: %v", err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE tasks SET status = 'waiting', wakeup_json = '{"kind":"subtask","ref_id":"' || ? || '"}' WHERE id = ?`, grandchild.ID, childB.ID); err != nil {
+		t.Fatalf("set childB waiting under failed root: %v", err)
+	}
+	resumed2, reconciled2, err := st.ReconcileOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("second reconcile startup: %v", err)
+	}
+	if len(resumed2) != 0 {
+		t.Fatalf("expected 0 resumed tasks on second recovery, got %v", resumed2)
+	}
+	foundA := false
+	for _, id := range reconciled2 {
+		if id == childA.ID {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Fatalf("expected reconcile_pending childA to remain in reconcileIDs even with 0 pending invocations, got %v", reconciled2)
+	}
+	gotB2, _ := st.GetTask(ctx, childB.ID)
+	if gotB2.Status != domain.TaskCancelled {
+		t.Fatalf("expected waiting childB under failed root to be cancelled on startup recovery, got %s", gotB2.Status)
+	}
 }

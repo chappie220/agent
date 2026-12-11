@@ -355,10 +355,18 @@ recover_from_journal() {
 					print_manual_recovery_instructions "ambiguous DB state: neither live agent.db nor orig/agent.db exists"
 					return 1
 				fi
+				if [ "$j_had_wal" = "1" ] && [ ! -e "${STATE_DIR}/orig/agent.db-wal" ] && [ ! -e "${DB_PATH}-wal" ]; then
+					print_manual_recovery_instructions "ambiguous WAL state: journal recorded HAD_WAL=1 but neither live agent.db-wal nor orig/agent.db-wal exists"
+					return 1
+				fi
 				if [ -f "${STATE_DIR}/orig/agent.db" ]; then
 					[ ! -e "$DB_PATH" ] || mv "$DB_PATH" "${STATE_DIR}/failed/agent.db"
-					[ ! -e "${DB_PATH}-wal" ] || mv "${DB_PATH}-wal" "${STATE_DIR}/failed/agent.db-wal"
-					[ ! -e "${DB_PATH}-shm" ] || mv "${DB_PATH}-shm" "${STATE_DIR}/failed/agent.db-shm"
+					if [ -e "${DB_PATH}-wal" ] && { [ -e "${STATE_DIR}/orig/agent.db-wal" ] || [ ! -e "${STATE_DIR}/stage/agent.db" ]; }; then
+						mv "${DB_PATH}-wal" "${STATE_DIR}/failed/agent.db-wal"
+					fi
+					if [ -e "${DB_PATH}-shm" ] && { [ -e "${STATE_DIR}/orig/agent.db-shm" ] || [ ! -e "${STATE_DIR}/stage/agent.db" ]; }; then
+						mv "${DB_PATH}-shm" "${STATE_DIR}/failed/agent.db-shm"
+					fi
 					mv "${STATE_DIR}/orig/agent.db" "$DB_PATH"
 					chown "${SERVICE_USER}:${SERVICE_GROUP}" "$DB_PATH"
 					chmod "${j_db_mode:-640}" "$DB_PATH"
@@ -427,7 +435,8 @@ recover_from_journal() {
 			if [ "$j_stage_env" = "1" ]; then
 				if [ "$j_had_env" = "1" ]; then
 					if [ -f "${STATE_DIR}/orig/new-agent.env" ]; then
-						install -m 0600 -o root -g root "${STATE_DIR}/orig/new-agent.env" "$ENV_FILE"
+						install -m 0600 -o root -g root "${STATE_DIR}/orig/new-agent.env" "${ENV_FILE}.rollback.$$"
+						mv -f "${ENV_FILE}.rollback.$$" "$ENV_FILE"
 					elif [ ! -f "$ENV_FILE" ]; then
 						print_manual_recovery_instructions "ambiguous env state: neither live ${ENV_FILE} nor orig/new-agent.env exists"
 						return 1
@@ -524,8 +533,12 @@ if [ "$rc" -eq 2 ]; then
 	recover_from_journal
 fi
 
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 SAFETY_DIR="${SAFETY_ROOT}/pre-restore-${STAMP}"
+if [ -L "$DATA_DIR" ] || [ -L "$DB_PATH" ] || [ -L "$ARTIFACTS_DIR" ] || [ -L "$SKILLS_DIR" ]; then
+	echo "error: refusing restore when data dir, database, artifacts, or skills path is a symlink" >&2
+	exit 1
+fi
 mkdir -p "$SAFETY_DIR" "$DATA_DIR"
 chmod 0700 "$SAFETY_DIR"
 DATA_DIR_MODE="$(get_file_mode "$DATA_DIR" "750")"
@@ -703,6 +716,8 @@ inject_fault "before_swap_db"
 write_journal "SWAPPING"
 
 if [ -e "$DB_PATH" ]; then mv "$DB_PATH" "${STATE_DIR}/orig/agent.db"; fi
+inject_fault "between_db_and_wal_move"
+[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 if [ -e "${DB_PATH}-wal" ]; then mv "${DB_PATH}-wal" "${STATE_DIR}/orig/agent.db-wal"; fi
 if [ -e "${DB_PATH}-shm" ]; then mv "${DB_PATH}-shm" "${STATE_DIR}/orig/agent.db-shm"; fi
 mv "${STATE_DIR}/stage/agent.db" "$DB_PATH"
@@ -738,11 +753,12 @@ chmod "$DATA_DIR_MODE" "$DATA_DIR" 2>/dev/null || true
 
 # Phase 4: COMMITTED
 write_journal "COMMITTED"
+rm -f "${ENV_FILE}.restoring"
 rm -rf "$STATE_DIR"
 rm -f "$MAINT_LOCK"
+RESTORE_COMPLETED=1
 if [ "$SERVICE_WAS_RUNNING" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
+	SERVICE_WAS_RUNNING=0
 	rc-service new-agent start
 fi
-RESTORE_COMPLETED=1
-SERVICE_WAS_RUNNING=0
 echo "restore completed successfully (pre-restore snapshot saved in $SAFETY_DIR)"

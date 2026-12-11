@@ -42,6 +42,7 @@ import { DEFAULT_WEB_TASK_MODE, buildWebCreateTaskPayload } from './taskMode';
 import {
   HISTORY_PAGE_LIMIT,
   MAX_DOM_MESSAGES,
+  applyReconciledMessages,
   prependOlderPage,
   reconcileMessagesOnReconnect,
 } from './messageHistory';
@@ -70,6 +71,7 @@ export function App() {
   const hasOlderMessagesRef = useRef(false);
   const [hasNewerMessages, setHasNewerMessages] = useState(false);
   const hasNewerMessagesRef = useRef(false);
+  const messageWindowEpochRef = useRef(0);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [personas, setPersonas] = useState<AgentPersona[]>([]);
@@ -136,6 +138,7 @@ export function App() {
 
   const refreshSnapshot = useCallback(async () => {
     try {
+      const startEpoch = messageWindowEpochRef.current;
       const [snap, reconciled] = await Promise.all([
         getSnapshot('default'),
         reconcileMessagesOnReconnect({
@@ -153,12 +156,20 @@ export function App() {
       latestSeqRef.current = snap.latest_seq;
       setSessions(snap.sessions ?? []);
       setTasks(snap.tasks);
-      messagesRef.current = reconciled.messages;
-      hasOlderMessagesRef.current = reconciled.hasOlder;
-      hasNewerMessagesRef.current = reconciled.hasNewer;
-      setMessages(reconciled.messages);
-      setHasOlderMessages(reconciled.hasOlder);
-      setHasNewerMessages(reconciled.hasNewer);
+      const nextWindow = applyReconciledMessages(
+        messagesRef.current,
+        hasOlderMessagesRef.current,
+        hasNewerMessagesRef.current,
+        reconciled,
+        messageWindowEpochRef.current === startEpoch,
+        MAX_DOM_MESSAGES,
+      );
+      messagesRef.current = nextWindow.messages;
+      hasOlderMessagesRef.current = nextWindow.hasOlder;
+      hasNewerMessagesRef.current = nextWindow.hasNewer;
+      setMessages(nextWindow.messages);
+      setHasOlderMessages(nextWindow.hasOlder);
+      setHasNewerMessages(nextWindow.hasNewer);
       setSchedules(snap.schedules ?? []);
       setPersonas(snap.personas ?? []);
       setActivePersona(snap.active_persona ?? null);
@@ -546,6 +557,7 @@ export function App() {
         created_at: first.created_at,
         id: first.id,
       });
+      messageWindowEpochRef.current += 1;
       const next = prependOlderPage(
         messagesRef.current,
         page.messages,
@@ -571,6 +583,7 @@ export function App() {
     setBannerError('');
     try {
       const latest = await getMessageHistory('default', HISTORY_PAGE_LIMIT);
+      messageWindowEpochRef.current += 1;
       messagesRef.current = latest.messages;
       hasOlderMessagesRef.current = latest.has_more;
       hasNewerMessagesRef.current = false;
