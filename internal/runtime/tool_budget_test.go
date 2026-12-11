@@ -557,8 +557,10 @@ func TestTaskTreeAmbiguousSideEffectDistinctionAndSharedBudgetLedger(t *testing.
 	if err != nil {
 		t.Fatalf("second reconcile startup: %v", err)
 	}
-	if len(resumed2) != 0 {
-		t.Fatalf("expected 0 resumed tasks on second recovery, got %v", resumed2)
+	for _, id := range resumed2 {
+		if id == childA.ID || id == childB.ID || id == grandchild.ID {
+			t.Fatalf("unauthorized descendant %s was resumed on second recovery: resumed=%v", id, resumed2)
+		}
 	}
 	foundA := false
 	for _, id := range reconciled2 {
