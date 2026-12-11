@@ -345,7 +345,11 @@ recover_from_journal() {
 				print_manual_recovery_instructions "journal indicates PREPARE with live DB present, but ${DB_PATH} is missing"
 				return 1
 			fi
-			rm -f "${ENV_FILE}.restoring"
+			if [ "$j_had_env" = "1" ] && [ ! -f "$ENV_FILE" ]; then
+				print_manual_recovery_instructions "journal indicates PREPARE with live env present, but ${ENV_FILE} is missing"
+				return 1
+			fi
+			rm -f "${ENV_FILE}.restoring" "${STATE_DIR}/orig/new-agent.env"
 			rm -rf "${STATE_DIR}/stage" "$JOURNAL_FILE"
 			rmdir "${STATE_DIR}/orig" 2>/dev/null || true
 			rmdir "$STATE_DIR" 2>/dev/null || true
