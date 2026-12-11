@@ -299,6 +299,9 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 		inv.Status = status
 		inv.Error = errStr
 		inv.ResultJSON = string(rawRes)
+		if safeErrText == execErr.Error() {
+			return inv, res, execErr
+		}
 		if errors.Is(execErr, context.Canceled) {
 			return inv, res, context.Canceled
 		}
