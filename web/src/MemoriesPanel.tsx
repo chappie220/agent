@@ -1,3 +1,4 @@
+import { MemoryMigrationHistory } from './MemoryMigrationHistory';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
@@ -18,6 +19,8 @@ import {
 } from './memoryMigration';
 import type { ConflictResolutionChoice, MigrationDraft } from './memoryMigration';
 import type { Memory, MemoryMigrationRecord, Session } from './types';
+
+const MIGRATION_HISTORY_PAGE_SIZE = 20;
 
 interface MemoriesPanelProps {
   sessionId: string;
@@ -53,6 +56,8 @@ export function MemoriesPanel({
   // Migration history + undo/reassign
   const [migrations, setMigrations] = useState<MemoryMigrationRecord[]>([]);
   const [migrationsTotal, setMigrationsTotal] = useState(0);
+  const [historyOffset, setHistoryOffset] = useState(0);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
   const [reassignTargets, setReassignTargets] = useState<Record<string, string>>({});
 
   // Create form
@@ -80,7 +85,7 @@ export function MemoriesPanel({
   }, [initialMemories, query, scopeFilter, catFilter, showQuarantined]);
 
   const loadQuarantinePage = useCallback(
-    async (offset: number) => {
+    async (offset: number, migrationOffset = 0) => {
       setBusy(true);
       onError('');
       try {
@@ -90,7 +95,7 @@ export function MemoriesPanel({
             limit: QUARANTINE_PAGE_SIZE,
             offset,
           }),
-          listMemoryMigrations(20, 0),
+          listMemoryMigrations(MIGRATION_HISTORY_PAGE_SIZE, migrationOffset),
         ]);
         setMemories(qRes.memories);
         setQuarantineOffset(offset);
@@ -98,6 +103,8 @@ export function MemoriesPanel({
         setQuarantineHasMore(Boolean(qRes.has_more));
         setMigrations(histRes.migrations ?? []);
         setMigrationsTotal(histRes.total ?? 0);
+        setHistoryOffset(migrationOffset);
+        setHistoryHasMore(histRes.has_more);
       } catch (err) {
         onError(err instanceof Error ? err.message : 'Failed to load quarantined legacy memories');
       } finally {
@@ -203,7 +210,7 @@ export function MemoriesPanel({
       const preview = await previewQuarantinedMemoryMigration(mem.id, trimmed);
       setMigrationDrafts((prev) => ({
         ...prev,
-        [mem.id]: applyConflictPreview(prev[mem.id], trimmed, preview.conflicts ?? [], mem.content),
+        [mem.id]: applyConflictPreview(prev[mem.id], trimmed, preview.conflicts ?? [], preview.memory.content, preview.preview_version),
       }));
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to check target session conflicts');
@@ -221,7 +228,7 @@ export function MemoriesPanel({
 
   const handleMigrate = async (mem: Memory) => {
     const draft = migrationDrafts[mem.id];
-    if (!canSubmitMigration(draft, validSessionIds) || busy) return;
+    if (!draft?.previewVersion || !canSubmitMigration(draft, validSessionIds) || busy) return;
     setBusy(true);
     onError('');
     try {
@@ -235,6 +242,7 @@ export function MemoriesPanel({
         true,
         resolution,
         resolution === 'merge' ? draft.mergedContent.trim() : undefined,
+        draft.previewVersion,
       );
       setMigrationDrafts((prev) => ({ ...prev, [mem.id]: emptyMigrationDraft() }));
       await onChanged();
@@ -244,6 +252,7 @@ export function MemoriesPanel({
           : quarantineOffset;
       await loadQuarantinePage(nextOffset);
     } catch (err) {
+      setMigrationDrafts((prev) => ({ ...prev, [mem.id]: emptyMigrationDraft() }));
       onError(err instanceof Error ? err.message : 'Failed to migrate legacy memory');
     } finally {
       setBusy(false);
@@ -582,7 +591,7 @@ export function MemoriesPanel({
                         <button
                           type="button"
                           className="btn btn-primary"
-                          disabled={busy || checkingConflicts || !canSubmitMigration(draft, validSessionIds)}
+                          disabled={busy || checkingConflicts || !draft.previewVersion || !canSubmitMigration(draft, validSessionIds)}
                           onClick={() => void handleMigrate(m)}
                         >
                           Migrate into selected session
@@ -664,70 +673,20 @@ export function MemoriesPanel({
         )}
 
         {showQuarantined && (
-          <div style={{ marginTop: '1.25rem' }}>
-            <h3>Legacy Migration History ({migrationsTotal})</h3>
-            {migrations.length === 0 ? (
-              <p className="muted">No legacy migrations recorded yet.</p>
-            ) : (
-              <div className="task-list">
-                {migrations.map((mig) => (
-                  <div key={mig.id} className="step-row">
-                    <div className="task-head">
-                      <strong>
-                        {mig.source_category}
-                        {mig.source_key ? ` · ${mig.source_key}` : ''} → {mig.target_session_id}
-                      </strong>
-                      <span className="badge">
-                        {mig.reverted_by_migration_id ? 'corrected' : mig.conflict_resolution}
-                      </span>
-                    </div>
-                    <div>{mig.source_content}</div>
-                    <div className="muted mono">
-                      original_source={mig.original_source || '—'} · from={mig.source_scope} ·
-                      target_mem={mig.target_memory_id}
-                    </div>
-                    {!mig.reverted_by_migration_id && (
-                      <div className="row" style={{ marginTop: '0.35rem', flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={busy}
-                          onClick={() => void handleUndoMigration(mig)}
-                        >
-                          Undo to Quarantine
-                        </button>
-                        <select
-                          className="input mono"
-                          style={{ maxWidth: '200px' }}
-                          value={reassignTargets[mig.id] || ''}
-                          onChange={(e) =>
-                            setReassignTargets((prev) => ({ ...prev, [mig.id]: e.target.value }))
-                          }
-                        >
-                          <option value="">Reassign to session...</option>
-                          {validSessionIds
-                            .filter((sid) => sid !== mig.target_session_id)
-                            .map((sid) => (
-                              <option key={sid} value={sid}>
-                                {sid}
-                              </option>
-                            ))}
-                        </select>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={busy || !(reassignTargets[mig.id] || '').trim()}
-                          onClick={() => void handleReassignMigration(mig)}
-                        >
-                          Reassign
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <MemoryMigrationHistory
+            migrations={migrations}
+            migrationsTotal={migrationsTotal}
+            historyOffset={historyOffset}
+            historyHasMore={historyHasMore}
+            pageSize={MIGRATION_HISTORY_PAGE_SIZE}
+            busy={busy}
+            validSessionIds={validSessionIds}
+            reassignTargets={reassignTargets}
+            onPage={(offset) => void loadQuarantinePage(quarantineOffset, offset)}
+            onUndo={(migration) => void handleUndoMigration(migration)}
+            onReassign={(migration) => void handleReassignMigration(migration)}
+            onReassignTarget={(id, target) => setReassignTargets((prev) => ({ ...prev, [id]: target }))}
+          />
         )}
       </section>
     </main>

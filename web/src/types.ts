@@ -224,6 +224,7 @@ export interface MemoryMigrationRecord {
 }
 
 export interface MemoryMigrationPreview {
+  preview_version: string;
   memory: Memory;
   target_session_id: string;
   target_scope: string;

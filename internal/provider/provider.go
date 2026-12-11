@@ -50,10 +50,12 @@ type CompletionRequest struct {
 }
 
 type Usage struct {
-	PromptTokens     int64   `json:"prompt_tokens"`
-	CompletionTokens int64   `json:"completion_tokens"`
-	TotalTokens      int64   `json:"total_tokens"`
-	CostUSD          float64 `json:"cost_usd,omitempty"`
+	PromptTokens        int64   `json:"prompt_tokens"`
+	CompletionTokens    int64   `json:"completion_tokens"`
+	TotalTokens         int64   `json:"total_tokens"`
+	CostUSD             float64 `json:"cost_usd,omitempty"`
+	CostStatus          string  `json:"cost_status"`
+	TokenBreakdownKnown bool    `json:"-"`
 }
 
 type CompletionResponse struct {
@@ -290,6 +292,7 @@ func decodeNonStreamJSON(r io.Reader) (CompletionResponse, error) {
 			} `json:"message"`
 		} `json:"choices"`
 		Usage Usage `json:"usage"`
+		costFields
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if err := dec.Decode(&raw); err != nil {
@@ -301,6 +304,9 @@ func decodeNonStreamJSON(r io.Reader) (CompletionResponse, error) {
 	}
 	if len(raw.Choices) == 0 {
 		return CompletionResponse{}, &ProviderError{Retryable: true, Message: "incomplete response: missing choices"}
+	}
+	if raw.Usage.CostStatus != CostConfirmed {
+		raw.costFields.apply(&raw.Usage)
 	}
 	c := raw.Choices[0]
 	out := CompletionResponse{
@@ -328,7 +334,7 @@ func decodeSSEStream(r io.Reader, onDelta func(string)) (CompletionResponse, err
 
 	var contentBuf strings.Builder
 	var finishReason string
-	var usage Usage
+	usage := Usage{CostStatus: CostUnknown}
 	tcMap := map[int]*ToolCall{}
 	sawDone := false
 
@@ -364,12 +370,20 @@ func decodeSSEStream(r io.Reader, onDelta func(string)) (CompletionResponse, err
 				} `json:"delta"`
 			} `json:"choices"`
 			Usage *Usage `json:"usage"`
+			costFields
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return CompletionResponse{}, &ProviderError{Retryable: true, Message: "malformed JSON in SSE data frame"}
 		}
 		if chunk.Usage != nil {
+			previousCost := usage
 			usage = *chunk.Usage
+			if usage.CostStatus != CostConfirmed && previousCost.CostStatus == CostConfirmed {
+				usage.CostStatus, usage.CostUSD = previousCost.CostStatus, previousCost.CostUSD
+			}
+		}
+		if usage.CostStatus != CostConfirmed {
+			chunk.costFields.apply(&usage)
 		}
 		if len(chunk.Choices) > 0 {
 			ch := chunk.Choices[0]

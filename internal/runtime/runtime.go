@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -240,6 +241,9 @@ func (r *Runtime) SetProviderFactory(fn ProviderFactory) {
 }
 
 func (r *Runtime) Start(ctx context.Context) error {
+	if r.cfg.ModelPricingError != nil {
+		return r.cfg.ModelPricingError
+	}
 	r.mu.Lock()
 	if r.started {
 		r.mu.Unlock()
@@ -283,6 +287,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 	r.wg.Add(1)
 	go r.schedulerLoop()
 
+	r.dispatchBudgetWaiters(ctx)
 	for _, id := range resumedIDs {
 		r.Enqueue(id)
 	}
@@ -399,15 +404,15 @@ func (r *Runtime) ControlTask(ctx context.Context, taskID, action, instruction s
 	action = strings.TrimSpace(strings.ToLower(action))
 	instruction = strings.TrimSpace(instruction)
 
-	if action == "pause" || action == "cancel" || action == "steer" {
-		r.cancelActiveTask(taskID)
-	}
-
 	res, err := r.store.ApplyUserControlDetailed(ctx, taskID, action, instruction)
 	if err != nil {
 		return domain.Task{}, err
 	}
 	task := res.Task
+
+	if action == "pause" || action == "cancel" || action == "steer" {
+		r.cancelActiveTask(taskID)
+	}
 
 	for _, cid := range res.CancelledChildIDs {
 		r.cancelActiveTask(cid)
@@ -429,11 +434,17 @@ func (r *Runtime) ControlTask(ctx context.Context, taskID, action, instruction s
 		}
 	}
 
+	for _, cid := range res.ResumedChildIDs {
+		r.Enqueue(cid)
+	}
 	if res.WokenParentID != "" {
 		r.Enqueue(res.WokenParentID)
 	}
 	if task.Status == domain.TaskQueued {
 		r.Enqueue(task.ID)
+	}
+	if action == "resume" || action == "cancel" {
+		r.dispatchBudgetWaiters(ctx)
 	}
 	return task, nil
 }
@@ -705,7 +716,21 @@ func (r *Runtime) workerLoop() {
 			delete(r.queued, taskID)
 			r.mu.Unlock()
 			r.executeTask(taskID)
+			r.dispatchBudgetWaiters(r.rootCtx)
 		}
+	}
+}
+
+func (r *Runtime) dispatchBudgetWaiters(ctx context.Context) {
+	ids, err := r.store.DispatchBudgetWaiters(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("dispatch shared budget waiters", "error", err)
+		}
+		return
+	}
+	for _, id := range ids {
+		r.Enqueue(id)
 	}
 }
 
@@ -798,6 +823,18 @@ func (r *Runtime) executeTask(taskID string) {
 	repeatFailCount := 0
 	startedAt := time.Now()
 	var pendingRespDelta []json.RawMessage
+	checkActive := func(ctx context.Context) error {
+		return r.store.CheckRunActive(ctx, task.ID, run.ID, currentRev)
+	}
+
+	canContinue := func() bool {
+		err := checkActive(runCtx)
+		if err != nil && runCtx.Err() == nil && !errors.Is(err, store.ErrRevisionConflict) {
+			slog.Error("check task run authorization", "task_id", task.ID, "error", err)
+			r.failRun(task.ID, run.ID, currentRev, "Failed to verify task run authorization", err.Error(), usage)
+		}
+		return err == nil
+	}
 
 	for {
 		if runCtx.Err() != nil {
@@ -870,6 +907,11 @@ func (r *Runtime) executeTask(taskID string) {
 					return
 				}
 				provState = loaded
+				provState.StateItems = review.RedactResponsesItems(provState.StateItems)
+				if loaded.RunID != run.ID {
+					provState.StateItems = recoverResponsesToolObservations(provState.StateItems, msgs)
+					provState.PreviousResponseID = ""
+				}
 			} else if usage.Steps > 0 {
 				r.failRun(task.ID, run.ID, currentRev, "Missing Responses continuation state", fmt.Sprintf("task has %d prior step(s) but persisted Responses continuation state is missing", usage.Steps), usage)
 				return
@@ -881,6 +923,9 @@ func (r *Runtime) executeTask(taskID string) {
 			if r.cfg.ResponsesCompactThreshold > 0 && len(provState.StateItems) > 2 &&
 				estimateRawItemsTokens(provState.StateItems) >= r.cfg.ResponsesCompactThreshold {
 				if compactor, ok := prov.(provider.Compactor); ok {
+					if !canContinue() {
+						return
+					}
 					if compacted, cerr := compactor.Compact(runCtx, pc.Model, provider.ExtractSystemInstructions(msgs), provState.StateItems); cerr == nil && len(compacted) > 0 {
 						provState.StateItems = review.RedactResponsesItems(compacted)
 						provState.PreviousResponseID = ""
@@ -905,6 +950,9 @@ func (r *Runtime) executeTask(taskID string) {
 			}
 		}
 
+		if !canContinue() {
+			return
+		}
 		resp, err := callProviderWithRetry(runCtx, prov, req)
 		if err != nil && isResponsesProto && req.PreviousResponseID != "" && isPreviousResponseRecoveryError(err) {
 			// Automatic recovery fallback: server rejected or expired previous_response_id;
@@ -914,6 +962,9 @@ func (r *Runtime) executeTask(taskID string) {
 			req.ContinuationInput = nil
 			req.ReplayInputItems = provState.StateItems
 			provState.PreviousResponseID = ""
+			if !canContinue() {
+				return
+			}
 			resp, err = callProviderWithRetry(runCtx, prov, req)
 		}
 		if err != nil {
@@ -921,6 +972,35 @@ func (r *Runtime) executeTask(taskID string) {
 				return
 			}
 			r.failRun(task.ID, run.ID, currentRev, "Model call failed", err.Error(), usage)
+			return
+		}
+
+		applyModelPricing(&resp.Usage, r.cfg.ModelPricing[pc.Model])
+		switch resp.Usage.CostStatus {
+		case provider.CostEstimated:
+			usage.EstimatedCostTurns++
+		case provider.CostUnknown:
+			usage.UnknownCostTurns++
+		}
+		usage.Steps++
+		usage.TokensIn += resp.Usage.PromptTokens
+		usage.TokensOut += resp.Usage.CompletionTokens
+		usage.CostUSD += resp.Usage.CostUSD
+		usage.DurationMs = baseDurationMs + time.Since(startedAt).Milliseconds()
+
+		// Durably deduct actual post-response model-turn usage in the shared task-tree ledger
+		// BEFORE any tool execution or spawn_subtask runs.
+		turnTokens := resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+		if turnTokens == 0 && resp.Usage.TotalTokens > 0 {
+			turnTokens = resp.Usage.TotalTokens
+		}
+		modelLedgerKey := fmt.Sprintf("model:%s:%s:s%d", task.ID, run.ID, usage.Steps)
+		if _, _, recErr := r.store.RecordModelBudgetUsage(context.Background(), task.ID, modelLedgerKey, turnTokens, resp.Usage.CostUSD, resp.Usage.CostStatus); recErr != nil {
+			r.failRun(task.ID, run.ID, currentRev, "Failed to persist shared task-tree model budget usage", recErr.Error(), usage)
+			return
+		}
+
+		if !canContinue() {
 			return
 		}
 
@@ -944,24 +1024,6 @@ func (r *Runtime) executeTask(taskID string) {
 			}
 		}
 
-		usage.Steps++
-		usage.TokensIn += resp.Usage.PromptTokens
-		usage.TokensOut += resp.Usage.CompletionTokens
-		usage.CostUSD += resp.Usage.CostUSD
-		usage.DurationMs = baseDurationMs + time.Since(startedAt).Milliseconds()
-
-		// Durably deduct actual post-response model-turn usage in the shared task-tree ledger
-		// BEFORE any tool execution or spawn_subtask runs.
-		turnTokens := resp.Usage.PromptTokens + resp.Usage.CompletionTokens
-		if turnTokens == 0 && resp.Usage.TotalTokens > 0 {
-			turnTokens = resp.Usage.TotalTokens
-		}
-		modelLedgerKey := fmt.Sprintf("model:%s:%s:s%d", task.ID, run.ID, usage.Steps)
-		if _, _, recErr := r.store.RecordBudgetUsage(context.Background(), task.ID, modelLedgerKey, "model_usage", 1, 0, turnTokens, resp.Usage.CostUSD); recErr != nil {
-			r.failRun(task.ID, run.ID, currentRev, "Failed to persist shared task-tree model budget usage", recErr.Error(), usage)
-			return
-		}
-
 		// Branch A: Model requested tool calls.
 		if len(resp.ToolCalls) > 0 {
 			tcJSON, _ := json.Marshal(redactToolCallsForStorage(resp.ToolCalls))
@@ -976,7 +1038,7 @@ func (r *Runtime) executeTask(taskID string) {
 
 			var spawnedSubtaskIDs []string
 			for i, tc := range resp.ToolCalls {
-				if runCtx.Err() != nil {
+				if !canContinue() {
 					return
 				}
 				// Re-check tool/token/cost budget (both local and shared task-tree ledger) before
@@ -1016,6 +1078,8 @@ func (r *Runtime) executeTask(taskID string) {
 					TaskTitle:       task.Title,
 					TaskGoal:        task.Goal,
 					TaskConstraints: task.Constraints,
+					CheckActive:     checkActive,
+					ToolCallID:      tc.ID,
 				}, actionID, tc.Name, tc.Arguments)
 				usage.ToolCalls++
 
@@ -1025,7 +1089,7 @@ func (r *Runtime) executeTask(taskID string) {
 				}
 
 				if toolErr != nil {
-					if errors.Is(toolErr, context.Canceled) || runCtx.Err() != nil {
+					if errors.Is(toolErr, store.ErrRevisionConflict) || errors.Is(toolErr, context.Canceled) || runCtx.Err() != nil {
 						return
 					}
 					safeToolErr := review.RedactSecrets(toolErr.Error())
@@ -1070,7 +1134,9 @@ func (r *Runtime) executeTask(taskID string) {
 
 				safeToolOutput := review.RedactSecrets(toolRes.Output)
 				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Executed "+tc.Name, "completed", safeToolOutput, "Continue with tool observation")
-				_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", safeToolOutput, "", tc.ID, tc.Name)
+				if !toolRes.ObservationSaved {
+					_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", safeToolOutput, "", tc.ID, tc.Name)
+				}
 				if isResponsesProto {
 					fco := provider.ResponsesFunctionCallOutputItem(tc.ID, safeToolOutput)
 					provState.StateItems = append(provState.StateItems, fco)
@@ -1158,8 +1224,10 @@ func (r *Runtime) executeTask(taskID string) {
 			}
 		}
 
-		_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "finalize", "Task completed", "completed", safeFinalContent, "")
-		_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(runCtx, task.ID, run.ID, currentRev, domain.TaskCompleted, "Completed", "", usage, nil)
+		updated, wokenParentID, err := r.store.UpdateTaskFromRunWithWakeup(runCtx, task.ID, run.ID, currentRev, domain.TaskCompleted, "Completed", "", usage, nil)
+		if err == nil && updated.Status == domain.TaskCompleted {
+			_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "finalize", "Task completed", "completed", safeFinalContent, "")
+		}
 		if wokenParentID != "" {
 			r.Enqueue(wokenParentID)
 		}

@@ -433,6 +433,18 @@ END;
 `,
 		postHook: normalizeLegacyMessageTimestampsTx,
 	},
+	{
+		version: 11,
+		name:    "memory_migration_target_revision",
+		sql:     `ALTER TABLE memory_migrations ADD COLUMN target_updated_at TEXT NOT NULL DEFAULT '';`,
+	},
+	{
+		version: 12,
+		name:    "reconcile_historical_task_tree_budgets",
+		sql: `ALTER TABLE task_budget_entries ADD COLUMN cost_status TEXT NOT NULL DEFAULT '';
+UPDATE task_budget_entries SET cost_status = CASE WHEN cost_usd > 0 THEN 'confirmed' ELSE 'unknown' END WHERE entry_kind = 'model_usage';`,
+		postHook: backfillHistoricalBudgets,
+	},
 }
 
 // normalizeLegacyMessageTimestampsTx converts any remaining non-30-char or timezone-offset

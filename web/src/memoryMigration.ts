@@ -5,6 +5,7 @@ export type ConflictResolutionChoice = '' | 'keep' | 'replace' | 'merge';
 export interface MigrationDraft {
   targetSessionId: string;
   confirmed: boolean;
+  previewVersion?: string;
   conflicts: Memory[];
   conflictResolution: ConflictResolutionChoice;
   mergedContent: string;
@@ -48,6 +49,7 @@ export function applyConflictPreview(
   targetSessionId: string,
   conflicts: Memory[],
   legacyContent: string,
+  previewVersion?: string,
 ): MigrationDraft {
   const base = prev ?? emptyMigrationDraft();
   if (base.targetSessionId !== targetSessionId.trim()) {
@@ -62,6 +64,7 @@ export function applyConflictPreview(
   return {
     ...base,
     conflicts,
+    previewVersion,
     conflictResolution: conflicts.length > 0 ? base.conflictResolution : '',
     mergedContent: base.mergedContent || defaultMerged,
   };

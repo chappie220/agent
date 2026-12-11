@@ -389,12 +389,13 @@ func buildResponsesInputItemsFromMessages(messages []ChatMessage) ([]map[string]
 }
 
 type responsesWireObject struct {
-	ID                string              `json:"id"`
-	Status            string              `json:"status"`
-	Error             json.RawMessage     `json:"error"`
-	IncompleteDetails json.RawMessage     `json:"incomplete_details"`
-	Output            []json.RawMessage   `json:"output"`
-	Usage             *responsesWireUsage `json:"usage"`
+	ID                string            `json:"id"`
+	Status            string            `json:"status"`
+	Error             json.RawMessage   `json:"error"`
+	IncompleteDetails json.RawMessage   `json:"incomplete_details"`
+	Output            []json.RawMessage `json:"output"`
+	Usage             *Usage            `json:"usage"`
+	costFields
 }
 
 type responsesOutputItem struct {
@@ -412,12 +413,6 @@ type responsesContentPart struct {
 	Type    string `json:"type"`
 	Text    string `json:"text"`
 	Refusal string `json:"refusal"`
-}
-
-type responsesWireUsage struct {
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	TotalTokens  int64 `json:"total_tokens"`
 }
 
 func isJSONNullOrEmpty(raw json.RawMessage) bool {
@@ -707,16 +702,12 @@ func parseResponsesObject(raw responsesWireObject, streamedText string, streamed
 		finishReason = "tool_calls"
 	}
 
-	var usage Usage
+	usage := Usage{CostStatus: CostUnknown}
 	if raw.Usage != nil {
-		usage = Usage{
-			PromptTokens:     raw.Usage.InputTokens,
-			CompletionTokens: raw.Usage.OutputTokens,
-			TotalTokens:      raw.Usage.TotalTokens,
-		}
-		if usage.TotalTokens == 0 {
-			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
-		}
+		usage = *raw.Usage
+	}
+	if usage.CostStatus != CostConfirmed {
+		raw.costFields.apply(&usage)
 	}
 
 	out := CompletionResponse{

@@ -35,6 +35,7 @@ type CreateSubtaskAtomicInput struct {
 	IdempotencyKey     string
 	MaxDepth           int
 	MaxChildren        int
+	DeferReservation   bool
 }
 
 type RunUpdateResult struct {
@@ -89,10 +90,17 @@ func validateAncestorChainTx(ctx context.Context, tx *sql.Tx, task domain.Task) 
 		}
 		curParentID = strings.TrimSpace(anc.ParentTaskID)
 	}
+	if curParentID != "" {
+		return false, false, "", fmt.Errorf("%w: task ancestry exceeds maximum depth", ErrInvalidTransition)
+	}
 	return true, false, "", nil
 }
 
 func ensureBudgetLedgerTx(ctx context.Context, tx *sql.Tx, root domain.Task, now time.Time) (domain.TaskBudgetLedger, error) {
+	return loadBudgetLedgerTx(ctx, tx, root, now, true)
+}
+
+func loadBudgetLedgerTx(ctx context.Context, tx *sql.Tx, root domain.Task, now time.Time, importHistory bool) (domain.TaskBudgetLedger, error) {
 	var l domain.TaskBudgetLedger
 	var uStr string
 	err := tx.QueryRowContext(ctx, `
@@ -130,22 +138,13 @@ func ensureBudgetLedgerTx(ctx context.Context, tx *sql.Tx, root domain.Task, now
 		b.MaxCostUSD = 1.0
 	}
 
-	usedSteps := root.Usage.Steps
-	usedTools := root.Usage.ToolCalls
-	usedTokens := root.Usage.TokensIn + root.Usage.TokensOut
-	usedCost := root.Usage.CostUSD
-
 	l = domain.TaskBudgetLedger{
-		RootTaskID:    root.ID,
-		MaxSteps:      b.MaxSteps,
-		MaxToolCalls:  b.MaxToolCalls,
-		MaxTokens:     b.MaxTokens,
-		MaxCostUSD:    b.MaxCostUSD,
-		UsedSteps:     usedSteps,
-		UsedToolCalls: usedTools,
-		UsedTokens:    usedTokens,
-		UsedCostUSD:   usedCost,
-		UpdatedAt:     now,
+		RootTaskID:   root.ID,
+		MaxSteps:     b.MaxSteps,
+		MaxToolCalls: b.MaxToolCalls,
+		MaxTokens:    b.MaxTokens,
+		MaxCostUSD:   b.MaxCostUSD,
+		UpdatedAt:    now,
 	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO task_budget_ledgers(
@@ -160,6 +159,19 @@ func ensureBudgetLedgerTx(ctx context.Context, tx *sql.Tx, root domain.Task, now
 	if err != nil {
 		return domain.TaskBudgetLedger{}, err
 	}
+	if importHistory {
+		children, err := directChildrenTx(ctx, tx, root.ID)
+		if err != nil {
+			return domain.TaskBudgetLedger{}, err
+		}
+		if len(children) > 0 || usageAmount(root.Usage).nonzero() {
+			if err := reconcileHistoricalTree(ctx, tx, root.ID, now); err != nil {
+				return domain.TaskBudgetLedger{}, err
+			}
+			return loadBudgetLedgerTx(ctx, tx, root, now, false)
+		}
+	}
+
 	computeLedgerAvailable(&l)
 	return l, nil
 }
@@ -209,6 +221,15 @@ func (s *Store) RecordBudgetUsage(
 	tokens int64,
 	costUSD float64,
 ) (domain.TaskBudgetLedger, bool, error) {
+	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, entryKind, steps, toolCalls, tokens, costUSD, "")
+}
+
+func (s *Store) RecordModelBudgetUsage(ctx context.Context, taskID, idempotencyKey string, tokens int64, costUSD float64, costStatus string) (domain.TaskBudgetLedger, bool, error) {
+	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, budgetEntryModelUsage, 1, 0, tokens, costUSD, costStatus)
+}
+
+func (s *Store) recordBudgetUsage(ctx context.Context, taskID, idempotencyKey, entryKind string, steps, toolCalls int, tokens int64, costUSD float64, costStatus string) (domain.TaskBudgetLedger, bool, error) {
+
 	if strings.TrimSpace(idempotencyKey) == "" {
 		return domain.TaskBudgetLedger{}, false, fmt.Errorf("%w: budget entry idempotency_key is required", ErrInvalidInput)
 	}
@@ -271,10 +292,10 @@ func (s *Store) RecordBudgetUsage(
 			idempotency_key, root_task_id, task_id, parent_task_id, entry_kind,
 			steps, tool_calls, tokens, cost_usd,
 			rem_steps, rem_tool_calls, rem_tokens, rem_cost_usd, settled,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 1, ?, ?)`,
+			created_at, updated_at, cost_status
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 1, ?, ?, ?)`,
 		idempotencyKey, root.ID, task.ID, task.ParentTaskID, entryKind,
-		steps, toolCalls, tokens, costUSD, nowStr(now), nowStr(now),
+		steps, toolCalls, tokens, costUSD, nowStr(now), nowStr(now), costStatus,
 	)
 	if err != nil {
 		_ = tx.Rollback()
@@ -440,6 +461,10 @@ func (s *Store) CheckTaskTreeBudget(ctx context.Context, taskID string, forToolC
 		if l.MaxCostUSD > 0 && remC <= costEpsilon {
 			return true, fmt.Sprintf("subtask reserved cost budget exhausted (tree used=%.6f/%.6f USD)", l.UsedCostUSD, l.MaxCostUSD), l, nil
 		}
+	} else if errors.Is(rerr, sql.ErrNoRows) {
+		return true, "subtask has no active shared budget reservation", l, nil
+	} else {
+		return false, "", domain.TaskBudgetLedger{}, rerr
 	}
 	return false, "", l, nil
 }
@@ -551,82 +576,7 @@ func (s *Store) CreateSubtaskAtomic(ctx context.Context, in CreateSubtaskAtomicI
 		return domain.Task{}, false, fmt.Errorf("%w: subtask count limit (%d per parent) exceeded", ErrInvalidInput, in.MaxChildren)
 	}
 
-	root, err := resolveRootTaskTx(ctx, tx, parent.ID)
-	if err != nil {
-		_ = tx.Rollback()
-		return domain.Task{}, false, err
-	}
-	ledger, err := ensureBudgetLedgerTx(ctx, tx, root, now)
-	if err != nil {
-		_ = tx.Rollback()
-		return domain.Task{}, false, err
-	}
-
-	// Compute available capacity that this parent can reserve for the new child without double-spending.
-	availSteps := ledger.AvailableSteps
-	availTools := ledger.AvailableToolCalls
-	availTokens := ledger.AvailableTokens
-	availCost := ledger.AvailableCostUSD
-
-	var parentReserveKey string
-	var parentRemS, parentRemTC int
-	var parentRemTok int64
-	var parentRemC float64
-	carveFromParentReserve := false
-	if parent.ID != root.ID {
-		rerr := tx.QueryRowContext(ctx, `
-			SELECT idempotency_key, rem_steps, rem_tool_calls, rem_tokens, rem_cost_usd
-			FROM task_budget_entries
-			WHERE task_id = ? AND entry_kind = ? AND settled = 0
-			LIMIT 1`, parent.ID, budgetEntryChildReserve,
-		).Scan(&parentReserveKey, &parentRemS, &parentRemTC, &parentRemTok, &parentRemC)
-		if errors.Is(rerr, sql.ErrNoRows) {
-			_ = tx.Rollback()
-			return domain.Task{}, false, fmt.Errorf("%w: parent subtask %s has no active budget reservation", ErrBudgetExhausted, parent.ID)
-		}
-		if rerr != nil {
-			_ = tx.Rollback()
-			return domain.Task{}, false, rerr
-		}
-		carveFromParentReserve = true
-		availSteps = min(parentRemS, max(0, ledger.MaxSteps-ledger.UsedSteps))
-		availTools = min(parentRemTC, max(0, ledger.MaxToolCalls-ledger.UsedToolCalls))
-		availTokens = min(parentRemTok, max(int64(0), ledger.MaxTokens-ledger.UsedTokens))
-		availCost = math.Min(parentRemC, math.Max(0, ledger.MaxCostUSD-ledger.UsedCostUSD))
-	}
-
-	if availSteps <= 0 || availTools <= 0 || availTokens <= 0 || (ledger.MaxCostUSD > 0 && availCost <= costEpsilon) {
-		_ = tx.Rollback()
-		return domain.Task{}, false, fmt.Errorf("%w: parent remaining tree budget exhausted (avail steps=%d, tool_calls=%d, tokens=%d, cost=%.6f)",
-			ErrBudgetExhausted, availSteps, availTools, availTokens, availCost)
-	}
-
-	req := in.RequestedBudget
-	if req.MaxSteps <= 0 {
-		req.MaxSteps = 8
-	}
-	if req.MaxSteps > 16 {
-		req.MaxSteps = 16
-	}
-	if req.MaxToolCalls <= 0 {
-		req.MaxToolCalls = req.MaxSteps * 2
-	}
-	if req.MaxTokens <= 0 {
-		req.MaxTokens = 100000
-	}
-	if req.MaxCostUSD <= 0 {
-		req.MaxCostUSD = 0.5
-	}
-
-	childBudget := domain.TaskBudget{
-		MaxSteps:     min(req.MaxSteps, availSteps),
-		MaxToolCalls: min(req.MaxToolCalls, availTools),
-		MaxTokens:    min(req.MaxTokens, availTokens),
-		MaxCostUSD:   req.MaxCostUSD,
-	}
-	if ledger.MaxCostUSD > 0 && childBudget.MaxCostUSD > availCost {
-		childBudget.MaxCostUSD = availCost
-	}
+	requested := normalizeChildBudget(in.RequestedBudget)
 
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
@@ -644,10 +594,34 @@ func (s *Store) CreateSubtaskAtomic(ctx context.Context, in CreateSubtaskAtomicI
 		NextStep:           "Analyze goal and execute first step",
 		Status:             domain.TaskQueued,
 		Revision:           1,
-		Budget:             childBudget,
+		Budget:             requested,
 		IdempotencyKey:     strings.TrimSpace(in.IdempotencyKey),
 		CreatedAt:          now,
 		UpdatedAt:          now,
+	}
+
+	var capacity childBudgetCapacity
+	if in.DeferReservation {
+		child.Status = domain.TaskWaiting
+		child.NextStep = "Waiting for shared task budget"
+		child.Wakeup = &domain.WakeupCondition{Kind: budgetWakeupKind}
+	} else {
+		capacity, err = childBudgetCapacityTx(ctx, tx, parent, now)
+		if err != nil {
+			_ = tx.Rollback()
+			return domain.Task{}, false, err
+		}
+		var fits bool
+		child.Budget, fits = fitChildBudget(requested, capacity.available)
+		if !fits {
+			_ = tx.Rollback()
+			return domain.Task{}, false, ErrBudgetExhausted
+		}
+	}
+	wakeupRaw := ""
+	if child.Wakeup != nil {
+		raw, _ := json.Marshal(child.Wakeup)
+		wakeupRaw = string(raw)
 	}
 
 	budgetRaw, _ := json.Marshal(child.Budget)
@@ -658,10 +632,10 @@ func (s *Store) CreateSubtaskAtomic(ctx context.Context, in CreateSubtaskAtomicI
 			id, session_id, parent_task_id, mode, title, goal, constraints, acceptance_criteria,
 			next_step, status, revision, active_run_id, error_reason,
 			budget_json, usage_json, wakeup_json, idempotency_key, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, '', ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`,
 		child.ID, child.SessionID, child.ParentTaskID, string(child.Mode), child.Title, child.Goal, child.Constraints,
 		child.AcceptanceCriteria, child.NextStep, string(child.Status), child.Revision,
-		string(budgetRaw), string(usageRaw), child.IdempotencyKey, nowStr(now), nowStr(now),
+		string(budgetRaw), string(usageRaw), wakeupRaw, child.IdempotencyKey, nowStr(now), nowStr(now),
 	)
 	if err != nil {
 		_ = tx.Rollback()
@@ -672,58 +646,8 @@ func (s *Store) CreateSubtaskAtomic(ctx context.Context, in CreateSubtaskAtomicI
 		return domain.Task{}, false, err
 	}
 
-	// Persist child budget reservation atomically.
-	reserveKey := "reserve:" + child.ID
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO task_budget_entries(
-			idempotency_key, root_task_id, task_id, parent_task_id, entry_kind,
-			steps, tool_calls, tokens, cost_usd,
-			rem_steps, rem_tool_calls, rem_tokens, rem_cost_usd, settled,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
-		reserveKey, root.ID, child.ID, parent.ID, budgetEntryChildReserve,
-		childBudget.MaxSteps, childBudget.MaxToolCalls, childBudget.MaxTokens, childBudget.MaxCostUSD,
-		childBudget.MaxSteps, childBudget.MaxToolCalls, childBudget.MaxTokens, childBudget.MaxCostUSD,
-		nowStr(now), nowStr(now),
-	)
-	if err != nil {
-		_ = tx.Rollback()
-		return domain.Task{}, false, err
-	}
-
-	if carveFromParentReserve {
-		newParentRemC := math.Max(0, parentRemC-childBudget.MaxCostUSD)
-		if newParentRemC < costEpsilon {
-			newParentRemC = 0
-		}
-		_, err = tx.ExecContext(ctx, `
-			UPDATE task_budget_entries
-			SET rem_steps = ?, rem_tool_calls = ?, rem_tokens = ?, rem_cost_usd = ?, updated_at = ?
-			WHERE idempotency_key = ?`,
-			max(0, parentRemS-childBudget.MaxSteps),
-			max(0, parentRemTC-childBudget.MaxToolCalls),
-			max(int64(0), parentRemTok-childBudget.MaxTokens),
-			newParentRemC,
-			nowStr(now),
-			parentReserveKey,
-		)
-		if err != nil {
-			_ = tx.Rollback()
-			return domain.Task{}, false, err
-		}
-	} else {
-		_, err = tx.ExecContext(ctx, `
-			UPDATE task_budget_ledgers
-			SET reserved_steps = reserved_steps + ?,
-			    reserved_tool_calls = reserved_tool_calls + ?,
-			    reserved_tokens = reserved_tokens + ?,
-			    reserved_cost_usd = reserved_cost_usd + ?,
-			    updated_at = ?
-			WHERE root_task_id = ?`,
-			childBudget.MaxSteps, childBudget.MaxToolCalls, childBudget.MaxTokens, childBudget.MaxCostUSD,
-			nowStr(now), root.ID,
-		)
-		if err != nil {
+	if !in.DeferReservation {
+		if err := reserveChildBudgetTx(ctx, tx, capacity, child, now); err != nil {
 			_ = tx.Rollback()
 			return domain.Task{}, false, err
 		}

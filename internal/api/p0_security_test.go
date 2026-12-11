@@ -1137,6 +1137,73 @@ func TestLegacyMemoryMigrationConflictsPaginationHistoryAndCorrection(t *testing
 	if notesCount != 1 {
 		t.Fatalf("expected exactly 1 active notes_style preference after refused stale undo, got %d", notesCount)
 	}
+
+	staleSource, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "preference", Scope: "quarantine:legacy:stale-preview", Key: "theme",
+		Content: "PENDING_THEME", Source: "legacy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previewPath := "/api/memories/" + staleSource.ID + "/migrate/preview?target_session_id=sess-a"
+	previewResp, previewBody := doReq(http.MethodGet, previewPath, "")
+	var preview struct {
+		Version string `json:"preview_version"`
+	}
+	if err := json.Unmarshal([]byte(previewBody), &preview); err != nil || preview.Version == "" || previewResp.StatusCode != http.StatusOK {
+		t.Fatalf("invalid preview: status=%d body=%s err=%v", previewResp.StatusCode, previewBody, err)
+	}
+	if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "preference", Scope: scopeA, Key: "theme", Content: "OTHER_DEVICE_THEME", Source: "user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"target_session_id":"sess-a","confirm":true,"conflict_resolution":"replace","preview_version":%q}`, preview.Version)
+	resp, responseBody := doReq(http.MethodPost, "/api/memories/"+staleSource.ID+"/migrate", body)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(responseBody, "fetch the latest preview") {
+		t.Fatalf("stale preview result: status=%d body=%s", resp.StatusCode, responseBody)
+	}
+	for index := 0; index < 23; index++ {
+		mem, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+			Category: "preference", Scope: "quarantine:legacy:history", Key: fmt.Sprintf("key_%d", index),
+			Content: "fixture", Source: "legacy",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		migration, err := st.MigrateQuarantinedMemoryDetailed(ctx, store.MigrateMemoryInput{MemoryID: mem.ID, TargetSessionID: "sess-a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == 0 {
+			if err := st.DeleteMemory(ctx, migration.Memory.ID); err != nil {
+				t.Fatal(err)
+			}
+			resp, body := doReq(http.MethodPost, "/api/memories/migrations/"+migration.Migration.ID+"/correct", `{"action":"undo","confirm":true}`)
+			if resp.StatusCode != http.StatusConflict {
+				t.Fatalf("undo after deletion got %d: %s", resp.StatusCode, body)
+			}
+		}
+	}
+	ids := make(map[string]bool)
+	for _, offset := range []int{0, 20} {
+		resp, body := doReq(http.MethodGet, fmt.Sprintf("/api/memories/migrations?limit=20&offset=%d", offset), "")
+		var page struct {
+			Migrations []domain.MemoryMigrationRecord `json:"migrations"`
+			HasMore    bool                           `json:"has_more"`
+		}
+		if err := json.Unmarshal([]byte(body), &page); err != nil || resp.StatusCode != http.StatusOK ||
+			len(page.Migrations) == 0 || (offset == 0 && (len(page.Migrations) != 20 || !page.HasMore)) {
+			t.Fatalf("history page %d: status=%d body=%s err=%v", offset, resp.StatusCode, body, err)
+		}
+		for _, migration := range page.Migrations {
+			if ids[migration.ID] {
+				t.Fatalf("duplicate migration %s across pages", migration.ID)
+			}
+			ids[migration.ID] = true
+		}
+	}
+
 }
 
 func TestUnifiedSensitiveDataRedactionEndToEndAcrossDBAPISSEAndModelTurn(t *testing.T) {

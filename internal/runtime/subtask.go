@@ -96,9 +96,10 @@ func (t *spawnSubtaskTool) Execute(ctx context.Context, tc tools.ToolContext, ar
 			MaxTokens:    100000,
 			MaxCostUSD:   0.5,
 		},
-		IdempotencyKey: idemKey,
-		MaxDepth:       maxSubtaskDepth,
-		MaxChildren:    maxSubtasksPerParent,
+		IdempotencyKey:   idemKey,
+		MaxDepth:         maxSubtaskDepth,
+		MaxChildren:      maxSubtasksPerParent,
+		DeferReservation: true,
 	})
 	if err != nil {
 		return tools.ToolResult{}, fmt.Errorf("create subtask: %w", err)

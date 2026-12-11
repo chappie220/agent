@@ -64,12 +64,14 @@ type TaskBudget struct {
 }
 
 type TaskUsage struct {
-	Steps      int     `json:"steps"`
-	ToolCalls  int     `json:"tool_calls"`
-	TokensIn   int64   `json:"tokens_in"`
-	TokensOut  int64   `json:"tokens_out"`
-	CostUSD    float64 `json:"cost_usd"`
-	DurationMs int64   `json:"duration_ms"`
+	Steps              int     `json:"steps"`
+	ToolCalls          int     `json:"tool_calls"`
+	TokensIn           int64   `json:"tokens_in"`
+	TokensOut          int64   `json:"tokens_out"`
+	CostUSD            float64 `json:"cost_usd"`
+	DurationMs         int64   `json:"duration_ms"`
+	EstimatedCostTurns int     `json:"estimated_cost_turns,omitempty"`
+	UnknownCostTurns   int     `json:"unknown_cost_turns,omitempty"`
 }
 
 // TaskBudgetLedger tracks persistent shared budget usage, active child reservations

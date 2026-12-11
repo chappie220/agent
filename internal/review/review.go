@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -127,25 +128,68 @@ func HashArgs(argsJSON string) string {
 }
 
 var (
-	rePrivateKey       = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reAuthHeader       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
-	reURLUserInfo      = regexp.MustCompile(`(?i)(https?://)([^/\s@]+)@`)
-	reOpenAIKey        = regexp.MustCompile(`\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b`)
-	reGitHubToken      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b`)
-	reSlackToken       = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)
-	reAWSAccessKey     = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
-	reSensitiveQuery   = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password|passwd|key|sig|signature|auth|jwt|credential)=)([^&#\s"'<>}\]]+)`)
-	reSensitiveKV      = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|secret|authorization|x[_-]?api[_-]?key|cookie|set[_-]?cookie)\b\s*[:=]\s*["']?)([^\s"',;}\]]+)`)
+	rePrivateKey        = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reAuthHeader        = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	reURLUserInfo       = regexp.MustCompile(`(?i)(https?://)([^/\s@]+)@`)
+	reOpenAIKey         = regexp.MustCompile(`\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b`)
+	reGitHubToken       = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b`)
+	reSlackToken        = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)
+	reAWSAccessKey      = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	reSensitiveQuery    = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password|passwd|key|sig|signature|auth|jwt|credential)=)([^&#\s"'<>}\]]+)`)
+	reJSONString        = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
+	reCookieHeader      = regexp.MustCompile(`(?im)(\b(?:set-)?cookie[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'[^'\r\n]*'|[^\r\n"']+)`)
+	reQuotedSensitiveKV = regexp.MustCompile(`(?i)((?:"|')([a-z0-9_-]+)(?:"|')\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^'\r\n]*'|[^\s,}\]]+)`)
+
+	reSensitiveKV      = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|secret|authorization|x[_-]?api[_-]?key|cookie|set[_-]?cookie)\b\s*[:=]\s*["']?)(\[REDACTED[^\]]*\]|[^\s"',;}\]]+)`)
 	reSensitiveKeyName = regexp.MustCompile(`(?i)(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|secret|token|authorization|private[_-]?key|x[_-]?api[_-]?key|cookie|set[_-]?cookie|credential)$`)
 )
 
 // RedactSecrets masks obvious credential patterns before sending data to OpenAI
 // or writing audit/UI summaries. It does not guarantee detection of arbitrary secrets.
 func RedactSecrets(s string) string {
-	if s == "" {
-		return ""
+	if parsed, ok := decodeRedactionJSON(s); ok {
+		switch parsed.(type) {
+		case map[string]any, []any, string:
+			safe := redactJSONValue(parsed)
+			if reflect.DeepEqual(parsed, safe) {
+				return s
+			}
+			if raw, err := json.Marshal(safe); err == nil {
+				return string(raw)
+			}
+		}
 	}
-	out := rePrivateKey.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
+	return redactText(s)
+}
+
+func redactText(s string) string {
+	out := reJSONString.ReplaceAllStringFunc(s, func(quoted string) string {
+		if !strings.Contains(quoted, `\`) {
+			return quoted
+		}
+		var decoded string
+		if json.Unmarshal([]byte(quoted), &decoded) != nil {
+			return quoted
+		}
+		safe := RedactSecrets(decoded)
+		if safe == decoded {
+			return quoted
+		}
+		raw, err := json.Marshal(safe)
+		if err != nil {
+			return quoted
+		}
+		return string(raw)
+	})
+	out = reCookieHeader.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reQuotedSensitiveKV.ReplaceAllStringFunc(out, func(kv string) string {
+		parts := reQuotedSensitiveKV.FindStringSubmatch(kv)
+		if !reSensitiveKeyName.MatchString(parts[2]) {
+			return kv
+		}
+		return parts[1] + `"[REDACTED]"`
+	})
+	out = rePrivateKey.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
 	out = reAuthHeader.ReplaceAllString(out, "$1 [REDACTED]")
 	out = reURLUserInfo.ReplaceAllString(out, "${1}[REDACTED]@")
 	out = reOpenAIKey.ReplaceAllString(out, "[REDACTED_KEY]")
@@ -164,22 +208,29 @@ func RedactJSON(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err == nil {
-		var extra any
-		if dec.Decode(&extra) == io.EOF {
-			redacted := redactJSONValue(parsed)
-			var buf bytes.Buffer
-			enc := json.NewEncoder(&buf)
-			enc.SetEscapeHTML(false)
-			if encErr := enc.Encode(redacted); encErr == nil {
-				return strings.TrimRight(buf.String(), "\n")
-			}
+	if parsed, ok := decodeRedactionJSON(trimmed); ok {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(redactJSONValue(parsed)); err == nil {
+			return strings.TrimRight(buf.String(), "\n")
 		}
 	}
-	return RedactSecrets(raw)
+	return redactText(raw)
+}
+
+func decodeRedactionJSON(raw string) (any, bool) {
+	switch trimmed := strings.TrimSpace(raw); {
+	case trimmed == "" || !strings.ContainsRune(`[{"`, rune(trimmed[0])):
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	var parsed, extra any
+	if dec.Decode(&parsed) != nil || dec.Decode(&extra) != io.EOF {
+		return nil, false
+	}
+	return parsed, true
 }
 
 // RedactResponsesItems sanitizes persisted OpenAI Responses API continuation items

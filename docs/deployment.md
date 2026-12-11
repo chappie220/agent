@@ -60,6 +60,8 @@ sudo journalctl -u new-agent -f
 
 ## 5. WAL-Aware Backup & Restore
 
+Run restore and recovery with the same administrator account, script, and destination paths. The scripts share a versioned, checksummed journal. Root stores it under `/var/lib/new-agent-restore`. A non-root administrator uses `$HOME/.new-agent-restore`. An explicit `NEW_AGENT_RESTORE_CONTROL_DIR` must be an administrator-owned private directory under trusted parents. Stage and original files remain under `${DATA_DIR}/.restore-state`. A damaged or mismatched journal requires operator inspection while the maintenance lock remains in place.
+
 `new-agent` runs SQLite in `journal_mode=WAL`. **Never back up a live WAL database with plain `cp`**, because copying `agent.db` without a consistent transaction boundary or matching `-wal` frames can corrupt the backup.
 
 Use `deploy/scripts/backup-restore.sh` (supports `--dry-run`):
@@ -104,6 +106,7 @@ By default (`NEW_AGENT_TOOL_REVIEW_MODE=review`), every `exec_cmd` and `browser_
 Set these in `/etc/new-agent/new-agent.env` (`chmod 0600`):
 
 - `NEW_AGENT_MODEL=gpt-6-luna` (default task/orchestrator model; overridable via env or Web UI Settings)
+- Optional `NEW_AGENT_MODEL_PRICING` maps model names to `input_usd_per_million` and `output_usd_per_million`. The ledger labels costs calculated from configured prices as estimated. For example, `{"fixture-model":{"input_usd_per_million":1.5,"output_usd_per_million":6}}`. A turn with missing provider costs and insufficient pricing or token data is recorded as unknown.
 - `NEW_AGENT_TOOL_REVIEW_MODE=review` (default when unset)
 - `NEW_AGENT_REVIEW_API_KEY=sk-...` (optional fallback: `OPENAI_API_KEY`; never falls back to `NEW_AGENT_API_KEY` or SQLite provider settings)
 - `NEW_AGENT_REVIEW_MODEL=gpt-6-luna` (optional; defaults to `gpt-6-luna`, the exact and currently sole model supported by OpenAI Decisions API — any other value fails closed)

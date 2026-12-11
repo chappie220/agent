@@ -144,7 +144,9 @@ jobs:
         env:
           NEW_AGENT_RUN_BROWSER_TEST: "1"
           NEW_AGENT_CHROME_PATH: ${{ steps.chrome.outputs.chrome_path }}
-        run: go test -v -race -run TestBrowserRealHeadlessNavigateClickScreenshot ./internal/browser
+        run: |
+          go test -v -race -run TestBrowserRealHeadlessNavigateClickScreenshot ./internal/browser
+          go test -v -race -run TestChromiumMemoryMigrationHistory ./internal/api
 
       - name: Build Linux ARM64 and runner host binaries
         run: |
@@ -194,6 +196,7 @@ jobs:
             awk '{ h = substr($0, 1, 64); f = substr($0, 67); if (length(h) != 64 || h !~ /^[0-9a-fA-F]+$/ || substr($0, 65, 2) != "  " || f == "" || f ~ /[ \t\r\n]/) exit 2; if (substr(f, 1, 1) == "/" || f == ".." || substr(f, 1, 3) == "../" || index(f, "/../") > 0 || (length(f) >= 3 && substr(f, length(f) - 2) == "/..")) exit 3; print f }' SHA256SUMS | LC_ALL=C sort > "${TMP_VERIFY}/manifest.files"
             diff -u "${TMP_VERIFY}/actual.files" "${TMP_VERIFY}/manifest.files"
             sha256sum -c SHA256SUMS
+            test -f deploy/scripts/restore-common.sh
             sh deploy/scripts/install-alpine-arm64.sh --allow-non-arm64 --dry-run
             sh deploy/scripts/upgrade-alpine-arm64.sh --allow-non-arm64 --dry-run
           )

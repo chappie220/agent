@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,7 +9,32 @@ import (
 	"strings"
 )
 
+// ModelPrice is expressed in USD per million input or output tokens.
+type ModelPrice struct {
+	InputUSD  *float64 `json:"input_usd_per_million"`
+	OutputUSD *float64 `json:"output_usd_per_million"`
+}
+
+func loadModelPricing(raw string) (map[string]ModelPrice, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var prices map[string]ModelPrice
+	if err := json.Unmarshal([]byte(raw), &prices); err != nil || prices == nil {
+		return nil, fmt.Errorf("NEW_AGENT_MODEL_PRICING must be a JSON object keyed by model")
+	}
+	for name, price := range prices {
+		if strings.TrimSpace(name) == "" || price.InputUSD == nil || price.OutputUSD == nil ||
+			*price.InputUSD < 0 || *price.OutputUSD < 0 {
+			return nil, fmt.Errorf("NEW_AGENT_MODEL_PRICING requires nonnegative input_usd_per_million and output_usd_per_million for every model")
+		}
+	}
+	return prices, nil
+}
+
 type Config struct {
+	ModelPricing              map[string]ModelPrice
+	ModelPricingError         error
 	AppName                   string
 	ListenAddr                string
 	DataDir                   string
@@ -120,7 +146,10 @@ func Load() Config {
 		}
 	}
 
+	prices, priceErr := loadModelPricing(strings.TrimSpace(os.Getenv("NEW_AGENT_MODEL_PRICING")))
 	return Config{
+		ModelPricing:              prices,
+		ModelPricingError:         priceErr,
 		AppName:                   envOr("NEW_AGENT_NAME", "new-agent"),
 		ListenAddr:                envOr("NEW_AGENT_ADDR", "127.0.0.1:8080"),
 		DataDir:                   absData,

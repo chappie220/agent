@@ -453,6 +453,7 @@ func (s *Server) handlePreviewMigrateQuarantinedMemory(w http.ResponseWriter, r 
 		"target_session_id": targetSessionID,
 		"target_scope":      store.CanonicalSessionMemoryScope(targetSessionID),
 		"has_conflict":      len(conflicts) > 0,
+		"preview_version":   store.MemoryMigrationPreviewVersion(src, targetSessionID, conflicts),
 		"conflicts":         conflicts,
 	})
 }
@@ -463,6 +464,7 @@ func (s *Server) handleMigrateQuarantinedMemory(w http.ResponseWriter, r *http.R
 		Confirm            bool   `json:"confirm"`
 		ConflictResolution string `json:"conflict_resolution"`
 		MergedContent      string `json:"merged_content"`
+		PreviewVersion     string `json:"preview_version"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -477,6 +479,7 @@ func (s *Server) handleMigrateQuarantinedMemory(w http.ResponseWriter, r *http.R
 		TargetSessionID:    req.TargetSessionID,
 		ConflictResolution: req.ConflictResolution,
 		MergedContent:      req.MergedContent,
+		PreviewVersion:     req.PreviewVersion,
 	})
 	if err != nil {
 		var cerr *store.MemoryConflictError

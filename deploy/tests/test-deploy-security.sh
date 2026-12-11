@@ -25,6 +25,43 @@ fail() {
 	exit 1
 }
 
+journal_for() (
+	target=$1
+	if [ "$2" -eq 0 ]; then
+		base=/var/lib/new-agent-restore
+	else
+		base="$HOME/.new-agent-restore"
+	fi
+	digest="$(printf '%s' "$target" | sha256sum)"
+	printf '%s/%s.journal\n' "${NEW_AGENT_RESTORE_CONTROL_DIR:-$base}" "${digest%% *}"
+)
+
+seed_restore_journal() (
+	DATA_DIR=$1
+	RESTORE_SOURCE=generic
+	. "${REPO_ROOT}/deploy/scripts/restore-common.sh"
+	initialize_restore_control
+	inject_fault() { return 0; }
+	HAD_DB=1 HAD_WAL=$2 HAD_SHM=$3 HAD_ARTIFACTS=0 HAD_SKILLS=0
+	HAS_STAGE_ARTIFACTS=0 HAS_STAGE_SKILLS=0
+	PRE_DIR="$DATA_DIR.pre-restore"
+	MANIFEST_SHA256="$(restore_hash "$cs_snap/SHA256SUMS")"
+	ORIG_DB="$(restore_fingerprint "$STATE_DIR/orig/agent.db" || printf '%064d' 0)"
+	ORIG_WAL=- ORIG_SHM=- ORIG_ARTIFACTS=- ORIG_SKILLS=- ORIG_ENV=-
+	[ "$HAD_WAL" -eq 0 ] || ORIG_WAL="$(restore_fingerprint "$DB_PATH-wal")"
+	[ "$HAD_SHM" -eq 0 ] || ORIG_SHM="$(restore_fingerprint "$DB_PATH-shm")"
+	write_journal PREPARE
+	write_journal SWAPPING
+)
+
+write_restore_fixture() {
+	{
+		printf 'set -eu\nREPO_ROOT=$1\ncs_snap=$2\n'
+		sed -n '/^seed_restore_journal() (/,/^)/p' "$REPO_ROOT/deploy/tests/test-deploy-security.sh"
+		printf 'seed_restore_journal "$3" "$4" "$5"\n'
+	} | sh -s -- "$REPO_ROOT" "$cs_snap" "$1" "$2" "$3"
+}
+
 test_openrc_env_validation() {
 	# Load validate_env_file & check_maintenance_lock from deploy/openrc/new-agent.initd
 	# without running OpenRC; provide RC_SVCNAME (which OpenRC sets at runtime) and restore it.
@@ -388,7 +425,7 @@ PYEOF
 #!/bin/sh
 for arg in "$@"; do
 	case "$arg" in
-		*.restore-state/stage/agent.db*)
+		*.restore-state/stage/database/agent.db*)
 			printf '' > "$(printf '%s' "$arg" | sed "s/^\\.backup '//; s/'$//")" 2>/dev/null || true
 			echo "Error: database or disk is full (simulated ENOSPC)" >&2
 			exit 1
@@ -417,12 +454,71 @@ SHIM
 		fail "backup-restore.sh succeeded despite post-swap + rollback write failure"
 	fi
 	[ -f "${cs_data}/.maintenance.lock" ] || fail "failed rollback must retain .maintenance.lock"
-	[ -f "${cs_data}/.restore-state/journal" ] || fail "failed rollback must retain restore journal"
+	[ -f "$(journal_for "$cs_data" "$(id -u)")" ] || fail "failed rollback must retain restore journal"
 	[ -f "${cs_data}/.restore-state/orig/agent.db" ] || fail "failed rollback must retain orig/agent.db"
 	grep -q "Operator recovery steps:" "$rb_err" || fail "failed rollback did not print operator recovery instructions"
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
 	assert_cs_live_intact "idempotent recovery after rollback_write ENOSPC"
+
+	# A valid journal must survive any failed recovery attempt, including
+	# failures of the actual rename command and interruption during rollback.
+	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "expected interrupted swap for rollback integrity tests"
+	fi
+	cs_journal="$(journal_for "$cs_data" "$(id -u)")"
+	cp "$cs_journal" "${TMP_ROOT}/journal.good"
+	for corruption in truncated missing_had_db; do
+		case "$corruption" in
+			truncated) head -n 8 "${TMP_ROOT}/journal.good" > "$cs_journal" ;;
+			missing_had_db)
+				sed -e '$d' -e '/^HAD_DB=/d' "${TMP_ROOT}/journal.good" > "$cs_journal"
+				j_hash="$(sha256sum < "$cs_journal")"
+				printf 'SHA256=%s\n' "${j_hash%% *}" >> "$cs_journal"
+				;;
+		esac
+		if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1; then
+			fail "recover accepted $corruption journal"
+		fi
+		[ -f "$cs_journal" ] && [ -f "$cs_data/.maintenance.lock" ] && [ -f "$cs_data/.restore-state/orig/agent.db" ] ||
+			fail "recover deleted preserved state after $corruption journal"
+	done
+	cp "${TMP_ROOT}/journal.good" "$cs_journal"
+
+	rollback_mv_shim="${TMP_ROOT}/rollback-mv-shim"
+	mkdir "$rollback_mv_shim"
+	cat > "$rollback_mv_shim/mv" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in
+		*/.restore-state/orig/agent.db) echo "injected rollback mv error" >&2; exit 1 ;;
+	esac
+done
+exec "$REAL_MV" "$@"
+SHIM
+	chmod 0755 "$rollback_mv_shim/mv"
+	if REAL_MV="$(command -v mv)" PATH="$rollback_mv_shim:$PATH" sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >"${TMP_ROOT}/rollback-mv.log" 2>&1; then
+		fail "recover reported success after original rename failed"
+	fi
+	grep -q 'injected rollback mv error' "${TMP_ROOT}/rollback-mv.log" || fail "mv shim was not exercised"
+	[ -f "$cs_journal" ] && [ -f "$cs_data/.maintenance.lock" ] && [ -f "$cs_data/.restore-state/orig/agent.db" ] ||
+		fail "recover deleted preserved state despite rollback mv error"
+	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:rollback_after_move:agent.db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1; then
+		fail "recover survived a simulated power loss mid-rollback"
+	fi
+	[ -f "$cs_journal" ] && [ -f "$cs_data/.maintenance.lock" ] || fail "mid-rollback kill removed recovery state"
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover
+	assert_cs_live_intact "second interruption during rollback"
+
+	archive_extra="${TMP_ROOT}/archive-extra-db"
+	mkdir "$archive_extra"
+	cp "$cs_snap/agent.db" "$archive_extra/agent.db"
+	tar -czf "$archive_extra/artifacts.tar.gz" -C "$cs_data" artifacts agent.db
+	(cd "$archive_extra" && sha256sum agent.db artifacts.tar.gz > SHA256SUMS)
+	if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$archive_extra" >/dev/null 2>&1; then
+		fail "restore accepted an attachment archive with an extra top-level database"
+	fi
+	assert_cs_live_intact "attachment archive with an extra top-level database"
 
 	# 6c-1. Injected mid-swap disk/write failure after DB swap rolls back cleanly.
 	if NEW_AGENT_RESTORE_INJECT_FAIL=after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
@@ -482,25 +578,8 @@ PYEOF
 	cp -p "${cs_snap}/agent.db" "${wal_crash_dir}/.restore-state/stage/agent.db"
 	mv "$wal_crash_db" "${wal_crash_dir}/.restore-state/orig/agent.db"
 	printf 'pid=999999\n' > "${wal_crash_dir}/.maintenance.lock"
-	cat > "${wal_crash_dir}/.restore-state/journal" <<EOF
-PHASE=SWAPPING
-PID=999999
-HAD_DB=1
-HAD_WAL=1
-HAD_SHM=1
-HAD_ARTIFACTS=0
-HAD_SKILLS=0
-HAS_STAGE_ARTIFACTS=0
-HAS_STAGE_SKILLS=0
-DATA_DIR_MODE=750
-DB_MODE=640
-DB_OWNER=
-ART_MODE=750
-ART_OWNER=
-SKILLS_MODE=750
-SKILLS_OWNER=
-PRE_DIR=/tmp/nonexistent-pre
-EOF
+	chmod 0700 "${wal_crash_dir}/.restore-state"
+	write_restore_fixture "$wal_crash_dir" 1 1
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$wal_crash_dir" recover >/dev/null 2>&1
 	[ "$(sqlite3 "$wal_crash_db" "SELECT COUNT(*) FROM items WHERE val='inter-rename-wal-only-row';")" = "1" ] || fail "inter-rename WAL recovery discarded unmoved live agent.db-wal"
 	[ ! -e "${wal_crash_dir}/.maintenance.lock" ] || fail "inter-rename WAL recovery left .maintenance.lock behind"
@@ -510,7 +589,7 @@ EOF
 		fail "restore succeeded despite injected SIGKILL after_swap_db"
 	fi
 	[ -f "${cs_data}/.maintenance.lock" ] || fail "SIGKILL after_swap_db should leave .maintenance.lock in place"
-	[ -f "${cs_data}/.restore-state/journal" ] || fail "SIGKILL after_swap_db should leave persistent restore journal"
+	[ -f "$(journal_for "$cs_data" "$(id -u)")" ] || fail "SIGKILL after_swap_db should leave persistent restore journal"
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
 	assert_cs_live_intact "recover after kill:after_swap_db"
 	# Idempotent rerun of recover MUST succeed with zero side effects.
@@ -520,7 +599,7 @@ EOF
 	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_artifacts sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
 		fail "restore succeeded despite injected SIGKILL after_swap_artifacts"
 	fi
-	[ -f "${cs_data}/.restore-state/journal" ] || fail "SIGKILL after_swap_artifacts should leave persistent restore journal"
+	[ -f "$(journal_for "$cs_data" "$(id -u)")" ] || fail "SIGKILL after_swap_artifacts should leave persistent restore journal"
 	# Re-running restore directly after SIGKILL MUST auto-recover first and then complete cleanly!
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1
 	[ "$(sqlite3 "$cs_db" "SELECT COUNT(*) FROM items WHERE val='snap-row-1';")" = "1" ] || fail "restore after SIGKILL did not restore snapshot DB"
@@ -534,32 +613,15 @@ EOF
 	amb_dir="${TMP_ROOT}/ambiguous-data"
 	mkdir -p "${amb_dir}/.restore-state/orig"
 	printf 'pid=999999\n' > "${amb_dir}/.maintenance.lock"
-	cat > "${amb_dir}/.restore-state/journal" <<'EOF'
-PHASE=SWAPPING
-PID=999999
-HAD_DB=1
-HAD_WAL=0
-HAD_SHM=0
-HAD_ARTIFACTS=0
-HAD_SKILLS=0
-HAS_STAGE_ARTIFACTS=0
-HAS_STAGE_SKILLS=0
-DATA_DIR_MODE=750
-DB_MODE=640
-DB_OWNER=
-ART_MODE=750
-ART_OWNER=
-SKILLS_MODE=750
-SKILLS_OWNER=
-PRE_DIR=/tmp/nonexistent-pre
-EOF
+	chmod 0700 "${amb_dir}/.restore-state"
+	write_restore_fixture "$amb_dir" 0 0
 	amb_err="${TMP_ROOT}/ambiguous.err"
 	if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$amb_dir" recover 2>"$amb_err"; then
 		fail "backup-restore.sh recover succeeded on ambiguous missing DB state"
 	fi
 	[ ! -e "${amb_dir}/agent.db" ] || fail "recover created an empty agent.db on ambiguous state"
 	[ -f "${amb_dir}/.maintenance.lock" ] || fail "recover removed .maintenance.lock despite failed rollback"
-	[ -f "${amb_dir}/.restore-state/journal" ] || fail "recover deleted journal despite failed rollback"
+	[ -f "$(journal_for "$amb_dir" "$(id -u)")" ] || fail "recover deleted journal despite failed rollback"
 	grep -q "Operator recovery steps:" "$amb_err" || fail "ambiguous recovery failure did not print explicit operator instructions"
 
 	# 6d. Crash-safety & fault-injection suite for restore-alpine-arm64.sh (DB + artifacts + skills + --restore-env + separate safety root).
@@ -567,7 +629,7 @@ EOF
 		if [ "$(id -u)" -eq 0 ]; then
 			env "$@" sh "${REPO_ROOT}/deploy/scripts/restore-alpine-arm64.sh" $ALPINE_ARGS
 		else
-			sudo -n env "$@" sh "${REPO_ROOT}/deploy/scripts/restore-alpine-arm64.sh" $ALPINE_ARGS
+			sudo -n env ${NEW_AGENT_RESTORE_CONTROL_DIR:+NEW_AGENT_RESTORE_CONTROL_DIR="$NEW_AGENT_RESTORE_CONTROL_DIR"} "$@" sh "${REPO_ROOT}/deploy/scripts/restore-alpine-arm64.sh" $ALPINE_ARGS
 		fi
 	}
 	alp_data="${TMP_ROOT}/alp-cs-data"
@@ -629,7 +691,7 @@ EOF
 	cp -p "${alp_snap}/agent.db" "${alp_dir_snap}/agent.db"
 	printf 'partial-copy-must-not-reach-live\n' > "${alp_dir_snap}/artifacts/partial-copy.txt"
 	printf 'snap-dir-skill\n' > "${alp_dir_snap}/skills/sk.md"
-	(cd "$alp_dir_snap" && sha256sum agent.db > SHA256SUMS)
+	(cd "$alp_dir_snap" && sha256sum agent.db artifacts/partial-copy.txt skills/sk.md > SHA256SUMS)
 	cp_real="$(command -v cp)"
 	cp_enospc_shim="${TMP_ROOT}/cp-enospc-shim"
 	mkdir -p "$cp_enospc_shim"
@@ -686,11 +748,23 @@ SHIM
 	fi
 	[ -f "${alp_data}/.maintenance.lock" ] || fail "Alpine failed rollback must retain .maintenance.lock"
 	if [ "$(id -u)" -eq 0 ]; then
-		[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine failed rollback must retain journal"
+		[ -f "$(journal_for "$alp_data" 0)" ] || fail "Alpine failed rollback must retain journal"
 	else
-		sudo -n test -f "${alp_data}/.restore-state/journal" || fail "Alpine failed rollback must retain journal"
+		sudo -n test -f "$(journal_for "$alp_data" 0)" || fail "Alpine failed rollback must retain journal"
 	fi
 	grep -q "Operator recovery steps:" "$alp_rb_err" || fail "Alpine failed rollback did not print operator instructions"
+	if [ "$(id -u)" -eq 0 ]; then
+		if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$alp_data" recover >"${TMP_ROOT}/mismatch.log" 2>&1; then
+			fail "generic restore accepted an Alpine journal"
+		fi
+	else
+		if sudo -n sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$alp_data" recover >"${TMP_ROOT}/mismatch.log" 2>&1; then
+			fail "generic restore accepted an Alpine journal"
+		fi
+	fi
+	grep -q 'restore source does not match' "${TMP_ROOT}/mismatch.log" || fail "restore did not identify the journal mismatch"
+	[ -f "$alp_data/.maintenance.lock" ] || fail "mismatched restore source removed lock"
+
 	ALPINE_ARGS="--allow-non-arm64 --recover"
 	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
 	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
@@ -710,9 +784,9 @@ SHIM
 		fi
 		[ -f "${alp_data}/.maintenance.lock" ] || fail "Alpine SIGKILL at ${boundary} should keep .maintenance.lock"
 		if [ "$(id -u)" -eq 0 ]; then
-			[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine SIGKILL at ${boundary} should keep restore journal"
+			[ -f "$(journal_for "$alp_data" 0)" ] || fail "Alpine SIGKILL at ${boundary} should keep restore journal"
 		else
-			sudo -n test -f "${alp_data}/.restore-state/journal" || fail "Alpine SIGKILL at ${boundary} should keep restore journal"
+			sudo -n test -f "$(journal_for "$alp_data" 0)" || fail "Alpine SIGKILL at ${boundary} should keep restore journal"
 		fi
 		ALPINE_ARGS="--allow-non-arm64 --recover"
 		run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1

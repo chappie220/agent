@@ -9,6 +9,7 @@ import (
 
 	"github.com/local/new-agent/internal/domain"
 	"github.com/local/new-agent/internal/provider"
+	"github.com/local/new-agent/internal/review"
 	"github.com/local/new-agent/internal/store"
 )
 
@@ -127,14 +128,14 @@ func (b *Builder) Build(ctx context.Context, task domain.Task) ([]provider.ChatM
 	out := []provider.ChatMessage{
 		{
 			Role:    "system",
-			Content: sysContent,
+			Content: review.RedactSecrets(sysContent),
 		},
 	}
 
 	if len(rawMsgs) == 0 {
 		out = append(out, provider.ChatMessage{
 			Role:    "user",
-			Content: task.Goal,
+			Content: review.RedactSecrets(task.Goal),
 		})
 		return out, nil
 	}
@@ -150,7 +151,7 @@ func (b *Builder) Build(ctx context.Context, task domain.Task) ([]provider.ChatM
 	if !hasCurrentTaskMsg && strings.TrimSpace(task.Goal) != "" {
 		converted = append(converted, provider.ChatMessage{
 			Role:    "user",
-			Content: task.Goal,
+			Content: review.RedactSecrets(task.Goal),
 		})
 	}
 	bounded := trimPreservingToolPairs(converted, b.maxHistoryChars)
@@ -422,24 +423,56 @@ func convertMessages(msgs []domain.Message) []provider.ChatMessage {
 	for _, m := range msgs {
 		cm := provider.ChatMessage{
 			Role:       m.Role,
-			Content:    m.Content,
+			Content:    review.RedactSecrets(m.Content),
 			ToolCallID: m.ToolCallID,
 			Name:       m.ToolName,
 		}
 		if m.ToolCallsJSON != "" {
 			var calls []provider.ToolCall
 			if err := json.Unmarshal([]byte(m.ToolCallsJSON), &calls); err == nil {
+				for i := range calls {
+					calls[i].Arguments = review.RedactJSON(calls[i].Arguments)
+				}
 				cm.ToolCalls = calls
 			}
 		}
 		out = append(out, cm)
 	}
-	return out
+	return completeInterruptedToolTurns(out)
 }
 
 // trimPreservingToolPairs keeps the first message (original goal) and as many
 // recent message groups as fit within maxChars without ever splitting an
 // assistant tool_calls message from its following tool result messages.
+// A pause can end a model turn between tool calls. Keep observed results and
+// explicitly close any unfinished tool calls before the next user/model turn.
+func completeInterruptedToolTurns(messages []provider.ChatMessage) []provider.ChatMessage {
+	out := make([]provider.ChatMessage, 0, len(messages))
+	for i := 0; i < len(messages); {
+		message := messages[i]
+		out = append(out, message)
+		i++
+		if len(message.ToolCalls) == 0 {
+			continue
+		}
+		seen := make(map[string]bool, len(message.ToolCalls))
+		for i < len(messages) && messages[i].Role == "tool" {
+			seen[messages[i].ToolCallID] = true
+			out = append(out, messages[i])
+			i++
+		}
+		for _, call := range message.ToolCalls {
+			if call.ID != "" && !seen[call.ID] {
+				out = append(out, provider.ChatMessage{
+					Role: "tool", ToolCallID: call.ID, Name: call.Name,
+					Content: "Tool call interrupted before a result was recorded.",
+				})
+			}
+		}
+	}
+	return out
+}
+
 func trimPreservingToolPairs(msgs []provider.ChatMessage, maxChars int) []provider.ChatMessage {
 	// Defensively strip any leading orphan tool messages whose assistant tool_calls is absent.
 	for len(msgs) > 0 && msgs[0].Role == "tool" {

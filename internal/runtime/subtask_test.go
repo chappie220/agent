@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/local/new-agent/internal/config"
 	"github.com/local/new-agent/internal/domain"
+	"github.com/local/new-agent/internal/provider"
 	"github.com/local/new-agent/internal/store"
 	"github.com/local/new-agent/internal/tools"
 )
@@ -517,6 +519,147 @@ func TestPauseAndCancelSurviveRestartWithoutRequeue(t *testing.T) {
 		got, err := st.GetTask(ctx, tc.id)
 		if err != nil || got.Status != tc.want {
 			t.Fatalf("task %s: expected %s after restart, got %s (err=%v)", tc.id, tc.want, got.Status, err)
+		}
+	}
+}
+
+func TestParentPauseFencesBlockedChildModelResponse(t *testing.T) {
+	childRequested := make(chan struct{})
+	returnResponse := make(chan struct{})
+	responseSent := make(chan struct{})
+	var calls atomic.Int32
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(returnResponse) }) }
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			writeToolCallJSON(w, "spawn", "spawn_subtask", `{"goal":"Write paused.txt"}`)
+		case 2:
+			close(childRequested)
+			<-returnResponse
+			writeToolCallJSON(w, "late_write", "file_write", `{"path":"paused.txt","content":"late side effect"}`)
+			close(responseSent)
+		default:
+			writeFinalJSON(w, "unexpected request after pause")
+		}
+	}))
+	t.Cleanup(server.Close)
+	defer release()
+	rt, st, workspace := setupSingleSlotRuntime(t, server.URL, 1)
+	// Keep the transport alive after pause so the runtime actually receives
+	// the late model response as a provider that ignores cancellation would.
+	rt.SetProviderFactory(func(pc domain.ProviderConfig) provider.Provider {
+		return uncancellableProvider{provider.NewOpenAICompatible(pc.BaseURL, pc.APIKey)}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	parent, _, err := rt.SubmitGoal(ctx, SubmitGoalInput{
+		SessionID: "default", Goal: "Delegate and integrate the result",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-childRequested:
+	case <-ctx.Done():
+		t.Fatal("child did not reach the model")
+	}
+	before, err := st.GetTask(ctx, parent.ID)
+	if err != nil || before.Status != domain.TaskWaiting || before.Wakeup == nil {
+		t.Fatalf("parent before pause = %+v, err = %v", before, err)
+	}
+	paused, err := rt.ControlTask(ctx, parent.ID, "pause", "")
+	if err != nil || paused.Status != domain.TaskPaused || paused.Wakeup == nil || *paused.Wakeup != *before.Wakeup {
+		t.Fatalf("parent after pause = %+v, err = %v", paused, err)
+	}
+	child, err := st.GetTask(ctx, before.Wakeup.RefID)
+	if err != nil || child.Status != domain.TaskPaused {
+		t.Fatalf("child after pause = %+v, err = %v", child, err)
+	}
+	release()
+	select {
+	case <-responseSent:
+	case <-ctx.Done():
+		t.Fatal("model did not send its delayed response")
+	}
+	// Acquire the child's worker lane so the late response has been processed.
+	lane := rt.sessionLock("subtask:" + child.ID)
+	lane.Lock()
+	lane.Unlock()
+	if _, err := os.Stat(filepath.Join(workspace, "paused.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("late response executed file_write, stat error = %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("model received %d calls, want 2", got)
+	}
+}
+
+type uncancellableProvider struct{ provider.Provider }
+
+func (p uncancellableProvider) Complete(ctx context.Context, req provider.CompletionRequest, onDelta func(string)) (provider.CompletionResponse, error) {
+	return p.Provider.Complete(context.WithoutCancel(ctx), req, onDelta)
+}
+
+func TestThreeChildrenShareOneModelTurnBudget(t *testing.T) {
+	var childCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		system, messages := decodeMockRequest(req)
+		if strings.Contains(system, "Parent Task ID:") {
+			childCalls.Add(1)
+			if strings.Contains(messages, "VERIFIED") {
+				writeFinalJSON(w, "Child result")
+			} else {
+				writeToolCallJSON(w, "verify_batch", "verify_file", `{"path":"shared-result.txt"}`)
+			}
+			return
+		}
+		if strings.Contains(messages, "[Subtask results]") {
+			writeFinalJSON(w, "Integrated all three results")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var calls []map[string]any
+		for _, goal := range []string{"child A", "child B", "child C"} {
+			calls = append(calls, map[string]any{
+				"id": goal, "type": "function", "function": map[string]string{
+					"name": "spawn_subtask", "arguments": `{"goal":"` + goal + `"}`,
+				},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{"tool_calls": calls}, "finish_reason": "tool_calls",
+			}},
+			"usage": map[string]any{"prompt_tokens": 15, "completion_tokens": 8, "cost": 0.01},
+		})
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	rt, st, workspace := setupSingleSlotRuntime(t, server.URL, 2)
+	if err := os.WriteFile(filepath.Join(workspace, "shared-result.txt"), []byte("fixture output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	parent, _, err := rt.SubmitGoal(ctx, SubmitGoalInput{SessionID: "batch", Mode: domain.TaskModeConversation, Goal: "Run three children and summarize"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := waitForTaskTerminal(t, st, parent.ID, 8*time.Second)
+	if final.Status != domain.TaskCompleted {
+		t.Fatalf("parent status=%s err=%s", final.Status, final.ErrorReason)
+	}
+	children, err := st.ListChildTasks(ctx, parent.ID)
+	if err != nil || len(children) != 3 || childCalls.Load() != 6 {
+		t.Fatalf("children=%+v requests=%d err=%v", children, childCalls.Load(), err)
+	}
+	for _, child := range children {
+		if child.Status != domain.TaskCompleted || child.Budget.MaxSteps <= 0 || child.Budget.MaxSteps >= 8 {
+			t.Fatalf("child did not use its dynamically allocated share: %+v", child)
 		}
 	}
 }

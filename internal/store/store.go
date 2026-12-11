@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/local/new-agent/internal/domain"
+	"github.com/local/new-agent/internal/review"
 	_ "modernc.org/sqlite"
 )
 
@@ -31,6 +32,7 @@ type ControlResult struct {
 	Task              domain.Task
 	WokenParentID     string
 	CancelledChildIDs []string
+	ResumedChildIDs   []string
 }
 
 type Store struct {
@@ -156,8 +158,9 @@ func parseTime(v string) time.Time {
 func (s *Store) emitEventTx(tx *sql.Tx, sessionID, taskID, runID, evType string, payload any) (domain.Event, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		raw = []byte("{}")
+		return domain.Event{}, err
 	}
+	raw = []byte(review.RedactJSON(string(raw)))
 	now := time.Now().UTC()
 	res, err := tx.Exec(
 		`INSERT INTO events(session_id, task_id, run_id, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
@@ -464,8 +467,8 @@ func (s *Store) AppendMessage(ctx context.Context, sessionID, taskID, role, cont
 		SessionID:     sessionID,
 		TaskID:        taskID,
 		Role:          role,
-		Content:       content,
-		ToolCallsJSON: toolCallsJSON,
+		Content:       review.RedactSecrets(content),
+		ToolCallsJSON: review.RedactSecrets(toolCallsJSON),
 		ToolCallID:    toolCallID,
 		ToolName:      toolName,
 		CreatedAt:     now,
@@ -951,6 +954,19 @@ func (s *Store) UpdateTaskFromRunDetailed(
 		}
 	}
 
+	if status == domain.TaskCompleted {
+		children, err := directChildrenTx(ctx, tx, task.ID)
+		if err != nil {
+			_ = tx.Rollback()
+			return RunUpdateResult{}, err
+		}
+		if dependency := subtaskDependency(children, nil); dependency != nil {
+			status = domain.TaskWaiting
+			nextStep = "Waiting for subtasks to finish before completing"
+			wakeup = dependency
+		}
+	}
+
 	now := time.Now().UTC()
 	newRev := task.Revision + 1
 	usageRaw, _ := json.Marshal(usage)
@@ -1241,7 +1257,6 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 		}
 		task.Status = domain.TaskPaused
 		task.ActiveRunID = ""
-		task.Wakeup = nil
 		task.NextStep = "Paused by user"
 	case "resume":
 		if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled {
@@ -1259,13 +1274,21 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 				return ControlResult{Task: task}, fmt.Errorf("%w: cannot resume subtask: %s", ErrInvalidTransition, ancReason)
 			}
 		}
-		task.Status = domain.TaskQueued
+		children, err := directChildrenTx(ctx, tx, task.ID)
+		if err != nil {
+			_ = tx.Rollback()
+			return ControlResult{}, err
+		}
+		if err := resumeTaskTx(ctx, tx, &task, children); err != nil {
+			_ = tx.Rollback()
+			return ControlResult{}, err
+		}
 		task.ActiveRunID = ""
-		task.ErrorReason = ""
-		task.Wakeup = nil
 		if instruction != "" {
 			task.Constraints = strings.TrimSpace(task.Constraints + "\nUser update: " + instruction)
-			task.NextStep = "Incorporate user instruction: " + instruction
+			if task.Status == domain.TaskQueued {
+				task.NextStep = "Incorporate user instruction: " + instruction
+			}
 		}
 	case "cancel":
 		if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled {
@@ -1316,11 +1339,7 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 
 	task.Revision = newRev
 	task.UpdatedAt = now
-	_, err = tx.ExecContext(ctx, `
-		UPDATE tasks SET status = ?, revision = ?, active_run_id = ?, constraints = ?, next_step = ?, error_reason = ?, wakeup_json = '', updated_at = ?
-		WHERE id = ?`,
-		string(task.Status), task.Revision, task.ActiveRunID, task.Constraints, task.NextStep, task.ErrorReason, nowStr(now), task.ID,
-	)
+	err = persistControlTaskTx(ctx, tx, task)
 	if err != nil {
 		_ = tx.Rollback()
 		return ControlResult{}, err
@@ -1346,6 +1365,27 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 	pendingEvents = append(pendingEvents, ev)
 
 	res := ControlResult{Task: task}
+	if action == "pause" || action == "resume" {
+		if err := s.controlDescendantsTx(ctx, tx, task, action, now, &res, &pendingEvents); err != nil {
+			_ = tx.Rollback()
+			return ControlResult{}, err
+		}
+	}
+	if action == "resume" && task.Status == domain.TaskWaiting && task.Wakeup.Kind == "subtask" {
+		woke, wakeEvents, err := s.tryWakeParentTaskTx(ctx, tx, task, "", "", now)
+		if err != nil {
+			_ = tx.Rollback()
+			return ControlResult{}, err
+		}
+		pendingEvents = append(pendingEvents, wakeEvents...)
+		if woke {
+			res.Task, err = scanTask(tx.QueryRowContext(ctx, "SELECT "+taskCols+" FROM tasks WHERE id = ?", task.ID))
+			if err != nil {
+				_ = tx.Rollback()
+				return ControlResult{}, err
+			}
+		}
+	}
 	if task.Status == domain.TaskCancelled {
 		if task.ParentTaskID != "" {
 			if serr := settleChildReservationTx(ctx, tx, task.ID, now); serr != nil {
@@ -1545,6 +1585,7 @@ func (s *Store) RecordInvocationIntent(ctx context.Context, inv domain.ToolInvoc
 		inv.ActionID = "act_" + uuid.NewString()[:12]
 	}
 	inv.Status = domain.InvocationIntent
+	inv.ArgsJSON = review.RedactJSON(inv.ArgsJSON)
 	inv.CreatedAt = now
 	inv.UpdatedAt = now
 	artJSON, _ := json.Marshal(inv.ArtifactIDs)
@@ -1563,16 +1604,54 @@ func (s *Store) RecordInvocationIntent(ctx context.Context, inv domain.ToolInvoc
 }
 
 func (s *Store) CompleteInvocation(ctx context.Context, invID string, status domain.InvocationStatus, resultJSON, errMsg string, artifactIDs []string) error {
+	return s.CompleteInvocationWithObservation(ctx, invID, status, resultJSON, errMsg, artifactIDs, nil)
+}
+
+type ToolObservation struct {
+	SessionID, TaskID, CallID, ToolName, Content string
+}
+
+// CompleteInvocationWithObservation commits the side-effect receipt and its
+// model-visible tool observation together, even if pause cancelled the run.
+func (s *Store) CompleteInvocationWithObservation(ctx context.Context, invID string, status domain.InvocationStatus, resultJSON, errMsg string, artifactIDs []string, observation *ToolObservation) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	now := time.Now().UTC()
 	artJSON, _ := json.Marshal(artifactIDs)
-	_, err := s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE tool_invocations SET status = ?, result_json = ?, error = ?, artifact_ids_json = ?, updated_at = ?
 		WHERE id = ?`,
-		string(status), resultJSON, errMsg, string(artJSON), nowStr(now), invID,
-	)
-	return err
+		status, review.RedactJSON(resultJSON), review.RedactSecrets(errMsg), string(artJSON), nowStr(now), invID)
+	if err != nil {
+		return err
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrNotFound
+	}
+	var event domain.Event
+	if observation != nil {
+		event, err = s.insertMessageTx(ctx, tx, observation.SessionID, observation.TaskID, "tool",
+			observation.Content, "", observation.CallID, observation.ToolName, now)
+		if err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if observation != nil {
+		s.broadcast(event)
+	}
+	return nil
 }
 
 func (s *Store) ListInvocations(ctx context.Context, taskID string) ([]domain.ToolInvocation, error) {
@@ -1988,8 +2067,8 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 				}
 				// Ancestor is paused/reconcile_pending/non-delegating: park child as paused (never auto-enqueue).
 				_, err = tx.ExecContext(ctx, `
-					UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = 'Blocked on recovery until ancestor is active', updated_at = ?
-					WHERE id = ?`, string(domain.TaskPaused), nowStr(now), t.ID)
+					UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = ?, updated_at = ?
+					WHERE id = ?`, string(domain.TaskPaused), pausedByAncestor, nowStr(now), t.ID)
 				if err != nil {
 					_ = tx.Rollback()
 					return nil, nil, err
@@ -2008,14 +2087,26 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 				_ = settleChildReservationTx(ctx, tx, t.ID, now)
 			}
 		} else {
-			resumedIDs = append(resumedIDs, t.ID)
+			children, err := directChildrenTx(ctx, tx, t.ID)
+			if err != nil {
+				_ = tx.Rollback()
+				return nil, nil, err
+			}
+			if dependency := subtaskDependency(children, nil); dependency != nil {
+				newStatus = domain.TaskWaiting
+				nextStep = "Waiting for subtasks to finish"
+				t.Wakeup = dependency
+			} else {
+				resumedIDs = append(resumedIDs, t.ID)
+			}
 		}
 
-		_, err = tx.ExecContext(ctx, `
-			UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = ?, updated_at = ?
-			WHERE id = ?`,
-			string(newStatus), nextStep, nowStr(now), t.ID,
-		)
+		t.Status = newStatus
+		t.ActiveRunID = ""
+		t.Revision++
+		t.NextStep = nextStep
+		t.UpdatedAt = now
+		err = persistControlTaskTx(ctx, tx, t)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, nil, err
@@ -2138,8 +2229,8 @@ func (s *Store) insertMessageTx(ctx context.Context, tx *sql.Tx, sessionID, task
 		SessionID:     sessionID,
 		TaskID:        taskID,
 		Role:          role,
-		Content:       content,
-		ToolCallsJSON: toolCallsJSON,
+		Content:       review.RedactSecrets(content),
+		ToolCallsJSON: review.RedactSecrets(toolCallsJSON),
 		ToolCallID:    toolCallID,
 		ToolName:      toolName,
 		CreatedAt:     now,

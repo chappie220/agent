@@ -41,15 +41,20 @@ type ToolContext struct {
 	TaskConstraints string
 	Store           *store.Store
 	WorkDir         string
+	CheckActive     func(context.Context) error
+	ToolCallID      string
 }
 
 type ToolResult struct {
-	Output      string   `json:"output"`
-	ArtifactIDs []string `json:"artifact_ids,omitempty"`
-	Verified    bool     `json:"verified,omitempty"`
-	Heavy       bool     `json:"heavy,omitempty"`
-	SubtaskID   string   `json:"subtask_id,omitempty"`
+	Output           string   `json:"output"`
+	ArtifactIDs      []string `json:"artifact_ids,omitempty"`
+	Verified         bool     `json:"verified,omitempty"`
+	Heavy            bool     `json:"heavy,omitempty"`
+	SubtaskID        string   `json:"subtask_id,omitempty"`
+	ObservationSaved bool     `json:"-"`
 }
+
+var ErrSideEffectUnconfirmed = errors.New("tool side effect requires reconciliation")
 
 type Tool interface {
 	Definition() provider.ToolDef
@@ -275,6 +280,15 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 		}
 	}
 
+	if tc.CheckActive != nil {
+		if err := tc.CheckActive(ctx); err != nil {
+			if saveErr := r.store.CompleteInvocation(context.Background(), inv.ID, domain.InvocationCancelled, "", err.Error(), nil); saveErr != nil {
+				return inv, ToolResult{}, errors.Join(err, saveErr)
+			}
+			return inv, ToolResult{}, err
+		}
+	}
+
 	execCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
@@ -290,12 +304,17 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 	}
 	if execErr != nil {
 		status := domain.InvocationFailed
-		if errors.Is(execErr, context.Canceled) {
+		if errors.Is(execErr, ErrSideEffectUnconfirmed) || (tc.CheckActive != nil && (ctx.Err() != nil || errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded))) {
+			status = domain.InvocationReconcilePending
+		} else if errors.Is(execErr, context.Canceled) {
 			status = domain.InvocationCancelled
 		}
 		safeErrText := review.RedactSecrets(execErr.Error())
 		errStr := truncateBytesWithMarker(safeErrText, maxToolErrorBytes, "...[truncated]")
-		_ = r.store.CompleteInvocation(context.Background(), inv.ID, status, string(rawRes), errStr, res.ArtifactIDs)
+		if saveErr := r.store.CompleteInvocation(context.Background(), inv.ID, status, string(rawRes), errStr, res.ArtifactIDs); saveErr != nil {
+			inv.Status = domain.InvocationReconcilePending
+			return inv, res, fmt.Errorf("persist failed tool invocation: %w", saveErr)
+		}
 		inv.Status = status
 		inv.Error = errStr
 		inv.ResultJSON = string(rawRes)
@@ -311,12 +330,19 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 		return inv, res, errors.New(errStr)
 	}
 
-	if err := r.store.CompleteInvocation(context.Background(), inv.ID, domain.InvocationSucceeded, string(rawRes), "", res.ArtifactIDs); err != nil {
+	var observation *store.ToolObservation
+	if tc.ToolCallID != "" {
+		observation = &store.ToolObservation{SessionID: tc.SessionID, TaskID: tc.TaskID,
+			CallID: tc.ToolCallID, ToolName: toolName, Content: res.Output}
+	}
+	if err := r.store.CompleteInvocationWithObservation(context.Background(), inv.ID, domain.InvocationSucceeded, string(rawRes), "", res.ArtifactIDs, observation); err != nil {
+		inv.Status = domain.InvocationReconcilePending
 		return inv, res, err
 	}
 	inv.Status = domain.InvocationSucceeded
 	inv.ResultJSON = string(rawRes)
 	inv.ArtifactIDs = res.ArtifactIDs
+	res.ObservationSaved = observation != nil
 	return inv, res, nil
 }
 
@@ -785,9 +811,10 @@ func (t *fileWriteTool) Execute(ctx context.Context, tc ToolContext, argsJSON st
 	var artIDs []string
 	if tc.Store != nil {
 		art, err := tc.Store.RegisterExistingArtifact(ctx, tc.TaskID, tc.RunID, "", filepath.Base(p), "file", p, digest, int64(len(data)), "text/plain; charset=utf-8", false)
-		if err == nil {
-			artIDs = append(artIDs, art.ID)
+		if err != nil {
+			return ToolResult{}, fmt.Errorf("%w: file was written but artifact registration failed: %v", ErrSideEffectUnconfirmed, err)
 		}
+		artIDs = append(artIDs, art.ID)
 	}
 	return ToolResult{
 		Output:      fmt.Sprintf("wrote %d bytes to %s (sha256=%s)", len(data), args.Path, digest[:12]),

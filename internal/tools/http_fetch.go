@@ -62,6 +62,20 @@ type httpFetchTool struct {
 	maxBytes      int64
 }
 
+// SetHTTPFetchTransportForTest supplies controlled DNS and network I/O while
+// keeping the HTTP tool's address validation and redirect checks active.
+func (r *Runner) SetHTTPFetchTransportForTest(
+	resolve func(context.Context, string) ([]netip.Addr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if tool, ok := r.tools["http_fetch"].(*httpFetchTool); ok {
+		tool.resolver = resolve
+		tool.dialer = dial
+	}
+}
+
 func newHTTPFetchTool() *httpFetchTool {
 	return &httpFetchTool{
 		timeout:  httpFetchTotalTimeout,

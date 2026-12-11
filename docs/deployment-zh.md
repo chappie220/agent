@@ -122,9 +122,9 @@ doas sh deploy/scripts/restore-alpine-arm64.sh \
   --backup-dir /var/backups/new-agent/upgrade-YYYYMMDDTHHMMSSZ
 ```
 
-恢复采用持久化阶段日志（`${DATA_DIR}/.restore-state/journal`：`PREPARE -> SWAPPING -> VERIFYING -> COMMITTED`）与同文件系统原子替换设计：
-1. **准备阶段（`PREPARE`）**：获取独占 `${DATA_DIR}/.maintenance.lock`（OpenRC `start_pre()` 检测到该锁将拒绝重启服务）、校验活跃进程、将现有 DB/artifacts/skills/env 快照并把所有待恢复文件在 `${DATA_DIR}/.restore-state/stage/`（同文件系统）全部解压、校验并检查 `PRAGMA integrity_check`；进入替换前再次校验活跃进程并重检 live 库是否相对快照发生并发写入漂移——若检测到并发写入或归档损坏，立即拒绝替换且**不触碰**正式 DB/WAL/SHM/附件/技能/配置。
-2. **原子替换与校验阶段（`SWAPPING` / `VERIFYING`）**：捕获 `SIGINT`/`SIGTERM` 并立即中止后续替换步骤；通过同文件系统 `mv` 将原 DB、`-wal`/`-shm` 伴随文件、`artifacts/`、`skills/`（及可选 `new-agent.env`）保存至 `.restore-state/orig/`，再原子迁入已校验的候选文件并保持原有权限/属主；随后执行 `PRAGMA integrity_check` 并写入 `COMMITTED` 后清理锁与临时目录。
+恢复使用同文件系统原子替换和带版本及校验和的阶段日志。root 的控制目录为 `/var/lib/new-agent-restore`，非 root 管理员使用 `$HOME/.new-agent-restore`。恢复时应使用同一管理员账户、脚本和目标路径。阶段依次为 `PREPARE → SWAPPING → VERIFYING → COMMITTED → CLEANUP`。
+1. **准备阶段（`PREPARE`）**：获取独占 `${DATA_DIR}/.maintenance.lock`（OpenRC `start_pre()` 检测到该锁将拒绝重启服务）、校验活跃进程、将现有 DB/artifacts/skills/env 快照并将数据库、附件、技能、环境配置在各自的暂存目录校验，归档在其专用目录内解压并检查 `PRAGMA integrity_check`；进入替换前再次校验活跃进程并重检 live 库是否相对快照发生并发写入漂移——若检测到并发写入或归档损坏，立即拒绝替换且**不触碰**正式 DB/WAL/SHM/附件/技能/配置。
+2. **原子替换与校验阶段（`SWAPPING` / `VERIFYING`）**：捕获 `SIGINT`/`SIGTERM` 并立即中止后续替换步骤；通过同文件系统 `mv` 将原 DB、`-wal`/`-shm` 伴随文件、`artifacts/`、`skills/`保存至 `.restore-state/orig/`，可选的 `new-agent.env` 也保留原始副本，再原子迁入已校验的候选文件并保持原有权限/属主；随后执行 `PRAGMA integrity_check` 并写入 `COMMITTED` 后清理锁与临时目录。
 3. **崩溃与异常中止恢复（`SIGKILL` / 断电）**：若恢复进程在 `SWAPPING`/`VERIFYING` 阶段被 `SIGKILL` 强杀或宿主机断电，重新执行恢复或运行幂等恢复命令即可根据持久化日志与磁盘实际文件自动回滚原状态：
 ```sh
 # 仅恢复中断的备份回滚（幂等）

@@ -349,6 +349,7 @@ export function migrateQuarantinedMemory(
   confirm: boolean,
   conflictResolution?: 'keep' | 'replace' | 'merge',
   mergedContent?: string,
+  previewVersion?: string,
 ): Promise<{ memory: Memory; migration: MemoryMigrationRecord }> {
   return request<{ memory: Memory; migration: MemoryMigrationRecord }>(
     `/api/memories/${encodeURIComponent(memoryId)}/migrate`,
@@ -359,6 +360,7 @@ export function migrateQuarantinedMemory(
         confirm,
         conflict_resolution: conflictResolution || undefined,
         merged_content: mergedContent || undefined,
+        preview_version: previewVersion,
       }),
     },
   );

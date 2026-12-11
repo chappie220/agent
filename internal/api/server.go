@@ -696,8 +696,18 @@ func (s *Server) handleGetArtifactContent(w http.ResponseWriter, r *http.Request
 	if art.MimeType != "" {
 		w.Header().Set("Content-Type", art.MimeType)
 	}
-	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", filepath.Base(art.Name)))
-	_, _ = io.Copy(w, io.LimitReader(f, 10<<20))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", filepath.Base(review.RedactSecrets(art.Name))))
+	body := io.LimitReader(f, 10<<20)
+	if strings.HasPrefix(art.MimeType, "text/") || strings.Contains(art.MimeType, "json") {
+		data, err := io.ReadAll(body)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		_, _ = io.WriteString(w, review.RedactSecrets(string(data)))
+		return
+	}
+	_, _ = io.Copy(w, body)
 }
 
 func (s *Server) handleGetProvider(w http.ResponseWriter, r *http.Request) {
@@ -1194,12 +1204,17 @@ func decodeJSON(r *http.Request, dst any) error {
 }
 
 func sanitizeTaskForAPI(t domain.Task) domain.Task {
+	t.Title = review.RedactSecrets(t.Title)
+	t.Goal = review.RedactSecrets(t.Goal)
+	t.Constraints = review.RedactSecrets(t.Constraints)
+	t.AcceptanceCriteria = review.RedactSecrets(t.AcceptanceCriteria)
 	t.ErrorReason = review.RedactSecrets(t.ErrorReason)
 	t.NextStep = review.RedactSecrets(t.NextStep)
 	return t
 }
 
 func sanitizeStepForAPI(st domain.Step) domain.Step {
+	st.Title = review.RedactSecrets(st.Title)
 	st.Summary = review.RedactSecrets(st.Summary)
 	st.NextStep = review.RedactSecrets(st.NextStep)
 	return st
