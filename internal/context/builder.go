@@ -362,7 +362,7 @@ func (b *Builder) buildSystemPrompt(
 		}
 		for _, s := range steps[start:] {
 			fmt.Fprintf(&sb, "%d. [%s/%s] %s", s.Seq, s.Kind, s.Status, s.Title)
-			if s.Summary != "" {
+			if s.Summary != "" && s.Title != "Subtasks finished; parent woken" {
 				fmt.Fprintf(&sb, " — %s", truncateRunes(s.Summary, 160))
 			}
 			sb.WriteString("\n")
@@ -421,6 +421,9 @@ func (b *Builder) buildSystemPrompt(
 func convertMessages(msgs []domain.Message) []provider.ChatMessage {
 	out := make([]provider.ChatMessage, 0, len(msgs))
 	for _, m := range msgs {
+		if m.Role == "user" && strings.HasPrefix(m.Content, store.SupersededSubtaskResultsPrefix) {
+			continue
+		}
 		cm := provider.ChatMessage{
 			Role:       m.Role,
 			Content:    review.RedactSecrets(m.Content),

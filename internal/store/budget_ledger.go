@@ -236,19 +236,19 @@ func (s *Store) RecordBudgetUsage(
 			costStatus = "confirmed"
 		}
 	}
-	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, entryKind, steps, toolCalls, tokens, costUSD, costStatus)
+	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, entryKind, steps, toolCalls, tokens, costUSD, costStatus, nil)
 }
 
-func (s *Store) RecordModelBudgetUsage(ctx context.Context, taskID, idempotencyKey string, tokens int64, costUSD float64, costStatus string) (domain.TaskBudgetLedger, bool, error) {
+func (s *Store) RecordModelBudgetUsage(ctx context.Context, taskID, idempotencyKey string, tokens int64, costUSD float64, costStatus string, delta domain.TaskUsage) (domain.TaskBudgetLedger, bool, error) {
 	switch costStatus {
 	case "confirmed", "estimated", "unknown":
 	default:
 		return domain.TaskBudgetLedger{}, false, fmt.Errorf("%w: invalid model cost status", ErrInvalidInput)
 	}
-	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, budgetEntryModelUsage, 1, 0, tokens, costUSD, costStatus)
+	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, budgetEntryModelUsage, 1, 0, tokens, costUSD, costStatus, &delta)
 }
 
-func (s *Store) recordBudgetUsage(ctx context.Context, taskID, idempotencyKey, entryKind string, steps, toolCalls int, tokens int64, costUSD float64, costStatus string) (domain.TaskBudgetLedger, bool, error) {
+func (s *Store) recordBudgetUsage(ctx context.Context, taskID, idempotencyKey, entryKind string, steps, toolCalls int, tokens int64, costUSD float64, costStatus string, delta *domain.TaskUsage) (domain.TaskBudgetLedger, bool, error) {
 
 	if strings.TrimSpace(idempotencyKey) == "" {
 		return domain.TaskBudgetLedger{}, false, fmt.Errorf("%w: budget entry idempotency_key is required", ErrInvalidInput)
@@ -322,59 +322,38 @@ func (s *Store) recordBudgetUsage(ctx context.Context, taskID, idempotencyKey, e
 		return domain.TaskBudgetLedger{}, false, err
 	}
 
-	// If this is a child task with an active reservation, draw down its remaining reservation
-	// by up to the consumed amount so total used+reserved remains invariant within reservation.
-	var drawSteps, drawTools int
-	var drawTokens int64
-	var drawCost float64
-	if task.ID != root.ID {
-		var resKey string
-		var remS, remTC int
-		var remTok int64
-		var remC float64
-		rerr := tx.QueryRowContext(ctx, `
-			SELECT idempotency_key, rem_steps, rem_tool_calls, rem_tokens, rem_cost_usd
-			FROM task_budget_entries
-			WHERE task_id = ? AND entry_kind = ? AND settled = 0
-			LIMIT 1`, task.ID, budgetEntryChildReserve,
-		).Scan(&resKey, &remS, &remTC, &remTok, &remC)
-		if rerr == nil {
-			drawSteps = min(steps, max(0, remS))
-			drawTools = min(toolCalls, max(0, remTC))
-			drawTokens = min(tokens, max(int64(0), remTok))
-			if remC > 0 {
-				drawCost = math.Min(costUSD, remC)
-			}
-			newRemS := max(0, remS-drawSteps)
-			newRemTC := max(0, remTC-drawTools)
-			newRemTok := max(int64(0), remTok-drawTokens)
-			newRemC := math.Max(0, remC-drawCost)
-			if newRemC < costEpsilon {
-				newRemC = 0
-			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE task_budget_entries
-				SET rem_steps = ?, rem_tool_calls = ?, rem_tokens = ?, rem_cost_usd = ?, updated_at = ?
-				WHERE idempotency_key = ?`,
-				newRemS, newRemTC, newRemTok, newRemC, nowStr(now), resKey,
-			); err != nil {
-				_ = tx.Rollback()
-				return domain.TaskBudgetLedger{}, false, err
-			}
-		} else if !errors.Is(rerr, sql.ErrNoRows) {
-			_ = tx.Rollback()
-			return domain.TaskBudgetLedger{}, false, rerr
+	if delta != nil {
+		task.Usage.Steps += steps
+		task.Usage.TokensIn += delta.TokensIn
+		task.Usage.TokensOut += delta.TokensOut
+		task.Usage.CostUSD += costUSD
+		task.Usage.EstimatedCostTurns += delta.EstimatedCostTurns
+		task.Usage.UnknownCostTurns += delta.UnknownCostTurns
+		task.Usage.DurationMs = max(task.Usage.DurationMs, delta.DurationMs)
+		raw, err := json.Marshal(task.Usage)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, "UPDATE tasks SET usage_json = ? WHERE id = ?", string(raw), task.ID)
 		}
+		if err != nil {
+			_ = tx.Rollback()
+			return domain.TaskBudgetLedger{}, false, err
+		}
+	}
+
+	drawn, err := debitBranchHoldsTx(ctx, tx, task.ID, root.ID, budgetAmount{steps, toolCalls, tokens, costUSD}, now)
+	if err != nil {
+		_ = tx.Rollback()
+		return domain.TaskBudgetLedger{}, false, err
 	}
 
 	l.UsedSteps += steps
 	l.UsedToolCalls += toolCalls
 	l.UsedTokens += tokens
 	l.UsedCostUSD += costUSD
-	l.ReservedSteps = max(0, l.ReservedSteps-drawSteps)
-	l.ReservedToolCalls = max(0, l.ReservedToolCalls-drawTools)
-	l.ReservedTokens = max(int64(0), l.ReservedTokens-drawTokens)
-	l.ReservedCostUSD = math.Max(0, l.ReservedCostUSD-drawCost)
+	l.ReservedSteps = max(0, l.ReservedSteps-drawn.steps)
+	l.ReservedToolCalls = max(0, l.ReservedToolCalls-drawn.tools)
+	l.ReservedTokens = max(int64(0), l.ReservedTokens-drawn.tokens)
+	l.ReservedCostUSD = math.Max(0, l.ReservedCostUSD-drawn.cost)
 	if l.ReservedCostUSD < costEpsilon {
 		l.ReservedCostUSD = 0
 	}

@@ -214,6 +214,21 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 		}
 	}
 
+	if tc.CheckActive != nil && mayRepeatSideEffect(toolName) {
+		raw, found, err := r.store.SupersededToolReceipt(ctx, tc.TaskID, toolName, review.HashArgs(argsJSON)[:12])
+		if err != nil {
+			return domain.ToolInvocation{}, ToolResult{}, err
+		}
+		if found {
+			var receipt ToolResult
+			if err := json.Unmarshal([]byte(raw), &receipt); err != nil {
+				return domain.ToolInvocation{}, ToolResult{}, fmt.Errorf("read previously executed tool receipt: %w", err)
+			}
+			receipt.Output = "This operation already ran before the subtask retry. Recorded result: " + receipt.Output
+			return domain.ToolInvocation{}, receipt, nil
+		}
+	}
+
 	// Enforce mandatory M4 review & approval gate at the central execution boundary
 	// before recording side-effect intent or executing exec_cmd / browser_interact.
 	if review.RequiresReview(toolName) {
@@ -344,6 +359,15 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 	inv.ArtifactIDs = res.ArtifactIDs
 	res.ObservationSaved = observation != nil
 	return inv, res, nil
+}
+
+func mayRepeatSideEffect(toolName string) bool {
+	switch toolName {
+	case "file_write", "exec_cmd", "browser_interact", "spawn_subtask", "memory_save", "memory_delete":
+		return true
+	default:
+		return strings.HasPrefix(toolName, "mcp__")
+	}
 }
 
 func (r *Runner) enforceToolReview(ctx context.Context, tc ToolContext, actionID, toolName, argsJSON string) error {

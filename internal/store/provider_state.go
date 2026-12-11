@@ -61,6 +61,14 @@ func (s *Store) GetTaskProviderState(ctx context.Context, taskID string) (TaskPr
 }
 
 func (s *Store) SaveTaskProviderState(ctx context.Context, st TaskProviderState) error {
+	return s.saveTaskProviderState(ctx, st, nil)
+}
+
+func (s *Store) SaveTaskProviderStateForRun(ctx context.Context, st TaskProviderState, revision int64) error {
+	return s.saveTaskProviderState(ctx, st, &revision)
+}
+
+func (s *Store) saveTaskProviderState(ctx context.Context, st TaskProviderState, revision *int64) error {
 	taskID := strings.TrimSpace(st.TaskID)
 	if taskID == "" {
 		return ErrInvalidInput
@@ -87,7 +95,17 @@ func (s *Store) SaveTaskProviderState(ctx context.Context, st TaskProviderState)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err = s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if revision != nil {
+		if _, err := checkRunActiveTx(ctx, tx, taskID, st.RunID, *revision); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO task_provider_state(
 			task_id, run_id, protocol, previous_response_id, stateless, state_items_json, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -100,7 +118,10 @@ func (s *Store) SaveTaskProviderState(ctx context.Context, st TaskProviderState)
 			updated_at = excluded.updated_at`,
 		taskID, st.RunID, st.Protocol, st.PreviousResponseID, statelessInt, string(rawItems), now,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ClearTaskProviderState(ctx context.Context, taskID string) error {

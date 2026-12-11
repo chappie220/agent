@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 )
 
 const budgetWakeupKind = "shared_budget"
+
+var errBranchBudgetExhausted = errors.New("subtask lifetime branch budget exhausted")
 
 type childBudgetCapacity struct {
 	rootID      string
@@ -95,6 +98,9 @@ func restoreChildReservationTx(ctx context.Context, tx *sql.Tx, child *domain.Ta
 	}
 	previousBudget := child.Budget
 	fits, err := allocateChildBudgetTx(ctx, tx, child, capacity, 1, now)
+	if errors.Is(err, errBranchBudgetExhausted) {
+		return fmt.Errorf("%w: %v", ErrInvalidTransition, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -112,6 +118,7 @@ func restoreChildReservationTx(ctx context.Context, tx *sql.Tx, child *domain.Ta
 		_, err = tx.ExecContext(ctx, "UPDATE tasks SET budget_json = ? WHERE id = ?", string(raw), child.ID)
 		return err
 	}
+
 	return nil
 }
 
@@ -128,13 +135,19 @@ func fitChildBudget(requested domain.TaskBudget, available budgetAmount) (domain
 // allocateChildBudgetTx reserves only the unused portion of a child's budget.
 // Durable ledger entries cover usage recorded before a task snapshot was saved.
 func allocateChildBudgetTx(ctx context.Context, tx *sql.Tx, child *domain.Task, capacity childBudgetCapacity, batchSize int, now time.Time) (bool, error) {
-	recorded, err := totaledBudgetEntries(ctx, tx, "task_id", child.ID)
+	used, err := branchBudgetUsedTx(ctx, tx, child.ID, child.Usage)
 	if err != nil {
 		return false, err
 	}
-	used := usageAmount(child.Usage)
-	used = used.plus(recorded.remaining(used))
 	remaining := budgetLimit(child.Budget).remaining(used)
+	if !remaining.runnable() {
+		return false, errBranchBudgetExhausted
+	}
+	var previouslyFunded bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM task_budget_entries
+		WHERE task_id = ? AND entry_kind = 'child_reserve')`, child.ID).Scan(&previouslyFunded); err != nil {
+		return false, err
+	}
 	allocation, fits := fitChildBudget(remaining.taskBudget(), budgetBatchShare(capacity, batchSize))
 	if !fits {
 		return false, nil
@@ -143,7 +156,9 @@ func allocateChildBudgetTx(ctx context.Context, tx *sql.Tx, child *domain.Task, 
 	if err := reserveChildBudgetTx(ctx, tx, capacity, *child, reserved, now); err != nil {
 		return false, err
 	}
-	child.Budget = used.plus(reserved).taskBudget()
+	if !previouslyFunded {
+		child.Budget = used.plus(reserved).taskBudget()
+	}
 	return true, nil
 }
 
@@ -294,11 +309,12 @@ func (s *Store) dispatchChildBatchTx(ctx context.Context, tx *sql.Tx, parent dom
 			return nil, nil, err
 		}
 		fits, err := allocateChildBudgetTx(ctx, tx, &child, capacity, len(waiters)-i, now)
-		if err != nil {
+		exhausted := errors.Is(err, errBranchBudgetExhausted)
+		if err != nil && !exhausted {
 			return nil, nil, err
 		}
-		if !fits && otherChildren != 0 {
-			break
+		if !fits && !exhausted && otherChildren != 0 {
+			continue
 		}
 
 		child.Revision++
@@ -312,6 +328,9 @@ func (s *Store) dispatchChildBatchTx(ctx context.Context, tx *sql.Tx, parent dom
 		} else {
 			child.Status = domain.TaskFailed
 			child.ErrorReason = "Shared task budget exhausted after preserving parent completion capacity"
+			if exhausted {
+				child.ErrorReason = errBranchBudgetExhausted.Error()
+			}
 			child.NextStep = child.ErrorReason
 		}
 		budgetJSON, err := json.Marshal(child.Budget)

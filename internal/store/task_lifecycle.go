@@ -21,18 +21,47 @@ func (s *Store) CheckRunActive(ctx context.Context, taskID, runID string, revisi
 		return err
 	}
 	defer tx.Rollback()
+	_, err = checkRunActiveTx(ctx, tx, taskID, runID, revision)
+	return err
+}
+
+func checkRunActiveTx(ctx context.Context, tx *sql.Tx, taskID, runID string, revision int64) (domain.Task, error) {
 	task, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskCols+" FROM tasks WHERE id = ?", taskID))
 	if err != nil {
-		return err
+		return domain.Task{}, err
 	}
 	if task.Status != domain.TaskRunning || task.ActiveRunID != runID || task.Revision != revision {
-		return ErrRevisionConflict
+		return domain.Task{}, ErrRevisionConflict
 	}
 	ok, _, reason, err := validateAncestorChainTx(ctx, tx, task)
 	if err == nil && !ok {
-		return fmt.Errorf("%w: %s", ErrRevisionConflict, reason)
+		return domain.Task{}, fmt.Errorf("%w: %s", ErrRevisionConflict, reason)
 	}
-	return err
+	return task, err
+}
+
+// AppendRunMessage stores an observation only while the issuing run is current.
+func (s *Store) AppendRunMessage(ctx context.Context, taskID, runID string, revision int64, role, content, calls, callID, tool string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	task, err := checkRunActiveTx(ctx, tx, taskID, runID, revision)
+	if err != nil {
+		return err
+	}
+	event, err := s.insertMessageTx(ctx, tx, task.SessionID, taskID, role, content, calls, callID, tool, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.broadcast(event)
+	return nil
 }
 
 func directChildrenTx(ctx context.Context, tx *sql.Tx, parentID string) ([]domain.Task, error) {

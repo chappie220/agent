@@ -33,6 +33,8 @@ type ControlResult struct {
 	WokenParentID     string
 	CancelledChildIDs []string
 	ResumedChildIDs   []string
+	Unchanged         bool
+	InvalidatedRuns   []domain.Run
 }
 
 type Store struct {
@@ -811,6 +813,11 @@ func (s *Store) StartRun(ctx context.Context, taskID string, expectedRev int64) 
 		return domain.Run{}, task, fmt.Errorf("%w: task in non-runnable status %s", ErrInvalidTransition, task.Status)
 	}
 
+	if task.ActiveRunID != "" {
+		_ = tx.Rollback()
+		return domain.Run{}, task, ErrRevisionConflict
+	}
+
 	now := time.Now().UTC()
 	// Validate full ancestor chain before dispatching any child task so orphaned,
 	// paused-parent, or failed-parent children can never start unauthorized runs.
@@ -930,6 +937,23 @@ func (s *Store) UpdateTaskFromRunDetailed(
 	usage domain.TaskUsage,
 	wakeup *domain.WakeupCondition,
 ) (RunUpdateResult, error) {
+	return s.updateTaskFromRun(ctx, taskID, runID, expectedRev, status, nextStep, errorReason, usage, wakeup, nil)
+}
+
+func (s *Store) CompleteRun(ctx context.Context, taskID, runID string, revision int64, usage domain.TaskUsage, content string) (RunUpdateResult, error) {
+	return s.updateTaskFromRun(ctx, taskID, runID, revision, domain.TaskCompleted, "Completed", "", usage, nil, &content)
+}
+
+func (s *Store) updateTaskFromRun(
+	ctx context.Context,
+	taskID, runID string,
+	expectedRev int64,
+	status domain.TaskStatus,
+	nextStep, errorReason string,
+	usage domain.TaskUsage,
+	wakeup *domain.WakeupCondition,
+	finalContent *string,
+) (RunUpdateResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -943,7 +967,7 @@ func (s *Store) UpdateTaskFromRunDetailed(
 		return RunUpdateResult{}, err
 	}
 	// Fencing: late run updates cannot overwrite newer revisions or user-halted tasks.
-	if task.Revision != expectedRev || (task.ActiveRunID != "" && task.ActiveRunID != runID) {
+	if task.Revision != expectedRev || (runID != "" && task.ActiveRunID != runID) {
 		_ = tx.Rollback()
 		return RunUpdateResult{}, ErrRevisionConflict
 	}
@@ -1000,8 +1024,11 @@ func (s *Store) UpdateTaskFromRunDetailed(
 		case domain.TaskWaiting, domain.TaskQueued, domain.TaskReconcilePending:
 			runStatus = domain.RunWaiting
 		}
-		_, _ = tx.ExecContext(ctx, `UPDATE runs SET status = ?, error = ?, finished_at = ? WHERE id = ?`,
-			string(runStatus), errorReason, nowStr(now), runID)
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET status = ?, error = ?, finished_at = ? WHERE id = ?`,
+			runStatus, errorReason, nowStr(now), runID); err != nil {
+			_ = tx.Rollback()
+			return RunUpdateResult{}, err
+		}
 	}
 
 	task.Status = status
@@ -1014,6 +1041,14 @@ func (s *Store) UpdateTaskFromRunDetailed(
 	task.UpdatedAt = now
 
 	var pendingEvents []domain.Event
+	if finalContent != nil && status == domain.TaskCompleted {
+		message, err := s.insertMessageTx(ctx, tx, task.SessionID, task.ID, "assistant", *finalContent, "", "", "", now)
+		if err != nil {
+			_ = tx.Rollback()
+			return RunUpdateResult{}, err
+		}
+		pendingEvents = append(pendingEvents, message)
+	}
 	ev, err := s.emitEventTx(tx, task.SessionID, task.ID, runID, "task.updated", map[string]any{
 		"task": task,
 	})
@@ -1202,7 +1237,7 @@ func (s *Store) ParkTaskForSubtasks(
 	task.Wakeup = nil
 	task.UpdatedAt = now
 
-	msgEv, err := s.insertMessageTx(ctx, tx, task.SessionID, task.ID, "user", "[Subtask results]\n"+summary, "", "", "", now)
+	msgEv, err := s.replaceSubtaskSummaryTx(ctx, tx, task, summary, now)
 	if err != nil {
 		_ = tx.Rollback()
 		return domain.Task{}, false, "", err
@@ -1245,9 +1280,13 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 		_ = tx.Rollback()
 		return ControlResult{}, err
 	}
+	defer tx.Rollback()
+	instruction = strings.TrimSpace(instruction)
 	now := time.Now().UTC()
 	newRev := task.Revision + 1
-	var supersededRunning bool
+	previous := task
+	var invalidated []domain.Run
+	var pendingEvents []domain.Event
 
 	switch action {
 	case "pause":
@@ -1258,37 +1297,44 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 		task.Status = domain.TaskPaused
 		task.ActiveRunID = ""
 		task.NextStep = "Paused by user"
-	case "resume":
-		if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled {
-			_ = tx.Rollback()
-			return ControlResult{Task: task}, fmt.Errorf("%w: cannot resume %s task", ErrInvalidTransition, task.Status)
+	case "resume", "steer":
+		if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled || task.Status == domain.TaskReconcilePending {
+			return ControlResult{}, fmt.Errorf("%w: cannot %s %s task", ErrInvalidTransition, action, task.Status)
 		}
-		if task.ParentTaskID != "" {
-			authorized, _, ancReason, aerr := validateAncestorChainTx(ctx, tx, task)
-			if aerr != nil {
-				_ = tx.Rollback()
-				return ControlResult{}, aerr
-			}
-			if !authorized {
-				_ = tx.Rollback()
-				return ControlResult{Task: task}, fmt.Errorf("%w: cannot resume subtask: %s", ErrInvalidTransition, ancReason)
-			}
+		if action == "resume" && instruction == "" &&
+			(task.Status == domain.TaskQueued || task.Status == domain.TaskRunning || task.Status == domain.TaskWaiting) {
+			return ControlResult{Task: task, Unchanged: true}, nil
 		}
-		children, err := directChildrenTx(ctx, tx, task.ID)
-		if err != nil {
-			_ = tx.Rollback()
+		reopening := task.Status == domain.TaskFailed && task.ParentTaskID != ""
+		if err := validateTaskControlAncestorsTx(ctx, tx, task, reopening); err != nil {
 			return ControlResult{}, err
 		}
-		if err := resumeTaskTx(ctx, tx, &task, children, now); err != nil {
-			_ = tx.Rollback()
-			return ControlResult{}, err
+		if task.Status != domain.TaskWaiting {
+			children, err := directChildrenTx(ctx, tx, task.ID)
+			if err != nil {
+				return ControlResult{}, err
+			}
+			if err := resumeTaskTx(ctx, tx, &task, children, now); err != nil {
+				return ControlResult{}, err
+			}
 		}
 		task.ActiveRunID = ""
-		if instruction != "" {
-			task.Constraints = strings.TrimSpace(task.Constraints + "\nUser update: " + instruction)
-			if task.Status == domain.TaskQueued {
-				task.NextStep = "Incorporate user instruction: " + instruction
+		if reopening && (task.Status == domain.TaskQueued || task.Status == domain.TaskWaiting) {
+			runs, events, err := s.reopenParentDependencyTx(ctx, tx, task, now)
+			if err != nil {
+				return ControlResult{}, err
 			}
+			invalidated = append(invalidated, runs...)
+			pendingEvents = append(pendingEvents, events...)
+		}
+		if instruction != "" {
+			task.Constraints = strings.TrimSpace(task.Constraints + "\nUser instruction: " + instruction)
+			event, err := s.insertMessageTx(ctx, tx, task.SessionID, task.ID, "user",
+				"[User control: "+action+"] "+instruction, "", "", "", now)
+			if err != nil {
+				return ControlResult{}, err
+			}
+			pendingEvents = append(pendingEvents, event)
 		}
 	case "cancel":
 		if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled {
@@ -1299,39 +1345,6 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 		task.ActiveRunID = ""
 		task.Wakeup = nil
 		task.NextStep = "Cancelled by user"
-	case "steer":
-		if task.Status == domain.TaskCompleted || task.Status == domain.TaskCancelled {
-			_ = tx.Rollback()
-			return ControlResult{Task: task}, fmt.Errorf("%w: cannot steer %s task", ErrInvalidTransition, task.Status)
-		}
-		if task.ParentTaskID != "" {
-			authorized, _, ancReason, aerr := validateAncestorChainTx(ctx, tx, task)
-			if aerr != nil {
-				_ = tx.Rollback()
-				return ControlResult{}, aerr
-			}
-			if !authorized {
-				_ = tx.Rollback()
-				return ControlResult{Task: task}, fmt.Errorf("%w: cannot steer subtask: %s", ErrInvalidTransition, ancReason)
-			}
-		}
-		if instruction != "" {
-			if task.Constraints == "" {
-				task.Constraints = "User steering: " + instruction
-			} else {
-				task.Constraints = task.Constraints + "\nUser steering: " + instruction
-			}
-			task.NextStep = "Follow user steering: " + instruction
-		}
-		if task.Status == domain.TaskRunning {
-			supersededRunning = true
-		}
-		if task.Status == domain.TaskRunning || task.Status == domain.TaskFailed || task.Status == domain.TaskPaused || task.Status == domain.TaskWaiting || task.Status == domain.TaskReconcilePending {
-			task.Status = domain.TaskQueued
-			task.ActiveRunID = ""
-			task.ErrorReason = ""
-			task.Wakeup = nil
-		}
 	default:
 		_ = tx.Rollback()
 		return ControlResult{}, fmt.Errorf("%w: unknown action %q", ErrInvalidInput, action)
@@ -1350,12 +1363,13 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 			_ = tx.Rollback()
 			return ControlResult{}, err
 		}
-	} else if supersededRunning {
-		_, _ = tx.ExecContext(ctx, `UPDATE runs SET status = ?, error = 'superseded by user steering', finished_at = ? WHERE task_id = ? AND finished_at = ''`,
-			string(domain.RunCancelled), nowStr(now), task.ID)
+	} else if previous.ActiveRunID != "" {
+		if err := finishSupersededRunTx(ctx, tx, previous.ActiveRunID, "superseded by user control", now); err != nil {
+			return ControlResult{}, err
+		}
+		invalidated = append(invalidated, domain.Run{ID: previous.ActiveRunID, TaskID: previous.ID})
 	}
 
-	var pendingEvents []domain.Event
 	ev, err := s.emitEventTx(tx, task.SessionID, task.ID, "", "task.control", map[string]any{
 		"action":      action,
 		"instruction": instruction,
@@ -1367,9 +1381,13 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 	}
 	pendingEvents = append(pendingEvents, ev)
 
-	res := ControlResult{Task: task}
-	if action == "pause" || action == "resume" {
-		if err := s.controlDescendantsTx(ctx, tx, task, action, now, &res, &pendingEvents); err != nil {
+	res := ControlResult{Task: task, InvalidatedRuns: invalidated}
+	if action == "pause" || ((action == "resume" || action == "steer") && previous.Status == domain.TaskPaused) {
+		cascade := action
+		if cascade == "steer" {
+			cascade = "resume"
+		}
+		if err := s.controlDescendantsTx(ctx, tx, task, cascade, now, &res, &pendingEvents); err != nil {
 			_ = tx.Rollback()
 			return ControlResult{}, err
 		}
@@ -2362,33 +2380,9 @@ func (s *Store) tryWakeParentTaskTx(ctx context.Context, tx *sql.Tx, parent doma
 			return false, nil, nil
 		}
 	}
-	var awaited []domain.Task
-	refIDs := dedupNonEmpty(strings.Split(parent.Wakeup.RefID, ","))
-	if len(refIDs) > 0 {
-		for _, cid := range refIDs {
-			c, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskCols+` FROM tasks WHERE id = ?`, cid))
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return false, nil, err
-			}
-			awaited = append(awaited, c)
-		}
-	} else {
-		rows, err := tx.QueryContext(ctx, `SELECT `+taskCols+` FROM tasks WHERE parent_task_id = ? ORDER BY created_at ASC`, parent.ID)
-		if err != nil {
-			return false, nil, err
-		}
-		for rows.Next() {
-			c, serr := scanTask(rows)
-			if serr != nil {
-				_ = rows.Close()
-				return false, nil, serr
-			}
-			awaited = append(awaited, c)
-		}
-		_ = rows.Close()
+	awaited, err := directChildrenTx(ctx, tx, parent.ID)
+	if err != nil {
+		return false, nil, err
 	}
 
 	for _, c := range awaited {
@@ -2406,7 +2400,7 @@ func (s *Store) tryWakeParentTaskTx(ctx context.Context, tx *sql.Tx, parent doma
 	parent.NextStep = nextStep
 	parent.UpdatedAt = now
 
-	_, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE tasks SET status = ?, revision = ?, active_run_id = '', next_step = ?, wakeup_json = '', updated_at = ?
 		WHERE id = ?`,
 		string(parent.Status), parent.Revision, parent.NextStep, nowStr(now), parent.ID,
@@ -2448,7 +2442,7 @@ func (s *Store) tryWakeParentTaskTx(ctx context.Context, tx *sql.Tx, parent doma
 		events = append(events, stepEv)
 	}
 
-	msgEv, err := s.insertMessageTx(ctx, tx, parent.SessionID, parent.ID, "user", "[Subtask results]\n"+summary, "", "", "", now)
+	msgEv, err := s.replaceSubtaskSummaryTx(ctx, tx, parent, summary, now)
 	if err != nil {
 		return false, nil, err
 	}
@@ -2472,7 +2466,8 @@ func latestAssistantContentTx(ctx context.Context, tx *sql.Tx, taskID string) st
 	_ = tx.QueryRowContext(ctx, `
 		SELECT content FROM messages
 		WHERE task_id = ? AND role = 'assistant' AND content != ''
-		ORDER BY created_at DESC LIMIT 1`, taskID,
+		AND created_at >= COALESCE((SELECT started_at FROM runs WHERE task_id = ? ORDER BY attempt_no DESC LIMIT 1), '')
+		ORDER BY created_at DESC LIMIT 1`, taskID, taskID,
 	).Scan(&content)
 	return strings.TrimSpace(content)
 }

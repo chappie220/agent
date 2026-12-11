@@ -64,7 +64,7 @@ type Runtime struct {
 	reviewConfigured bool
 	reviewModel      string
 	sessionLocks     map[string]*sync.Mutex
-	activeCancels    map[string]context.CancelFunc
+	activeCancels    map[string]activeTaskRun
 	queued           map[string]struct{}
 
 	queue       chan string
@@ -101,7 +101,7 @@ func New(cfg config.Config, st *store.Store, tr *tools.Runner) *Runtime {
 		},
 		nowFunc:       func() time.Time { return time.Now().UTC() },
 		sessionLocks:  make(map[string]*sync.Mutex),
-		activeCancels: make(map[string]context.CancelFunc),
+		activeCancels: make(map[string]activeTaskRun),
 		queued:        make(map[string]struct{}),
 		queue:         make(chan string, 256),
 		schedNotify:   make(chan struct{}, 1),
@@ -306,8 +306,8 @@ func (r *Runtime) Stop() {
 	}
 	cancel := r.rootCancel
 	cancels := make([]context.CancelFunc, 0, len(r.activeCancels))
-	for _, fn := range r.activeCancels {
-		cancels = append(cancels, fn)
+	for _, run := range r.activeCancels {
+		cancels = append(cancels, run.cancel)
 	}
 	r.started = false
 	r.mu.Unlock()
@@ -414,28 +414,20 @@ func (r *Runtime) ControlTask(ctx context.Context, taskID, action, instruction s
 	}
 	task := res.Task
 
-	if action == "pause" || action == "cancel" || action == "steer" {
-		r.cancelActiveTask(taskID)
+	if res.Unchanged {
+		if task.Status == domain.TaskWaiting {
+			r.dispatchBudgetWaiters(ctx)
+		}
+		return task, nil
 	}
-
+	if action == "pause" || action == "cancel" {
+		r.cancelActiveTask(taskID, "")
+	}
+	for _, run := range res.InvalidatedRuns {
+		r.cancelActiveTask(run.TaskID, run.ID)
+	}
 	for _, cid := range res.CancelledChildIDs {
-		r.cancelActiveTask(cid)
-	}
-
-	if (action == "steer" || action == "resume") && instruction != "" {
-		ctrlMsg := "[User control: " + action + "] " + instruction
-		_, _ = r.store.AppendMessage(ctx, task.SessionID, task.ID, "user", ctrlMsg, "", "", "")
-		provState, ok, perr := r.store.GetTaskProviderState(ctx, task.ID)
-		if perr != nil {
-			return domain.Task{}, fmt.Errorf("load Responses continuation state: %w", perr)
-		}
-		if ok && len(provState.StateItems) > 0 {
-			provState.StateItems = append(provState.StateItems, provider.ResponsesUserMessageItem(ctrlMsg))
-			provState.PreviousResponseID = ""
-			if serr := r.store.SaveTaskProviderState(ctx, provState); serr != nil {
-				return domain.Task{}, fmt.Errorf("persist Responses steering continuation state: %w", serr)
-			}
-		}
+		r.cancelActiveTask(cid, "")
 	}
 
 	for _, cid := range res.ResumedChildIDs {
@@ -749,10 +741,15 @@ func (r *Runtime) sessionLock(sessionID string) *sync.Mutex {
 	return m
 }
 
-func (r *Runtime) registerActiveCancel(taskID string, cancel context.CancelFunc) {
+type activeTaskRun struct {
+	id     string
+	cancel context.CancelFunc
+}
+
+func (r *Runtime) registerActiveCancel(taskID, runID string, cancel context.CancelFunc) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.activeCancels[taskID] = cancel
+	r.activeCancels[taskID] = activeTaskRun{id: runID, cancel: cancel}
 }
 
 func (r *Runtime) clearActiveCancel(taskID string) {
@@ -761,12 +758,12 @@ func (r *Runtime) clearActiveCancel(taskID string) {
 	delete(r.activeCancels, taskID)
 }
 
-func (r *Runtime) cancelActiveTask(taskID string) {
+func (r *Runtime) cancelActiveTask(taskID, runID string) {
 	r.mu.Lock()
-	fn, ok := r.activeCancels[taskID]
+	active := r.activeCancels[taskID]
 	r.mu.Unlock()
-	if ok && fn != nil {
-		fn()
+	if active.cancel != nil && (runID == "" || active.id == runID) {
+		active.cancel()
 	}
 }
 
@@ -805,7 +802,7 @@ func (r *Runtime) executeTask(taskID string) {
 	}
 
 	runCtx, runCancel := context.WithCancel(r.rootCtx)
-	r.registerActiveCancel(task.ID, runCancel)
+	r.registerActiveCancel(task.ID, run.ID, runCancel)
 	defer func() {
 		r.clearActiveCancel(task.ID)
 		runCancel()
@@ -912,7 +909,9 @@ func (r *Runtime) executeTask(taskID string) {
 				}
 				provState = loaded
 				provState.StateItems = review.RedactResponsesItems(provState.StateItems)
-				if loaded.RunID != run.ID {
+				if loaded.RunID == "" {
+					provState.StateItems = seedResponsesStateItems(msgs)
+				} else if loaded.RunID != run.ID {
 					provState.StateItems = recoverResponsesToolObservations(provState.StateItems, msgs)
 					provState.PreviousResponseID = ""
 				}
@@ -938,12 +937,18 @@ func (r *Runtime) executeTask(taskID string) {
 						provState.RunID = run.ID
 						provState.Protocol = pc.ResolvedProtocol
 						provState.Stateless = req.Stateless
-						if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+						if saveErr := r.store.SaveTaskProviderStateForRun(runCtx, provState, currentRev); saveErr != nil {
 							r.failRun(task.ID, run.ID, currentRev, "Failed to persist compacted Responses state", saveErr.Error(), usage)
 							return
 						}
 					}
 				}
+			}
+
+			if items, changed := refreshResponsesInputs(provState.StateItems, msgs); changed {
+				provState.StateItems = items
+				provState.PreviousResponseID = ""
+				pendingRespDelta = nil
 			}
 
 			if !req.Stateless && strings.TrimSpace(provState.PreviousResponseID) != "" && len(pendingRespDelta) > 0 {
@@ -980,26 +985,34 @@ func (r *Runtime) executeTask(taskID string) {
 		}
 
 		applyModelPricing(&resp.Usage, r.cfg.ModelPricing[pc.Model])
+		delta := domain.TaskUsage{
+			TokensIn: resp.Usage.PromptTokens, TokensOut: resp.Usage.CompletionTokens,
+			DurationMs: baseDurationMs + time.Since(startedAt).Milliseconds(),
+		}
 		switch resp.Usage.CostStatus {
 		case provider.CostEstimated:
-			usage.EstimatedCostTurns++
+			delta.EstimatedCostTurns = 1
 		case provider.CostUnknown:
-			usage.UnknownCostTurns++
+			delta.UnknownCostTurns = 1
 		}
+		usage.EstimatedCostTurns += delta.EstimatedCostTurns
+		usage.UnknownCostTurns += delta.UnknownCostTurns
 		usage.Steps++
 		usage.TokensIn += resp.Usage.PromptTokens
 		usage.TokensOut += resp.Usage.CompletionTokens
 		usage.CostUSD += resp.Usage.CostUSD
-		usage.DurationMs = baseDurationMs + time.Since(startedAt).Milliseconds()
+		usage.DurationMs = delta.DurationMs
 
 		// Durably deduct actual post-response model-turn usage in the shared task-tree ledger
 		// BEFORE any tool execution or spawn_subtask runs.
 		turnTokens := resp.Usage.PromptTokens + resp.Usage.CompletionTokens
 		if turnTokens == 0 && resp.Usage.TotalTokens > 0 {
 			turnTokens = resp.Usage.TotalTokens
+			delta.TokensIn = turnTokens
+			usage.TokensIn += turnTokens
 		}
 		modelLedgerKey := fmt.Sprintf("model:%s:%s:s%d", task.ID, run.ID, usage.Steps)
-		if _, _, recErr := r.store.RecordModelBudgetUsage(context.Background(), task.ID, modelLedgerKey, turnTokens, resp.Usage.CostUSD, resp.Usage.CostStatus); recErr != nil {
+		if _, _, recErr := r.store.RecordModelBudgetUsage(context.Background(), task.ID, modelLedgerKey, turnTokens, resp.Usage.CostUSD, resp.Usage.CostStatus, delta); recErr != nil {
 			r.failRun(task.ID, run.ID, currentRev, "Failed to persist shared task-tree model budget usage", recErr.Error(), usage)
 			return
 		}
@@ -1022,7 +1035,7 @@ func (r *Runtime) executeTask(taskID string) {
 				provState.PreviousResponseID = ""
 			}
 			pendingRespDelta = nil
-			if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+			if saveErr := r.store.SaveTaskProviderStateForRun(runCtx, provState, currentRev); saveErr != nil {
 				r.failRun(task.ID, run.ID, currentRev, "Failed to persist Responses continuation state", saveErr.Error(), usage)
 				return
 			}
@@ -1032,7 +1045,7 @@ func (r *Runtime) executeTask(taskID string) {
 		if len(resp.ToolCalls) > 0 {
 			tcJSON, _ := json.Marshal(redactToolCallsForStorage(resp.ToolCalls))
 			safeAssistantContent := review.RedactSecrets(resp.Content)
-			if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "assistant", safeAssistantContent, string(tcJSON), "", ""); err != nil {
+			if err := r.store.AppendRunMessage(runCtx, task.ID, run.ID, currentRev, "assistant", safeAssistantContent, string(tcJSON), "", ""); err != nil {
 				return
 			}
 			modelStep, err := r.store.AddStep(runCtx, task.ID, run.ID, "model", fmt.Sprintf("Model turn %d requested %d tool(s)", usage.Steps, len(resp.ToolCalls)), "completed", summarizeToolCalls(resp.ToolCalls), "Execute requested tools")
@@ -1149,7 +1162,7 @@ func (r *Runtime) executeTask(taskID string) {
 			}
 
 			if isResponsesProto && len(pendingRespDelta) > 0 {
-				if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+				if saveErr := r.store.SaveTaskProviderStateForRun(runCtx, provState, currentRev); saveErr != nil {
 					r.failRun(task.ID, run.ID, currentRev, "Failed to persist Responses tool-output continuation state", saveErr.Error(), usage)
 					return
 				}
@@ -1181,9 +1194,6 @@ func (r *Runtime) executeTask(taskID string) {
 
 		// Branch B: Model produced a final text response without tool calls.
 		safeFinalContent := review.RedactSecrets(resp.Content)
-		if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "assistant", safeFinalContent, "", "", ""); err != nil {
-			return
-		}
 
 		if domain.DefaultTaskMode(task.Mode) == domain.TaskModeExecution {
 			evCheck, verr := r.evaluateExecutionCompletion(runCtx, task)
@@ -1192,6 +1202,9 @@ func (r *Runtime) executeTask(taskID string) {
 				return
 			}
 			if !evCheck.Satisfied {
+				if err := r.store.AppendRunMessage(runCtx, task.ID, run.ID, currentRev, "assistant", safeFinalContent, "", "", ""); err != nil {
+					return
+				}
 				lastVerificationBlocker = evCheck.Summary
 				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "verify", "Verification evidence missing", "failed", evCheck.Summary, evCheck.NextStep)
 				treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, false)
@@ -1214,7 +1227,7 @@ func (r *Runtime) executeTask(taskID string) {
 					fbItem := provider.ResponsesUserMessageItem(evCheck.Feedback)
 					provState.StateItems = append(provState.StateItems, fbItem)
 					pendingRespDelta = append(pendingRespDelta, fbItem)
-					if saveErr := r.store.SaveTaskProviderState(runCtx, provState); saveErr != nil {
+					if saveErr := r.store.SaveTaskProviderStateForRun(runCtx, provState, currentRev); saveErr != nil {
 						r.failRun(task.ID, run.ID, currentRev, "Failed to persist Responses feedback continuation state", saveErr.Error(), usage)
 						return
 					}
@@ -1228,12 +1241,12 @@ func (r *Runtime) executeTask(taskID string) {
 			}
 		}
 
-		updated, wokenParentID, err := r.store.UpdateTaskFromRunWithWakeup(runCtx, task.ID, run.ID, currentRev, domain.TaskCompleted, "Completed", "", usage, nil)
-		if err == nil && updated.Status == domain.TaskCompleted {
+		result, err := r.store.CompleteRun(runCtx, task.ID, run.ID, currentRev, usage, safeFinalContent)
+		if err == nil && result.Task.Status == domain.TaskCompleted {
 			_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "finalize", "Task completed", "completed", safeFinalContent, "")
 		}
-		if wokenParentID != "" {
-			r.Enqueue(wokenParentID)
+		if result.WokenParentID != "" {
+			r.Enqueue(result.WokenParentID)
 		}
 		return
 	}
@@ -1264,7 +1277,7 @@ func (r *Runtime) failBudgetExhausted(taskID, runID string, expectedRev int64, u
 	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", "Budget exhausted", "failed", reason, "")
 	upd, _ := r.store.UpdateTaskFromRunDetailed(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
 	for _, cid := range upd.StoppedChildIDs {
-		r.cancelActiveTask(cid)
+		r.cancelActiveTask(cid, "")
 	}
 	if upd.WokenParentID != "" {
 		r.Enqueue(upd.WokenParentID)
@@ -1276,7 +1289,7 @@ func (r *Runtime) failRun(taskID, runID string, expectedRev int64, title, reason
 	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", title, "failed", safeReason, "Inspect error and resume or steer task")
 	upd, _ := r.store.UpdateTaskFromRunDetailed(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", safeReason, usage, nil)
 	for _, cid := range upd.StoppedChildIDs {
-		r.cancelActiveTask(cid)
+		r.cancelActiveTask(cid, "")
 	}
 	if upd.WokenParentID != "" {
 		r.Enqueue(upd.WokenParentID)

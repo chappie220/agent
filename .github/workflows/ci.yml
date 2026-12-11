@@ -207,6 +207,9 @@ jobs:
           python3 deploy/scripts/ci-e2e-harness.py \
             --binary ./dist/new-agent-linux-host \
             --output-dir dist/ci-e2e
+          python3 deploy/tests/task-tree-retry-e2e.py \
+            --binary ./dist/new-agent-linux-host \
+            --output dist/ci-e2e/task-tree-retry.json
 
       - name: Run 20-task synthetic benchmark against real compiled process (mock LLM)
         run: |
