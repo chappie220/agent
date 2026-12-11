@@ -810,59 +810,75 @@ func TestAPI401EchoRedactionQuarantineMigrationAndMessagePagination(t *testing.T
 
 func TestLegacyMemoryMigrationConflictsPaginationHistoryAndCorrection(t *testing.T) {
 	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "workspace")
 	st, err := store.Open(filepath.Join(dir, "agent.db"), filepath.Join(dir, "artifacts"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	defer st.Close()
+	tr, err := tools.NewRunner(st, wsDir, 1)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
 
 	cfg := config.Config{
-		AppName:            "new-agent-test",
-		DataDir:            dir,
-		WorkspaceDir:       filepath.Join(dir, "workspace"),
-		PairingCode:        "MIGRATE-TEST-CODE",
-		SessionSecret:      "MIGRATE-TEST-SECRET-32BYTES-LONG!",
-		MaxConcurrentTasks: 1,
-		MaxHeavyTools:      1,
-		ToolReviewMode:     review.ModeFullAccess,
+		AppName:        "new-agent-migrate-test",
+		DataDir:        dir,
+		WorkspaceDir:   wsDir,
+		MaxAgentTurns:  1,
+		MaxHeavyTools:  1,
+		PairingCode:    "MIGRATE-TEST-CODE",
+		AuthSecret:     "MIGRATE-TEST-SECRET-32BYTES-LONG!",
+		ToolReviewMode: "full_access",
 	}
-	rt, err := runtime.New(st, cfg)
+	rt := runtime.New(cfg, st, tr)
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("start runtime: %v", err)
+	}
+	defer rt.Stop()
+
+	fakeWeb := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("ok")}}
+	srv, err := NewServer(cfg, st, rt, fakeWeb)
 	if err != nil {
-		t.Fatalf("new runtime: %v", err)
+		t.Fatalf("new server: %v", err)
 	}
-	defer rt.Close()
-	srv := NewServer(st, rt, cfg, nil)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
-	pairResp, err := client.Post(ts.URL+"/api/auth/pair", "application/json", strings.NewReader(`{"code":"MIGRATE-TEST-CODE"}`))
+	pairResp, err := http.Post(ts.URL+"/api/auth/pair", "application/json", bytes.NewBufferString(`{"pairing_code":"MIGRATE-TEST-CODE"}`))
 	if err != nil || pairResp.StatusCode != http.StatusOK {
 		t.Fatalf("pair failed: err=%v resp=%v", err, pairResp)
 	}
+	var pairData struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&pairData)
 	_ = pairResp.Body.Close()
 
 	doReq := func(method, targetPath, body string) (*http.Response, string) {
 		t.Helper()
-		var rdr io.Reader
+		var rdr *bytes.Buffer
 		if body != "" {
-			rdr = strings.NewReader(body)
+			rdr = bytes.NewBufferString(body)
+		} else {
+			rdr = bytes.NewBuffer(nil)
 		}
 		req, err := http.NewRequest(method, ts.URL+targetPath, rdr)
 		if err != nil {
 			t.Fatalf("new request: %v", err)
 		}
+		req.Header.Set("Authorization", "Bearer "+pairData.Token)
 		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := client.Do(req)
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("%s %s: %v", method, targetPath, err)
 		}
-		raw, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		return resp, string(raw)
+		defer resp.Body.Close()
+		var out bytes.Buffer
+		_, _ = out.ReadFrom(resp.Body)
+		return resp, out.String()
 	}
 
 	ctx := context.Background()
