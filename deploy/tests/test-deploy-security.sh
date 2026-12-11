@@ -299,7 +299,11 @@ SHIM
 	[ "$(sqlite3 "$alpine_db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")" = "1" ] || fail "restore-alpine-arm64.sh lost concurrent committed row"
 	[ "$(sqlite3 "$alpine_db" "SELECT COUNT(*) FROM notes WHERE body='alpine-pre-race-row';")" = "1" ] || fail "restore-alpine-arm64.sh altered the live DB before refusing a stale restore"
 
-	# 6b. Corrupt artifacts.tar.gz is rejected during PREPARE staging before any live replacement.
+	# 6b. Corrupt and truncated mid-extract artifacts.tar.gz are rejected during PREPARE staging
+	# before any live replacement, installing NO partial attachment tree.
+	mkdir -p "${data_dir}/artifacts"
+	chmod 0750 "${data_dir}/artifacts"
+	printf 'live-keep-attachment\n' > "${data_dir}/artifacts/keep.txt"
 	bad_art_snap="${TMP_ROOT}/snap-bad-artifacts"
 	mkdir -p "$bad_art_snap"
 	cp -p "${snap_dir}/agent.db" "${bad_art_snap}/agent.db"
@@ -308,9 +312,37 @@ SHIM
 	if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$data_dir" restore "$bad_art_snap" >/dev/null 2>&1; then
 		fail "backup-restore.sh restore succeeded with corrupt artifacts.tar.gz"
 	fi
+	# Build a real gzipped tar archive with a file followed by truncated/corrupt tail so tar extracts
+	# partially into stage/ before exiting non-zero.
+	part_src="${TMP_ROOT}/partial-tar-src"
+	mkdir -p "${part_src}/artifacts"
+	printf 'partial-file-must-not-reach-live\n' > "${part_src}/artifacts/partial-leak.txt"
+	python3 - "${part_src}/artifacts/big.bin" <<'PYEOF'
+import sys
+with open(sys.argv[1], "wb") as f:
+    f.write(bytes((i * 31) & 0xff for i in range(65536)))
+PYEOF
+	tar -C "$part_src" -czf "${bad_art_snap}/artifacts.full.tar.gz" artifacts
+	python3 - "${bad_art_snap}/artifacts.full.tar.gz" "${bad_art_snap}/artifacts.tar.gz" <<'PYEOF'
+import sys
+data = open(sys.argv[1], "rb").read()
+# Keep header + first member but truncate mid-second-member and corrupt trailing bytes.
+cut = max(200, len(data) // 2)
+with open(sys.argv[2], "wb") as f:
+    f.write(data[:cut] + b"\xff\x00\xfe\x01corrupt")
+PYEOF
+	rm -f "${bad_art_snap}/artifacts.full.tar.gz"
+	(cd "$bad_art_snap" && sha256sum agent.db artifacts.tar.gz > SHA256SUMS)
+	if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$data_dir" restore "$bad_art_snap" >/dev/null 2>&1; then
+		fail "backup-restore.sh restore succeeded with truncated mid-extract artifacts.tar.gz"
+	fi
 	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")" = "1" ] || fail "PREPARE failure lost committed-after-safety-snapshot row"
 	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='pre-race-live-row';")" = "1" ] || fail "PREPARE failure lost pre-race-live-row"
+	[ "$(cat "${data_dir}/artifacts/keep.txt")" = "live-keep-attachment" ] || fail "PREPARE extract failure altered live artifacts/keep.txt"
+	[ ! -e "${data_dir}/artifacts/partial-leak.txt" ] || fail "truncated archive installed partial attachment into live artifacts/"
+	[ ! -e "${data_dir}/artifacts/big.bin" ] || fail "truncated archive installed partial big.bin into live artifacts/"
 	[ ! -e "${data_dir}/.maintenance.lock" ] || fail "maintenance lock left behind after PREPARE failure"
+	[ ! -e "${data_dir}/.restore-state" ] || fail ".restore-state left behind after PREPARE failure"
 
 	# 6c. Crash-safety & fault-injection suite for backup-restore.sh (DB + WAL/SHM + artifacts + skills + perms).
 	cs_data="${TMP_ROOT}/crash-data"
@@ -347,6 +379,50 @@ SHIM
 		[ ! -e "${cs_data}/.maintenance.lock" ] || fail "${label}: .maintenance.lock still present"
 		[ ! -e "${cs_data}/.restore-state" ] || fail "${label}: .restore-state still present"
 	}
+
+	# 6c-0. Explicit staging copy, archive extraction, and ENOSPC-style disk/journal write failures
+	# before and after swap (both real failing sqlite3 staging shim and explicit hooks).
+	enospc_sql_shim="${TMP_ROOT}/enospc-sqlite-shim"
+	mkdir -p "$enospc_sql_shim"
+	cat > "${enospc_sql_shim}/sqlite3" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in
+		*.restore-state/stage/agent.db*)
+			printf '' > "$(printf '%s' "$arg" | sed "s/^\\.backup '//; s/'$//")" 2>/dev/null || true
+			echo "Error: database or disk is full (simulated ENOSPC)" >&2
+			exit 1
+			;;
+	esac
+done
+exec "$REAL_SQLITE3" "$@"
+SHIM
+	chmod 0755 "${enospc_sql_shim}/sqlite3"
+	if REAL_SQLITE3="$sqlite3_real" PATH="${enospc_sql_shim}:${PATH}" sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "backup-restore.sh succeeded despite ENOSPC failure during staging DB copy"
+	fi
+	assert_cs_live_intact "sqlite3 staging DB copy ENOSPC"
+
+	for fault in journal_write:PREPARE stage_db_copy stage_artifacts_extract stage_skills_extract journal_write:SWAPPING journal_write:VERIFYING; do
+		if NEW_AGENT_RESTORE_INJECT_FAIL="$fault" sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+			fail "backup-restore.sh succeeded despite injected fault ${fault}"
+		fi
+		assert_cs_live_intact "backup-restore fault ${fault}"
+	done
+
+	# Post-swap failure where rollback itself hits a disk-write error MUST retain lock, journal,
+	# orig/, and safety backup with explicit operator instructions, then recover idempotently once cleared.
+	rb_err="${TMP_ROOT}/cs-rollback-enospc.err"
+	if NEW_AGENT_RESTORE_INJECT_FAIL=after_swap_db NEW_AGENT_ROLLBACK_INJECT_FAIL=rollback_write sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" 2>"$rb_err"; then
+		fail "backup-restore.sh succeeded despite post-swap + rollback write failure"
+	fi
+	[ -f "${cs_data}/.maintenance.lock" ] || fail "failed rollback must retain .maintenance.lock"
+	[ -f "${cs_data}/.restore-state/journal" ] || fail "failed rollback must retain restore journal"
+	[ -f "${cs_data}/.restore-state/orig/agent.db" ] || fail "failed rollback must retain orig/agent.db"
+	grep -q "Operator recovery steps:" "$rb_err" || fail "failed rollback did not print operator recovery instructions"
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
+	assert_cs_live_intact "idempotent recovery after rollback_write ENOSPC"
 
 	# 6c-1. Injected mid-swap disk/write failure after DB swap rolls back cleanly.
 	if NEW_AGENT_RESTORE_INJECT_FAIL=after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
@@ -518,39 +594,132 @@ EOF
 	printf 'NEW_AGENT_ADDR=127.0.0.1:8080\nENV_TAG=snap-v1\n' > "${alp_snap}/new-agent.env"
 	(cd "$alp_snap" && sha256sum agent.db artifacts.tar.gz skills.tar.gz new-agent.env > SHA256SUMS)
 
-	# 6d-1. SIGTERM after DB swap rolls back DB, artifacts, skills, and env cleanly.
-	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
-	if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL=term:after_swap_db NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
-		fail "restore-alpine-arm64.sh succeeded despite SIGTERM after_swap_db"
-	fi
-	if [ "$(id -u)" -ne 0 ]; then sudo -n chown -R "$(id -u):$(id -g)" "$alp_data" "$alp_safety" "$alp_env_dir" 2>/dev/null || true; fi
-	[ "$(sqlite3 "${alp_data}/agent.db" "SELECT v FROM cfg WHERE k='state';")" = "live-v2" ] || fail "Alpine SIGTERM rollback lost live DB"
-	[ "$(cat "${alp_data}/artifacts/doc.txt")" = "live-art-v2" ] || fail "Alpine SIGTERM rollback lost live artifacts"
-	[ "$(cat "${alp_data}/skills/sk.md")" = "live-skill-v2" ] || fail "Alpine SIGTERM rollback lost live skills"
-	grep -q 'ENV_TAG=live-v2' "$alp_env" || fail "Alpine SIGTERM rollback lost live env"
+	assert_alp_live_intact() {
+		label="$1"
+		if [ "$(id -u)" -ne 0 ]; then
+			sudo -n chown -R "$(id -u):$(id -g)" "$alp_data" "$alp_safety" "$alp_env_dir" 2>/dev/null || true
+		fi
+		[ -f "${alp_data}/agent.db" ] || fail "${label}: live Alpine agent.db missing"
+		[ "$(sqlite3 "${alp_data}/agent.db" "SELECT v FROM cfg WHERE k='state';")" = "live-v2" ] || fail "${label}: live Alpine DB not preserved"
+		[ "$(cat "${alp_data}/artifacts/doc.txt")" = "live-art-v2" ] || fail "${label}: live Alpine artifacts/doc.txt not preserved"
+		[ ! -e "${alp_data}/artifacts/partial-leak.txt" ] || fail "${label}: partial extracted artifact leaked into live Alpine artifacts/"
+		[ ! -e "${alp_data}/artifacts/partial-copy.txt" ] || fail "${label}: partial copied artifact leaked into live Alpine artifacts/"
+		[ "$(cat "${alp_data}/skills/sk.md")" = "live-skill-v2" ] || fail "${label}: live Alpine skills/sk.md not preserved"
+		grep -q 'ENV_TAG=live-v2' "$alp_env" || fail "${label}: live Alpine env not preserved"
+		[ "$(stat -c '%a' "$alp_env")" = "600" ] || fail "${label}: live Alpine env mode changed from 600"
+		[ "$(stat -c '%a' "${alp_data}/agent.db")" = "640" ] || fail "${label}: live Alpine agent.db mode changed from 640"
+		[ "$(stat -c '%a' "${alp_data}/artifacts")" = "750" ] || fail "${label}: live Alpine artifacts mode changed from 750"
+		[ "$(stat -c '%a' "${alp_data}/skills")" = "750" ] || fail "${label}: live Alpine skills mode changed from 750"
+		[ ! -e "${alp_data}/.maintenance.lock" ] || fail "${label}: .maintenance.lock still present"
+		[ ! -e "${alp_data}/.restore-state" ] || fail "${label}: .restore-state still present"
+		[ ! -e "${alp_env}.restoring" ] || fail "${label}: stale ${alp_env}.restoring left behind"
+	}
 
-	# 6d-2. SIGKILL after artifacts swap -> --recover restores DB + artifacts + skills + env, and rerun is idempotent!
+	# 6d-0. Pre-swap & post-swap copy, extraction, and ENOSPC journal/staging write failures for Alpine restore.
+	# 6d-0a: Real sqlite3 staging ENOSPC shim on Alpine restore.
 	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
-	if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_artifacts NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
-		fail "restore-alpine-arm64.sh succeeded despite SIGKILL after_swap_artifacts"
+	if run_alpine_restore REAL_SQLITE3="$sqlite3_real" PATH="${enospc_sql_shim}:${PATH}" NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+		fail "restore-alpine-arm64.sh succeeded despite sqlite3 staging ENOSPC"
 	fi
-	[ -f "${alp_data}/.maintenance.lock" ] || fail "Alpine SIGKILL should keep .maintenance.lock"
+	assert_alp_live_intact "Alpine sqlite3 staging ENOSPC"
+
+	# 6d-0b: Real cp failure (ENOSPC mid-copy) on a plain-directory backup (artifacts/ dir, not tarball).
+	alp_dir_snap="${TMP_ROOT}/alp-dir-snap"
+	mkdir -p "${alp_dir_snap}/artifacts" "${alp_dir_snap}/skills"
+	cp -p "${alp_snap}/agent.db" "${alp_dir_snap}/agent.db"
+	printf 'partial-copy-must-not-reach-live\n' > "${alp_dir_snap}/artifacts/partial-copy.txt"
+	printf 'snap-dir-skill\n' > "${alp_dir_snap}/skills/sk.md"
+	(cd "$alp_dir_snap" && sha256sum agent.db > SHA256SUMS)
+	cp_real="$(command -v cp)"
+	cp_enospc_shim="${TMP_ROOT}/cp-enospc-shim"
+	mkdir -p "$cp_enospc_shim"
+	cat > "${cp_enospc_shim}/cp" <<'SHIM'
+#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in
+		*.restore-state/stage/artifacts*)
+			printf 'partial\n' > "${arg%/}/partial-copy.txt" 2>/dev/null || true
+			echo "cp: error writing '${arg}': No space left on device" >&2
+			exit 1
+			;;
+	esac
+done
+exec "$REAL_CP" "$@"
+SHIM
+	chmod 0755 "${cp_enospc_shim}/cp"
+	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_dir_snap}"
+	if run_alpine_restore REAL_CP="$cp_real" PATH="${cp_enospc_shim}:${PATH}" NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+		fail "restore-alpine-arm64.sh succeeded despite cp ENOSPC during directory staging"
+	fi
+	assert_alp_live_intact "Alpine real cp ENOSPC staging"
+	if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL=stage_artifacts_copy NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+		fail "restore-alpine-arm64.sh succeeded despite stage_artifacts_copy failure"
+	fi
+	assert_alp_live_intact "Alpine stage_artifacts_copy"
+
+	# 6d-0c: Real truncated mid-extract artifacts.tar.gz on Alpine restore installs NO partial tree.
+	alp_bad_tar="${TMP_ROOT}/alp-bad-tar-snap"
+	mkdir -p "$alp_bad_tar"
+	cp -p "${alp_snap}/agent.db" "${alp_bad_tar}/agent.db"
+	cp -p "${bad_art_snap}/artifacts.tar.gz" "${alp_bad_tar}/artifacts.tar.gz"
+	(cd "$alp_bad_tar" && sha256sum agent.db artifacts.tar.gz > SHA256SUMS)
+	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_bad_tar}"
+	if run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+		fail "restore-alpine-arm64.sh succeeded with truncated artifacts.tar.gz"
+	fi
+	assert_alp_live_intact "Alpine truncated tar extraction"
+
+	# 6d-0d: Explicit journal write, staging copy, extraction, and post-swap journal failures on Alpine.
+	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
+	for fault in journal_write:PREPARE stage_db_copy stage_artifacts_extract stage_skills_extract stage_env_copy journal_write:SWAPPING journal_write:VERIFYING; do
+		if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL="$fault" NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+			fail "restore-alpine-arm64.sh succeeded despite injected fault ${fault}"
+		fi
+		assert_alp_live_intact "Alpine fault ${fault}"
+	done
+
+	# 6d-0e: Post-swap rollback disk-write failure on Alpine retains lock/journal/safety and recovers idempotently.
+	alp_rb_err="${TMP_ROOT}/alp-rollback-enospc.err"
+	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
+	if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL=after_swap_db NEW_AGENT_ROLLBACK_INJECT_FAIL=rollback_write NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" 2>"$alp_rb_err"; then
+		fail "restore-alpine-arm64.sh succeeded despite post-swap + rollback write failure"
+	fi
+	[ -f "${alp_data}/.maintenance.lock" ] || fail "Alpine failed rollback must retain .maintenance.lock"
 	if [ "$(id -u)" -eq 0 ]; then
-		[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine SIGKILL should keep restore journal"
+		[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine failed rollback must retain journal"
 	else
-		sudo -n test -f "${alp_data}/.restore-state/journal" || fail "Alpine SIGKILL should keep restore journal"
+		sudo -n test -f "${alp_data}/.restore-state/journal" || fail "Alpine failed rollback must retain journal"
 	fi
+	grep -q "Operator recovery steps:" "$alp_rb_err" || fail "Alpine failed rollback did not print operator instructions"
 	ALPINE_ARGS="--allow-non-arm64 --recover"
 	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
-	# Idempotent second --recover
 	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
-	if [ "$(id -u)" -ne 0 ]; then sudo -n chown -R "$(id -u):$(id -g)" "$alp_data" "$alp_safety" "$alp_env_dir" 2>/dev/null || true; fi
-	[ "$(sqlite3 "${alp_data}/agent.db" "SELECT v FROM cfg WHERE k='state';")" = "live-v2" ] || fail "Alpine --recover did not restore live DB"
-	[ "$(cat "${alp_data}/artifacts/doc.txt")" = "live-art-v2" ] || fail "Alpine --recover did not restore live artifacts"
-	[ "$(cat "${alp_data}/skills/sk.md")" = "live-skill-v2" ] || fail "Alpine --recover did not restore live skills"
-	grep -q 'ENV_TAG=live-v2' "$alp_env" || fail "Alpine --recover did not restore live env"
-	[ "$(stat -c '%a' "$alp_env")" = "600" ] || fail "Alpine --recover did not preserve 0600 mode on env"
-	[ ! -e "${alp_data}/.maintenance.lock" ] || fail "Alpine --recover left .maintenance.lock behind"
+	assert_alp_live_intact "Alpine idempotent recovery after rollback_write ENOSPC"
+
+	# 6d-1 & 6d-2. Explicit SIGTERM and SIGKILL before & after every critical DB/asset/env swap boundary on Alpine.
+	for boundary in before_swap_db after_swap_db after_swap_artifacts after_swap_skills after_swap_env before_verify; do
+		ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
+		if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL="term:${boundary}" NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+			fail "restore-alpine-arm64.sh succeeded despite SIGTERM at ${boundary}"
+		fi
+		assert_alp_live_intact "Alpine term:${boundary}"
+
+		ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
+		if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL="kill:${boundary}" NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+			fail "restore-alpine-arm64.sh succeeded despite SIGKILL at ${boundary}"
+		fi
+		[ -f "${alp_data}/.maintenance.lock" ] || fail "Alpine SIGKILL at ${boundary} should keep .maintenance.lock"
+		if [ "$(id -u)" -eq 0 ]; then
+			[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine SIGKILL at ${boundary} should keep restore journal"
+		else
+			sudo -n test -f "${alp_data}/.restore-state/journal" || fail "Alpine SIGKILL at ${boundary} should keep restore journal"
+		fi
+		ALPINE_ARGS="--allow-non-arm64 --recover"
+		run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
+		# Idempotent second --recover
+		run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
+		assert_alp_live_intact "Alpine recover after kill:${boundary}"
+	done
 
 	# 6d-3. Clean Alpine restore with --restore-env replaces DB + artifacts + skills + env atomically.
 	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"

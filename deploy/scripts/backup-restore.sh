@@ -226,12 +226,28 @@ inject_fault() {
 	return 0
 }
 
+inject_rollback_fault() {
+	point="$1"
+	inj="${NEW_AGENT_ROLLBACK_INJECT_FAIL:-}"
+	[ -n "$inj" ] || return 0
+	if [ "$inj" = "$point" ]; then
+		echo "injected rollback fault at ${point} (simulated ENOSPC/disk write error)" >&2
+		return 1
+	fi
+	return 0
+}
+
 write_journal() {
 	j_phase="$1"
 	mkdir -p "$STATE_DIR"
 	chmod 0700 "$STATE_DIR"
 	tmp_j="${JOURNAL_FILE}.tmp.$$"
-	cat > "$tmp_j" <<EOF
+	if ! inject_fault "journal_write:${j_phase}"; then
+		rm -f "$tmp_j"
+		echo "error: failed writing restore journal for phase ${j_phase} (disk write error)" >&2
+		return 1
+	fi
+	if ! cat > "$tmp_j" <<EOF
 PHASE=${j_phase}
 PID=$$
 HAD_DB=${HAD_DB}
@@ -250,6 +266,11 @@ SKILLS_MODE=${SKILLS_MODE}
 SKILLS_OWNER=${SKILLS_OWNER}
 PRE_DIR=${PRE_DIR}
 EOF
+	then
+		rm -f "$tmp_j"
+		echo "error: failed writing restore journal temp file for phase ${j_phase}" >&2
+		return 1
+	fi
 	chmod 0600 "$tmp_j"
 	mv -f "$tmp_j" "$JOURNAL_FILE"
 }
@@ -337,6 +358,10 @@ recover_from_journal() {
 		SWAPPING|VERIFYING)
 			if ! check_no_active_db_process "$DB_PATH"; then
 				print_manual_recovery_instructions "active DB process prevents safe rollback"
+				return 1
+			fi
+			if ! inject_rollback_fault "rollback_write"; then
+				print_manual_recovery_instructions "rollback disk/write failure while preparing recovery state"
 				return 1
 			fi
 			mkdir -p "${STATE_DIR}/failed"
@@ -679,11 +704,15 @@ case "$ACTION" in
 			sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${PRE_DIR}/agent.db'"
 			check_integrity "${PRE_DIR}/agent.db"
 		fi
+		inject_fault "stage_db_copy"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 		sqlite3 "${RESTORE_SRC}/agent.db" ".timeout 10000" ".backup '${STATE_DIR}/stage/agent.db'"
 		check_integrity "${STATE_DIR}/stage/agent.db"
 		apply_mode_owner "${STATE_DIR}/stage/agent.db" "$DB_MODE" "$DB_OWNER"
 
 		if [ "$HAS_STAGE_ARTIFACTS" -eq 1 ]; then
+			inject_fault "stage_artifacts_extract"
+			[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 			tar -C "${STATE_DIR}/stage" -xzf "${RESTORE_SRC}/artifacts.tar.gz"
 			if [ ! -d "${STATE_DIR}/stage/artifacts" ]; then
 				echo "error: staged artifacts.tar.gz did not extract an artifacts/ directory" >&2
@@ -692,6 +721,8 @@ case "$ACTION" in
 			apply_mode_owner "${STATE_DIR}/stage/artifacts" "$ART_MODE" "$ART_OWNER"
 		fi
 		if [ "$HAS_STAGE_SKILLS" -eq 1 ]; then
+			inject_fault "stage_skills_extract"
+			[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 			tar -C "${STATE_DIR}/stage" -xzf "${RESTORE_SRC}/skills.tar.gz"
 			if [ ! -d "${STATE_DIR}/stage/skills" ]; then
 				echo "error: staged skills.tar.gz did not extract a skills/ directory" >&2
@@ -757,6 +788,9 @@ case "$ACTION" in
 			mv "${STATE_DIR}/stage/skills" "$SKILLS_DIR"
 			apply_mode_owner "$SKILLS_DIR" "$SKILLS_MODE" "$SKILLS_OWNER"
 		fi
+
+		inject_fault "after_swap_skills"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 
 		# Phase 3: VERIFYING
 		write_journal "VERIFYING"

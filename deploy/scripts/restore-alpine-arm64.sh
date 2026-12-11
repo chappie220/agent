@@ -228,12 +228,28 @@ STATE_DIR="${DATA_DIR}/.restore-state"
 JOURNAL_FILE="${STATE_DIR}/journal"
 SAFETY_DIR=""
 
+inject_rollback_fault() {
+	point="$1"
+	inj="${NEW_AGENT_ROLLBACK_INJECT_FAIL:-}"
+	[ -n "$inj" ] || return 0
+	if [ "$inj" = "$point" ]; then
+		echo "injected rollback fault at ${point} (simulated ENOSPC/disk write error)" >&2
+		return 1
+	fi
+	return 0
+}
+
 write_journal() {
 	j_phase="$1"
 	mkdir -p "$STATE_DIR"
 	chmod 0700 "$STATE_DIR"
 	tmp_j="${JOURNAL_FILE}.tmp.$$"
-	cat > "$tmp_j" <<EOF
+	if ! inject_fault "journal_write:${j_phase}"; then
+		rm -f "$tmp_j"
+		echo "error: failed writing Alpine restore journal for phase ${j_phase} (disk write error)" >&2
+		return 1
+	fi
+	if ! cat > "$tmp_j" <<EOF
 PHASE=${j_phase}
 PID=$$
 HAD_DB=${HAD_DB}
@@ -254,6 +270,11 @@ SERVICE_GROUP=${SERVICE_GROUP}
 ENV_FILE=${ENV_FILE}
 SAFETY_DIR=${SAFETY_DIR}
 EOF
+	then
+		rm -f "$tmp_j"
+		echo "error: failed writing Alpine restore journal temp file for phase ${j_phase}" >&2
+		return 1
+	fi
 	chmod 0600 "$tmp_j"
 	mv -f "$tmp_j" "$JOURNAL_FILE"
 }
@@ -344,6 +365,10 @@ recover_from_journal() {
 		SWAPPING|VERIFYING)
 			if ! check_no_active_db_process "$DB_PATH"; then
 				print_manual_recovery_instructions "active DB process prevents safe rollback"
+				return 1
+			fi
+			if ! inject_rollback_fault "rollback_write"; then
+				print_manual_recovery_instructions "rollback disk/write failure while preparing recovery state"
 				return 1
 			fi
 			mkdir -p "${STATE_DIR}/failed"
@@ -648,6 +673,8 @@ if [ "$HAD_ENV" -eq 1 ]; then
 	chmod 0600 "${STATE_DIR}/orig/new-agent.env"
 fi
 
+inject_fault "stage_db_copy"
+[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 sqlite3 "${BACKUP_DIR}/agent.db" ".timeout 10000" ".backup '${STATE_DIR}/stage/agent.db'"
 check_integrity "${STATE_DIR}/stage/agent.db"
 chown "${SERVICE_USER}:${SERVICE_GROUP}" "${STATE_DIR}/stage/agent.db"
@@ -655,12 +682,16 @@ chmod "$DB_MODE" "${STATE_DIR}/stage/agent.db"
 
 if [ "$HAS_STAGE_ARTIFACTS" -eq 1 ]; then
 	if [ -f "${BACKUP_DIR}/artifacts.tar.gz" ]; then
+		inject_fault "stage_artifacts_extract"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 		tar -C "${STATE_DIR}/stage" -xzf "${BACKUP_DIR}/artifacts.tar.gz"
 		if [ ! -d "${STATE_DIR}/stage/artifacts" ]; then
 			echo "error: staged artifacts.tar.gz did not extract an artifacts/ directory" >&2
 			exit 1
 		fi
 	else
+		inject_fault "stage_artifacts_copy"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 		mkdir -p "${STATE_DIR}/stage/artifacts"
 		cp -R "${BACKUP_DIR}/artifacts/." "${STATE_DIR}/stage/artifacts/"
 	fi
@@ -670,12 +701,16 @@ fi
 
 if [ "$HAS_STAGE_SKILLS" -eq 1 ]; then
 	if [ -f "${BACKUP_DIR}/skills.tar.gz" ]; then
+		inject_fault "stage_skills_extract"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 		tar -C "${STATE_DIR}/stage" -xzf "${BACKUP_DIR}/skills.tar.gz"
 		if [ ! -d "${STATE_DIR}/stage/skills" ]; then
 			echo "error: staged skills.tar.gz did not extract a skills/ directory" >&2
 			exit 1
 		fi
 	else
+		inject_fault "stage_skills_copy"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 		mkdir -p "${STATE_DIR}/stage/skills"
 		cp -R "${BACKUP_DIR}/skills/." "${STATE_DIR}/stage/skills/"
 	fi
@@ -684,6 +719,8 @@ if [ "$HAS_STAGE_SKILLS" -eq 1 ]; then
 fi
 
 if [ "$HAS_STAGE_ENV" -eq 1 ]; then
+	inject_fault "stage_env_copy"
+	[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 	mkdir -p "$(dirname "$ENV_FILE")"
 	install -m 0600 -o root -g root "${BACKUP_DIR}/new-agent.env" "${ENV_FILE}.restoring"
 fi
@@ -743,11 +780,17 @@ if [ "$HAS_STAGE_SKILLS" -eq 1 ]; then
 	mv "${STATE_DIR}/stage/skills" "$SKILLS_DIR"
 fi
 
+inject_fault "after_swap_skills"
+[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
+
 if [ "$HAS_STAGE_ENV" -eq 1 ]; then
 	mv -f "${ENV_FILE}.restoring" "$ENV_FILE"
 	chown root:root "$ENV_FILE"
 	chmod 0600 "$ENV_FILE"
 fi
+
+inject_fault "after_swap_env"
+[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 
 # Phase 3: VERIFYING
 write_journal "VERIFYING"
