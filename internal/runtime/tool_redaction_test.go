@@ -48,7 +48,7 @@ func TestRealToolSecretsAreRedactedInNextModelRequest(t *testing.T) {
 		"api_key": configSecret,
 		"nested":  encode(map[string]string{"api_key": nestedSecret, "public": "nested-config-marker"}),
 	})
-	cookieLine := "Cookie: sid=" + firstCookie + "; csrf=" + secondCookie
+	cookieLine := `Cookie: "sid=` + firstCookie + `"; csrf=` + secondCookie
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Query().Get("token") != fetchSecret {
 			t.Error("HTTP tool did not receive its original token")
@@ -145,6 +145,10 @@ func TestRealToolSecretsAreRedactedInNextModelRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertClean("SQLite event payloads", encode(events))
+	ledger, err := st.GetTaskBudgetLedger(ctx, task.ID)
+	if err != nil || ledger.UnknownCostTurns != 6 || ledger.EstimatedCostTurns != 0 {
+		t.Fatalf("missing provider costs were not accounted for as unknown: %+v err=%v", ledger, err)
+	}
 	written, err := os.ReadFile(filepath.Join(workspace, "config.json"))
 	if err != nil || string(written) != configJSON {
 		t.Fatalf("file_write did not preserve original execution data: %v", err)

@@ -203,6 +203,14 @@ func (s *Store) GetTaskBudgetLedger(ctx context.Context, taskID string) (domain.
 		_ = tx.Rollback()
 		return domain.TaskBudgetLedger{}, err
 	}
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(CASE WHEN cost_status = 'estimated' THEN steps ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN cost_status = 'unknown' THEN steps ELSE 0 END), 0)
+		FROM task_budget_entries WHERE root_task_id = ? AND entry_kind IN ('model_usage', 'historical_usage')`, root.ID).
+		Scan(&l.EstimatedCostTurns, &l.UnknownCostTurns); err != nil {
+		_ = tx.Rollback()
+		return domain.TaskBudgetLedger{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return domain.TaskBudgetLedger{}, err
 	}
@@ -221,10 +229,22 @@ func (s *Store) RecordBudgetUsage(
 	tokens int64,
 	costUSD float64,
 ) (domain.TaskBudgetLedger, bool, error) {
-	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, entryKind, steps, toolCalls, tokens, costUSD, "")
+	costStatus := ""
+	if entryKind == budgetEntryModelUsage {
+		costStatus = "unknown"
+		if costUSD > 0 {
+			costStatus = "confirmed"
+		}
+	}
+	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, entryKind, steps, toolCalls, tokens, costUSD, costStatus)
 }
 
 func (s *Store) RecordModelBudgetUsage(ctx context.Context, taskID, idempotencyKey string, tokens int64, costUSD float64, costStatus string) (domain.TaskBudgetLedger, bool, error) {
+	switch costStatus {
+	case "confirmed", "estimated", "unknown":
+	default:
+		return domain.TaskBudgetLedger{}, false, fmt.Errorf("%w: invalid model cost status", ErrInvalidInput)
+	}
 	return s.recordBudgetUsage(ctx, taskID, idempotencyKey, budgetEntryModelUsage, 1, 0, tokens, costUSD, costStatus)
 }
 
@@ -708,7 +728,7 @@ func settleChildReservationTx(ctx context.Context, tx *sql.Tx, childID string, n
 
 	// If parent is itself a non-root subtask with an unsettled reservation, return unused
 	// capacity to parent's reservation (root.reserved stays invariant).
-	if parentID != "" && parentID != rootID {
+	if parentID != "" && parentID != rootID && !strings.HasPrefix(resKey, "legacy-reserve:") {
 		res, uerr := tx.ExecContext(ctx, `
 			UPDATE task_budget_entries
 			SET rem_steps = rem_steps + ?,

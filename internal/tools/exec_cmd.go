@@ -469,7 +469,7 @@ func (t *execCmdTool) Execute(ctx context.Context, tc ToolContext, argsJSON stri
 		}
 	}
 
-	boundedCombined := review.RedactSecrets(truncateBytesWithMarker(combined.String(), capBytes, "\n...[output truncated]"))
+	boundedCombined := truncateBytesWithMarker(review.RedactSecrets(combined.String()), capBytes, "\n...[output truncated]")
 	toolOut := truncateBytesWithMarker(boundedCombined, MaxToolOutputBytes, "\n...[truncated]")
 
 	var artIDs []string

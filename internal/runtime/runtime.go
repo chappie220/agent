@@ -47,6 +47,7 @@ type SubmitGoalInput struct {
 }
 
 type Runtime struct {
+	controlMu   sync.Mutex
 	cfg         config.Config
 	store       *store.Store
 	tools       *tools.Runner
@@ -401,6 +402,9 @@ func (r *Runtime) SubmitGoal(ctx context.Context, in SubmitGoalInput) (domain.Ta
 }
 
 func (r *Runtime) ControlTask(ctx context.Context, taskID, action, instruction string) (domain.Task, error) {
+	r.controlMu.Lock()
+	defer r.controlMu.Unlock()
+
 	action = strings.TrimSpace(strings.ToLower(action))
 	instruction = strings.TrimSpace(instruction)
 

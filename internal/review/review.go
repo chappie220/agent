@@ -137,8 +137,8 @@ var (
 	reAWSAccessKey      = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
 	reSensitiveQuery    = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password|passwd|key|sig|signature|auth|jwt|credential)=)([^&#\s"'<>}\]]+)`)
 	reJSONString        = regexp.MustCompile(`"(?:\\.|[^"\\])*"`)
-	reCookieHeader      = regexp.MustCompile(`(?im)(\b(?:set-)?cookie[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'[^'\r\n]*'|[^\r\n"']+)`)
-	reQuotedSensitiveKV = regexp.MustCompile(`(?i)((?:"|')([a-z0-9_-]+)(?:"|')\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^'\r\n]*'|[^\s,}\]]+)`)
+	reCookieHeader      = regexp.MustCompile(`(?i)(\b(?:set-)?cookie[ \t]*[:=][ \t]*)[^\r\n]+`)
+	reQuotedSensitiveKV = regexp.MustCompile(`(?i)((?:"|')([a-z0-9_-]+)(?:"|')\s*[:=]\s*)("(?:\\.|[^"\\\r\n])*"?|'[^'\r\n]*'?|[^\s,}\]]+)`)
 
 	reSensitiveKV      = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|secret|authorization|x[_-]?api[_-]?key|cookie|set[_-]?cookie)\b\s*[:=]\s*["']?)(\[REDACTED[^\]]*\]|[^\s"',;}\]]+)`)
 	reSensitiveKeyName = regexp.MustCompile(`(?i)(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|secret|token|authorization|private[_-]?key|x[_-]?api[_-]?key|cookie|set[_-]?cookie|credential)$`)

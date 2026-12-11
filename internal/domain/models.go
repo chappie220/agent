@@ -89,6 +89,8 @@ type TaskBudgetLedger struct {
 	UsedToolCalls      int       `json:"used_tool_calls"`
 	UsedTokens         int64     `json:"used_tokens"`
 	UsedCostUSD        float64   `json:"used_cost_usd"`
+	EstimatedCostTurns int       `json:"estimated_cost_turns,omitempty"`
+	UnknownCostTurns   int       `json:"unknown_cost_turns,omitempty"`
 	ReservedSteps      int       `json:"reserved_steps"`
 	ReservedToolCalls  int       `json:"reserved_tool_calls"`
 	ReservedTokens     int64     `json:"reserved_tokens"`

@@ -1345,8 +1345,11 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 		return ControlResult{}, err
 	}
 	if task.Status == domain.TaskCancelled || task.Status == domain.TaskPaused {
-		_, _ = tx.ExecContext(ctx, `UPDATE runs SET status = ?, finished_at = ? WHERE task_id = ? AND finished_at = ''`,
-			string(task.Status), nowStr(now), task.ID)
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET status = ?, finished_at = ? WHERE task_id = ? AND finished_at = ''`,
+			string(task.Status), nowStr(now), task.ID); err != nil {
+			_ = tx.Rollback()
+			return ControlResult{}, err
+		}
 	} else if supersededRunning {
 		_, _ = tx.ExecContext(ctx, `UPDATE runs SET status = ?, error = 'superseded by user steering', finished_at = ? WHERE task_id = ? AND finished_at = ''`,
 			string(domain.RunCancelled), nowStr(now), task.ID)

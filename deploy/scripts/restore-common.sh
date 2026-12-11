@@ -432,10 +432,6 @@ check_stale_or_active_lock() (
 			print_manual_recovery_instructions "invalid journal or restore source does not match"
 			exit 1
 		fi
-		if pid_is_alive "$(read_journal_val PID)"; then
-			echo "error: restore process is active for $DATA_DIR" >&2
-			exit 1
-		fi
 		exit 2
 	fi
 	if restore_exists "$MAINT_LOCK" || restore_exists "$STATE_DIR"; then
@@ -502,17 +498,6 @@ get_file_mode() {
 		[0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) printf '%s' "$m" ;;
 		*) printf '%s' "$fallback" ;;
 	esac
-}
-
-pid_is_alive() {
-	p="$1"
-	case "$p" in
-		''|*[!0-9]*) return 1 ;;
-	esac
-	if [ -d "/proc/${p}" ]; then
-		return 0
-	fi
-	kill -0 "$p" 2>/dev/null
 }
 
 check_no_active_db_process() {

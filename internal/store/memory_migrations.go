@@ -233,7 +233,10 @@ func (s *Store) migrateQuarantinedMemoryTx(ctx context.Context, tx *sql.Tx, in M
 
 	switch resolution {
 	case "keep":
-		// Keep existing active target memory untouched; supersede the quarantined source record.
+		if len(conflicts) > 1 {
+			return MigrateMemoryResult{}, domain.Event{}, fmt.Errorf("%w: multiple active versions exist in this scope; fetch the latest preview and use replace or merge", ErrRevisionConflict)
+		}
+		// Keep the active target version and supersede the quarantined source.
 		kept := conflicts[0]
 		resultMem = kept
 		if _, err := tx.ExecContext(ctx, `UPDATE memories SET superseded_by = ?, updated_at = ? WHERE id = ?`, kept.ID, nowStr(now), oldMem.ID); err != nil {

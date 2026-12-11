@@ -196,11 +196,11 @@ func (s *Store) CreateMemory(ctx context.Context, in CreateMemoryInput) (domain.
 	now := time.Now().UTC()
 	version := 1
 	var oldIDs []string
-	if key != "" && in.ReplaceExistingKey {
+	if key != "" && (in.ReplaceExistingKey || (category == "preference" && !IsQuarantinedMemoryScope(scope))) {
 		rows, qerr := tx.QueryContext(ctx, `
 			SELECT id, version FROM memories
-			WHERE scope = ? AND key_name = ? AND deleted = 0 AND superseded_by = ''
-			ORDER BY version DESC`, scope, key)
+			WHERE scope = ? AND key_name = ? AND deleted = 0 AND superseded_by = '' AND (? OR category = ?)
+			ORDER BY version DESC`, scope, key, in.ReplaceExistingKey, category)
 		if qerr != nil {
 			_ = tx.Rollback()
 			return domain.Memory{}, qerr

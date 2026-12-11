@@ -136,13 +136,17 @@ func reconcileHistoricalTree(ctx context.Context, tx *sql.Tx, rootID string, now
 		}
 	}
 
+	pauseReasons := make(map[string]string)
 	for _, task := range tasks {
 		effective := usageAmount(task.Usage)
 		var modelSteps, toolCalls int
+		var validUsage bool
 		if err := tx.QueryRowContext(ctx, `
 			SELECT (SELECT count(*) FROM steps WHERE task_id = ? AND kind = 'model'),
-			       (SELECT count(*) FROM tool_invocations WHERE task_id = ?)`,
-			task.ID, task.ID).Scan(&modelSteps, &toolCalls); err != nil {
+			       (SELECT count(*) FROM tool_invocations WHERE task_id = ?),
+			       CASE WHEN json_valid(usage_json) THEN json_type(usage_json) = 'object' ELSE 0 END
+			FROM tasks WHERE id = ?`, task.ID, task.ID, task.ID).
+			Scan(&modelSteps, &toolCalls, &validUsage); err != nil {
 			return err
 		}
 		accounted, err := totaledBudgetEntries(ctx, tx, "task_id", task.ID)
@@ -169,10 +173,13 @@ func reconcileHistoricalTree(ctx context.Context, tx *sql.Tx, rootID string, now
 			}
 		}
 
+		unreliable := !validUsage || modelSteps > reliableSteps || (missing.steps > 0 && (effective.tokens == 0 || effective.cost == 0))
 		if isTerminalTaskStatus(task.Status) {
+			if unreliable {
+				pauseReasons[rootID] = "Completed task history has incomplete model usage; review the ledger before resuming"
+			}
 			continue
 		}
-		unreliable := modelSteps > reliableSteps || (missing.steps > 0 && (effective.tokens == 0 || effective.cost == 0))
 		if task.ParentTaskID != "" && task.Status != domain.TaskReconcilePending {
 			var priorReservations int
 			if err := tx.QueryRowContext(ctx, `
@@ -188,9 +195,7 @@ func reconcileHistoricalTree(ctx context.Context, tx *sql.Tx, rootID string, now
 			}
 		}
 		if unreliable {
-			if err := pauseHistoricalBudgetTask(ctx, tx, task.ID, "Historical model usage is incomplete; review the ledger before resuming", now); err != nil {
-				return err
-			}
+			pauseReasons[task.ID] = "Historical model usage is incomplete; review the ledger before resuming"
 		}
 	}
 	_, err = tx.ExecContext(ctx, `
@@ -213,7 +218,14 @@ func reconcileHistoricalTree(ctx context.Context, tx *sql.Tx, rootID string, now
 		return err
 	}
 	if overcommitted {
-		return pauseHistoricalBudgetTask(ctx, tx, rootID, "Historical reservations exceed the shared task budget; review the ledger before resuming", now)
+		pauseReasons[rootID] = "Historical reservations exceed the shared task budget; review the ledger before resuming"
+	}
+	for _, task := range tasks {
+		if reason := pauseReasons[task.ID]; reason != "" {
+			if err := pauseHistoricalBudgetTask(ctx, tx, task.ID, reason, now); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -231,8 +243,8 @@ func insertHistoricalUsage(ctx context.Context, tx *sql.Tx, rootID, taskID, pare
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO task_budget_entries(idempotency_key, root_task_id, task_id, parent_task_id, entry_kind,
 			steps, tool_calls, tokens, cost_usd, settled, created_at, updated_at, cost_status)
-		VALUES (?, ?, ?, ?, 'historical_usage', ?, ?, ?, ?, 1, ?, ?, 'unknown')`,
-		prefix+taskID, rootID, taskID, parentID, amount.steps, amount.tools, amount.tokens, amount.cost, nowStr(now), nowStr(now))
+		VALUES (?, ?, ?, ?, 'historical_usage', ?, ?, ?, ?, 1, ?, ?, CASE WHEN ? > 0 THEN 'historical' ELSE 'unknown' END)`,
+		prefix+taskID, rootID, taskID, parentID, amount.steps, amount.tools, amount.tokens, amount.cost, nowStr(now), nowStr(now), amount.cost)
 	return err
 }
 

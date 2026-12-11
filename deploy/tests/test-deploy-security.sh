@@ -510,6 +510,35 @@ SHIM
 	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover
 	assert_cs_live_intact "second interruption during rollback"
 
+	# Simulate disk-full while copying the rolled-back database for independent
+	# integrity verification. The originals must remain usable on the retry.
+	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "expected an interrupted swap for rollback verification ENOSPC"
+	fi
+	rollback_cp_shim="${TMP_ROOT}/rollback-cp-shim"
+	mkdir "$rollback_cp_shim"
+	cat > "$rollback_cp_shim/cp" <<'SHIM'
+#!/bin/sh
+case "$2" in
+	*/rollback-verification/agent.db)
+		printf partial > "$2"
+		echo "No space left on device during rollback verification" >&2
+		exit 1
+		;;
+esac
+exec "$REAL_CP" "$@"
+SHIM
+	chmod 0755 "$rollback_cp_shim/cp"
+	if REAL_CP="$(command -v cp)" PATH="$rollback_cp_shim:$PATH" sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >"${TMP_ROOT}/rollback-cp.log" 2>&1; then
+		fail "recover reported success despite disk-full during rollback verification"
+	fi
+	grep -q 'No space left on device during rollback verification' "${TMP_ROOT}/rollback-cp.log" || fail "rollback verification ENOSPC was not exercised"
+	[ -f "$cs_journal" ] && [ -f "$cs_data/.maintenance.lock" ] && [ -f "$cs_data/agent.db" ] ||
+		fail "rollback ENOSPC removed the journal, lock, or restored original"
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover
+	assert_cs_live_intact "retry after rollback verification ENOSPC"
+
+
 	archive_extra="${TMP_ROOT}/archive-extra-db"
 	mkdir "$archive_extra"
 	cp "$cs_snap/agent.db" "$archive_extra/agent.db"

@@ -320,12 +320,15 @@ func (t *httpFetchTool) Execute(ctx context.Context, _ ToolContext, argsJSON str
 	if err != nil {
 		return ToolResult{}, sanitizeHTTPFetchErr("http_fetch read error", err)
 	}
+	output := review.RedactSecrets(string(body))
 	truncatedNote := ""
-	if int64(len(body)) > maxBytes {
-		body = body[:maxBytes]
+	if int64(len(body)) > maxBytes || int64(len(output)) > maxBytes {
+		if int64(len(output)) > maxBytes {
+			output = output[:maxBytes]
+		}
 		truncatedNote = "\n...[response truncated]"
 	}
-	return ToolResult{Output: fmt.Sprintf("HTTP %d\n%s%s", resp.StatusCode, string(body), truncatedNote)}, nil
+	return ToolResult{Output: fmt.Sprintf("HTTP %d\n%s%s", resp.StatusCode, output, truncatedNote)}, nil
 }
 
 func isBlockedFetchHostname(host string) bool {
