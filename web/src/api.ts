@@ -3,6 +3,8 @@ import type {
   AuthStatusResponse,
   CatchupPolicy,
   Memory,
+  MemoryMigrationPreview,
+  MemoryMigrationRecord,
   Message,
   ProviderConfig,
   Schedule,
@@ -73,11 +75,33 @@ export interface MessageHistoryPage {
   messages: Message[];
   has_more: boolean;
   next_before?: { created_at: string; id: string } | null;
+  next_after?: { created_at: string; id: string } | null;
 }
 
-export function getMessageHistory(sessionId = 'default', limit = 100, before?: { created_at: string; id: string }): Promise<MessageHistoryPage> {
+export function getMessageHistory(
+  sessionId = 'default',
+  limit = 100,
+  before?: { created_at: string; id: string },
+): Promise<MessageHistoryPage> {
   const params = new URLSearchParams({ session_id: sessionId, limit: String(limit) });
-  if (before) { params.set('before_created_at', before.created_at); params.set('before_id', before.id); }
+  if (before) {
+    params.set('before_created_at', before.created_at);
+    params.set('before_id', before.id);
+  }
+  return request<MessageHistoryPage>(`/api/messages?${params.toString()}`);
+}
+
+export function getMessageHistoryAfter(
+  sessionId = 'default',
+  limit = 100,
+  after: { created_at: string; id: string },
+): Promise<MessageHistoryPage> {
+  const params = new URLSearchParams({
+    session_id: sessionId,
+    limit: String(limit),
+    after_created_at: after.created_at,
+    after_id: after.id,
+  });
   return request<MessageHistoryPage>(`/api/messages?${params.toString()}`);
 }
 
@@ -269,11 +293,15 @@ export function listOrSearchMemories(params: {
   category?: string;
   scope?: string;
   limit?: number;
+  offset?: number;
   include_quarantined?: boolean;
-}): Promise<{ memories: Memory[] }> {
+}): Promise<{ memories: Memory[]; total?: number; has_more?: boolean; limit?: number; offset?: number }> {
   const sp = new URLSearchParams();
   if (params.include_quarantined) {
     sp.set('include_quarantined', 'true');
+    if (typeof params.offset === 'number' && params.offset > 0) {
+      sp.set('offset', String(params.offset));
+    }
   } else {
     if (params.session_id) sp.set('session_id', params.session_id);
     if (params.q) sp.set('q', params.q);
@@ -282,7 +310,9 @@ export function listOrSearchMemories(params: {
   }
   if (params.limit) sp.set('limit', String(params.limit));
   const qs = sp.toString();
-  return request<{ memories: Memory[] }>(`/api/memories${qs ? `?${qs}` : ''}`);
+  return request<{ memories: Memory[]; total?: number; has_more?: boolean; limit?: number; offset?: number }>(
+    `/api/memories${qs ? `?${qs}` : ''}`,
+  );
 }
 
 export function createMemory(payload: CreateMemoryPayload): Promise<{ memory: Memory }> {
@@ -303,11 +333,64 @@ export function correctMemory(
   });
 }
 
-export function migrateQuarantinedMemory(memoryId: string, targetSessionID: string, confirm: boolean): Promise<{ memory: Memory }> {
-  return request<{ memory: Memory }>(`/api/memories/${encodeURIComponent(memoryId)}/migrate`, {
-    method: 'POST',
-    body: JSON.stringify({ target_session_id: targetSessionID, confirm }),
-  });
+export function previewQuarantinedMemoryMigration(
+  memoryId: string,
+  targetSessionID: string,
+): Promise<MemoryMigrationPreview> {
+  const sp = new URLSearchParams({ target_session_id: targetSessionID });
+  return request<MemoryMigrationPreview>(
+    `/api/memories/${encodeURIComponent(memoryId)}/migrate/preview?${sp.toString()}`,
+  );
+}
+
+export function migrateQuarantinedMemory(
+  memoryId: string,
+  targetSessionID: string,
+  confirm: boolean,
+  conflictResolution?: 'keep' | 'replace' | 'merge',
+  mergedContent?: string,
+): Promise<{ memory: Memory; migration: MemoryMigrationRecord }> {
+  return request<{ memory: Memory; migration: MemoryMigrationRecord }>(
+    `/api/memories/${encodeURIComponent(memoryId)}/migrate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        target_session_id: targetSessionID,
+        confirm,
+        conflict_resolution: conflictResolution || undefined,
+        merged_content: mergedContent || undefined,
+      }),
+    },
+  );
+}
+
+export function listMemoryMigrations(
+  limit = 20,
+  offset = 0,
+): Promise<{ migrations: MemoryMigrationRecord[]; total: number; has_more: boolean }> {
+  const sp = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  return request<{ migrations: MemoryMigrationRecord[]; total: number; has_more: boolean }>(
+    `/api/memories/migrations?${sp.toString()}`,
+  );
+}
+
+export function correctMemoryMigration(
+  migrationId: string,
+  payload: {
+    action: 'undo' | 'reassign';
+    confirm: boolean;
+    target_session_id?: string;
+    conflict_resolution?: 'keep' | 'replace' | 'merge';
+    merged_content?: string;
+  },
+): Promise<{ migration: MemoryMigrationRecord; memory: Memory }> {
+  return request<{ migration: MemoryMigrationRecord; memory: Memory }>(
+    `/api/memories/migrations/${encodeURIComponent(migrationId)}/correct`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export function deleteMemory(memoryId: string): Promise<{ deleted: boolean; id: string }> {

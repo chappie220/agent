@@ -356,3 +356,58 @@ func TestContextBuilderConversationSessionHistoryAndToolPairBoundaries(t *testin
 		t.Fatalf("expected preserved tool-call/result pair in split-window context, got %+v", splitMsgs[1:])
 	}
 }
+
+func TestContextBuilderNeverInjectsContradictorySameKeyActivePreferences(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "agent.db"), filepath.Join(dir, "artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	scope := store.CanonicalSessionMemoryScope("pref-dedup")
+	// Seed two active preferences with the exact same (scope, category, key) and contradictory values
+	// (e.g. from legacy import or non-replacing writes).
+	if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category:           "preference",
+		Scope:              scope,
+		Key:                "response_language",
+		Content:            "OLD_PREF_ENGLISH: always respond in English for deployment summary",
+		Source:             "legacy_v1",
+		ReplaceExistingKey: false,
+	}); err != nil {
+		t.Fatalf("seed old pref: %v", err)
+	}
+	// Insert a second active row at higher version directly to simulate contradictory active rows.
+	now := time.Now().UTC().Add(time.Second).Format("2006-01-02T15:04:05.000000000Z")
+	if _, err := st.DB().ExecContext(ctx, `
+		INSERT INTO memories(id, category, scope, key_name, content, source, version, superseded_by, deleted, created_at, updated_at)
+		VALUES ('mem_new_pref_v2', 'preference', ?, 'response_language', 'NEW_PREF_CHINESE: always respond in Chinese for deployment summary', 'user_update', 2, '', 0, ?, ?)`,
+		scope, now, now,
+	); err != nil {
+		t.Fatalf("insert newer contradictory pref: %v", err)
+	}
+
+	task, _, err := st.CreateTask(ctx, store.CreateTaskInput{
+		SessionID: "pref-dedup",
+		Title:     "deployment summary",
+		Goal:      "Write a deployment summary",
+	})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+
+	b := New(st, "new-agent")
+	msgs, err := b.Build(ctx, task)
+	if err != nil || len(msgs) == 0 {
+		t.Fatalf("build context: len=%d err=%v", len(msgs), err)
+	}
+	sys := msgs[0].Content
+	if !strings.Contains(sys, "NEW_PREF_CHINESE") {
+		t.Fatalf("expected newest same-key active preference in system prompt:\n%s", sys)
+	}
+	if strings.Contains(sys, "OLD_PREF_ENGLISH") {
+		t.Fatalf("contradictory older same-key active preference MUST NOT be injected alongside newer version:\n%s", sys)
+	}
+}

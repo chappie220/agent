@@ -9,6 +9,7 @@ import {
   deleteSchedule,
   getAuthStatus,
   getMessageHistory,
+  getMessageHistoryAfter,
   getSnapshot,
   getTaskDetail,
   logout,
@@ -26,6 +27,7 @@ import type {
   ProviderConfig,
   Schedule,
   ServerEvent,
+  Session,
   SkillSummary,
   Task,
   TaskDetailResponse,
@@ -37,6 +39,12 @@ import { PersonaPanel } from './PersonaPanel';
 import { MemoriesPanel } from './MemoriesPanel';
 import { SkillsPanel } from './SkillsPanel';
 import { DEFAULT_WEB_TASK_MODE, buildWebCreateTaskPayload } from './taskMode';
+import {
+  HISTORY_PAGE_LIMIT,
+  MAX_DOM_MESSAGES,
+  prependOlderPage,
+  reconcileMessagesOnReconnect,
+} from './messageHistory';
 
 type TopView = 'workspace' | 'persona' | 'memories' | 'skills' | 'schedules' | 'settings';
 type MobilePane = 'chat' | 'inspector';
@@ -54,11 +62,15 @@ export function App() {
   const [latestSeq, setLatestSeq] = useState(0);
   const latestSeqRef = useRef(0);
 
+  const [sessions, setSessions] = useState<Session[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const messagesRef = useRef<Message[]>([]);
   const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const hasOlderMessagesRef = useRef(false);
+  const [hasNewerMessages, setHasNewerMessages] = useState(false);
+  const hasNewerMessagesRef = useRef(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
-  const loadedOlderMessagesRef = useRef(false);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   const [personas, setPersonas] = useState<AgentPersona[]>([]);
   const [activePersona, setActivePersona] = useState<AgentPersona | null>(null);
@@ -124,22 +136,29 @@ export function App() {
 
   const refreshSnapshot = useCallback(async () => {
     try {
-      const [snap, history] = await Promise.all([getSnapshot('default'), getMessageHistory('default', 100)]);
+      const [snap, reconciled] = await Promise.all([
+        getSnapshot('default'),
+        reconcileMessagesOnReconnect({
+          current: messagesRef.current,
+          hasOlder: hasOlderMessagesRef.current,
+          hasNewer: hasNewerMessagesRef.current,
+          fetchAfter: (cursor, limit) => getMessageHistoryAfter('default', limit, cursor),
+          fetchLatest: (limit) => getMessageHistory('default', limit),
+          pageLimit: HISTORY_PAGE_LIMIT,
+          maxWindow: MAX_DOM_MESSAGES,
+        }),
+      ]);
       setAppName(snap.app_name || 'new-agent');
       setLatestSeq(snap.latest_seq);
       latestSeqRef.current = snap.latest_seq;
+      setSessions(snap.sessions ?? []);
       setTasks(snap.tasks);
-      if (loadedOlderMessagesRef.current) {
-        setMessages((current) => {
-          if (current.length === 0) return history.messages;
-          const seen = new Set(current.map((m) => m.id));
-          const appended = history.messages.filter((m) => !seen.has(m.id));
-          return appended.length > 0 ? [...current, ...appended] : current;
-        });
-      } else {
-        setMessages(history.messages);
-        setHasOlderMessages(history.has_more);
-      }
+      messagesRef.current = reconciled.messages;
+      hasOlderMessagesRef.current = reconciled.hasOlder;
+      hasNewerMessagesRef.current = reconciled.hasNewer;
+      setMessages(reconciled.messages);
+      setHasOlderMessages(reconciled.hasOlder);
+      setHasNewerMessages(reconciled.hasNewer);
       setSchedules(snap.schedules ?? []);
       setPersonas(snap.personas ?? []);
       setActivePersona(snap.active_persona ?? null);
@@ -235,8 +254,13 @@ export function App() {
       const url = `/api/events?after_seq=${latestSeqRef.current}`;
       es = new EventSource(url, { withCredentials: true });
 
+      let hadDisconnect = false;
       es.onopen = () => {
         setSseState('live');
+        if (hadDisconnect) {
+          hadDisconnect = false;
+          scheduleSync();
+        }
       };
 
       const handleEvent: EventListener = (rawEv) => {
@@ -280,6 +304,7 @@ export function App() {
         'memory.corrected',
         'memory.deleted',
         'memory.legacy_migrated',
+        'memory.legacy_migration_reverted',
         'skill.created',
         'skill.updated',
         'skill.deleted',
@@ -300,6 +325,7 @@ export function App() {
       }
 
       es.onerror = () => {
+        hadDisconnect = true;
         setSseState('reconnecting');
       };
     };
@@ -516,19 +542,43 @@ export function App() {
     setLoadingOlderMessages(true);
     setBannerError('');
     try {
-      const page = await getMessageHistory('default', 100, { created_at: first.created_at, id: first.id });
-      loadedOlderMessagesRef.current = true;
-      setMessages((current) => {
-        const seen = new Set<string>();
-        return [...page.messages, ...current].filter((message) => {
-          if (seen.has(message.id)) return false;
-          seen.add(message.id);
-          return true;
-        });
+      const page = await getMessageHistory('default', HISTORY_PAGE_LIMIT, {
+        created_at: first.created_at,
+        id: first.id,
       });
-      setHasOlderMessages(page.has_more);
+      const next = prependOlderPage(
+        messagesRef.current,
+        page.messages,
+        page.has_more,
+        hasNewerMessagesRef.current,
+        MAX_DOM_MESSAGES,
+      );
+      messagesRef.current = next.messages;
+      hasOlderMessagesRef.current = next.hasOlder;
+      hasNewerMessagesRef.current = next.hasNewer;
+      setMessages(next.messages);
+      setHasOlderMessages(next.hasOlder);
+      setHasNewerMessages(next.hasNewer);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Failed to load older messages');
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  };
+
+  const jumpToLatestMessages = async () => {
+    setLoadingOlderMessages(true);
+    setBannerError('');
+    try {
+      const latest = await getMessageHistory('default', HISTORY_PAGE_LIMIT);
+      messagesRef.current = latest.messages;
+      hasOlderMessagesRef.current = latest.has_more;
+      hasNewerMessagesRef.current = false;
+      setMessages(latest.messages);
+      setHasOlderMessages(latest.has_more);
+      setHasNewerMessages(false);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Failed to jump to latest messages');
     } finally {
       setLoadingOlderMessages(false);
     }
@@ -537,10 +587,14 @@ export function App() {
   const handleLogout = async () => {
     await logout();
     setAuthenticated(false);
+    setSessions([]);
     setTasks([]);
+    messagesRef.current = [];
+    hasOlderMessagesRef.current = false;
+    hasNewerMessagesRef.current = false;
     setMessages([]);
     setHasOlderMessages(false);
-    loadedOlderMessagesRef.current = false;
+    setHasNewerMessages(false);
     setSchedules([]);
     setPersonas([]);
     setActivePersona(null);
@@ -753,6 +807,7 @@ export function App() {
       ) : view === 'memories' ? (
         <MemoriesPanel
           sessionId="default"
+          sessions={sessions}
           initialMemories={memories}
           onChanged={refreshSnapshot}
           onError={setBannerError}
@@ -1244,11 +1299,28 @@ export function App() {
             )}
 
             <h3>Session Feed ({messages.length})</h3>
-            {hasOlderMessages && (
-              <button type="button" className="btn" disabled={loadingOlderMessages} onClick={() => void loadOlderMessages()}>
-                {loadingOlderMessages ? 'Loading…' : 'Load older messages'}
-              </button>
-            )}
+            <div className="row" style={{ marginBottom: '0.4rem' }}>
+              {hasOlderMessages && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={loadingOlderMessages}
+                  onClick={() => void loadOlderMessages()}
+                >
+                  {loadingOlderMessages ? 'Loading…' : 'Load older messages'}
+                </button>
+              )}
+              {hasNewerMessages && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={loadingOlderMessages}
+                  onClick={() => void jumpToLatestMessages()}
+                >
+                  Jump to latest messages
+                </button>
+              )}
+            </div>
             {messages.length === 0 ? (
               <p className="muted">No messages recorded in this session yet.</p>
             ) : (

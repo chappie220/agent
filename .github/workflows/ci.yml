@@ -30,9 +30,9 @@ jobs:
         working-directory: web
         run: npm run typecheck
 
-      - name: Run frontend task-mode unit tests
+      - name: Run frontend unit tests
         working-directory: web
-        run: node --experimental-strip-types --test tests/taskMode.test.mjs
+        run: node --experimental-strip-types --test tests/*.test.mjs
 
       - name: Build frontend bundle
         working-directory: web

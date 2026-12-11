@@ -206,6 +206,31 @@ export interface Memory {
   updated_at: string;
 }
 
+export interface MemoryMigrationRecord {
+  id: string;
+  source_memory_id: string;
+  source_scope: string;
+  source_key: string;
+  source_category: string;
+  source_content: string;
+  original_source?: string;
+  target_memory_id: string;
+  target_session_id: string;
+  target_scope: string;
+  conflict_resolution: string;
+  superseded_memory_ids?: string[];
+  reverted_by_migration_id?: string;
+  created_at: string;
+}
+
+export interface MemoryMigrationPreview {
+  memory: Memory;
+  target_session_id: string;
+  target_scope: string;
+  has_conflict: boolean;
+  conflicts: Memory[];
+}
+
 export interface SkillSummary {
   name: string;
   description: string;

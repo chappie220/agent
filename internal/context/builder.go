@@ -97,6 +97,8 @@ func (b *Builder) Build(ctx context.Context, task domain.Task) ([]provider.ChatM
 
 	// Inject only a small bounded subset of memories authorized for this task's session
 	// under the unified AllowSharedGlobalMemory policy (never another session's scope).
+	// Deduplicate by (scope, category, key) so contradictory same-key active prefs are
+	// never injected together into the model prompt.
 	var relevantMemories []domain.Memory
 	memQuery := strings.TrimSpace(task.Title + " " + task.Goal)
 	if memQuery != "" {
@@ -105,9 +107,9 @@ func (b *Builder) Build(ctx context.Context, task domain.Task) ([]provider.ChatM
 			if mems, merr := b.store.SearchMemories(ctx, store.MemorySearchInput{
 				Query:  memQuery,
 				Scopes: scopes,
-				Limit:  defaultMaxInjectedMemories,
+				Limit:  defaultMaxInjectedMemories * 3,
 			}); merr == nil && len(mems) > 0 {
-				relevantMemories = mems
+				relevantMemories = deduplicateActiveMemories(mems, defaultMaxInjectedMemories)
 			}
 		}
 	}
@@ -154,6 +156,64 @@ func (b *Builder) Build(ctx context.Context, task domain.Task) ([]provider.ChatM
 	bounded := trimPreservingToolPairs(converted, b.maxHistoryChars)
 	out = append(out, bounded...)
 	return out, nil
+}
+
+// deduplicateActiveMemories prevents contradictory same-key active memories in the same
+// (scope, category, key) from ever being injected together into the prompt. When multiple
+// active records share a non-empty key, only the highest version (breaking ties by newest
+// updated_at, then ID) is kept while preserving search-relevance order.
+func deduplicateActiveMemories(mems []domain.Memory, limit int) []domain.Memory {
+	if len(mems) == 0 {
+		return nil
+	}
+	type compositeKey struct {
+		scope    string
+		category string
+		key      string
+	}
+	bestIdx := make(map[compositeKey]int, len(mems))
+	isNewer := func(a, b domain.Memory) bool {
+		if a.Version != b.Version {
+			return a.Version > b.Version
+		}
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			return a.UpdatedAt.After(b.UpdatedAt)
+		}
+		return a.ID > b.ID
+	}
+	for i, m := range mems {
+		k := strings.TrimSpace(m.Key)
+		if k == "" {
+			continue
+		}
+		ck := compositeKey{
+			scope:    strings.TrimSpace(m.Scope),
+			category: strings.TrimSpace(m.Category),
+			key:      k,
+		}
+		if prev, exists := bestIdx[ck]; !exists || isNewer(m, mems[prev]) {
+			bestIdx[ck] = i
+		}
+	}
+	out := make([]domain.Memory, 0, len(mems))
+	for i, m := range mems {
+		k := strings.TrimSpace(m.Key)
+		if k != "" {
+			ck := compositeKey{
+				scope:    strings.TrimSpace(m.Scope),
+				category: strings.TrimSpace(m.Category),
+				key:      k,
+			}
+			if bestIdx[ck] != i {
+				continue
+			}
+		}
+		out = append(out, m)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 func (b *Builder) buildSystemPrompt(

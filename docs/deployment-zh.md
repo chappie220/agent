@@ -122,10 +122,25 @@ doas sh deploy/scripts/restore-alpine-arm64.sh \
   --backup-dir /var/backups/new-agent/upgrade-YYYYMMDDTHHMMSSZ
 ```
 
-恢复采用严格两阶段设计：
-1. **准备阶段**：获取独占 `${DATA_DIR}/.maintenance.lock`（OpenRC `start_pre()` 检测到该锁将拒绝重启服务）、校验活跃进程、通过 `sqlite3 .backup` 保存当前状态快照并暂存目标库；正式替换前会再次校验活跃进程并重检 live 库是否相对快照发生并发写入漂移——若检测到并发写入，立即拒绝替换且**不触碰**正式 DB/WAL/SHM。
-2. **正式替换与回滚阶段**：通过 `mv` 保留原 DB 与任何已有 `-wal`/`-shm` 伴随文件（绝不直接删除），替换后执行 `PRAGMA integrity_check`；仅在正式替换阶段失败时才将保留的原文件回滚恢复。
+恢复采用持久化阶段日志（`${DATA_DIR}/.restore-state/journal`：`PREPARE -> SWAPPING -> VERIFYING -> COMMITTED`）与同文件系统原子替换设计：
+1. **准备阶段（`PREPARE`）**：获取独占 `${DATA_DIR}/.maintenance.lock`（OpenRC `start_pre()` 检测到该锁将拒绝重启服务）、校验活跃进程、将现有 DB/artifacts/skills/env 快照并把所有待恢复文件在 `${DATA_DIR}/.restore-state/stage/`（同文件系统）全部解压、校验并检查 `PRAGMA integrity_check`；进入替换前再次校验活跃进程并重检 live 库是否相对快照发生并发写入漂移——若检测到并发写入或归档损坏，立即拒绝替换且**不触碰**正式 DB/WAL/SHM/附件/技能/配置。
+2. **原子替换与校验阶段（`SWAPPING` / `VERIFYING`）**：捕获 `SIGINT`/`SIGTERM` 并立即中止后续替换步骤；通过同文件系统 `mv` 将原 DB、`-wal`/`-shm` 伴随文件、`artifacts/`、`skills/`（及可选 `new-agent.env`）保存至 `.restore-state/orig/`，再原子迁入已校验的候选文件并保持原有权限/属主；随后执行 `PRAGMA integrity_check` 并写入 `COMMITTED` 后清理锁与临时目录。
+3. **崩溃与异常中止恢复（`SIGKILL` / 断电）**：若恢复进程在 `SWAPPING`/`VERIFYING` 阶段被 `SIGKILL` 强杀或宿主机断电，重新执行恢复或运行幂等恢复命令即可根据持久化日志与磁盘实际文件自动回滚原状态：
+```sh
+# 仅恢复中断的备份回滚（幂等）
+doas sh deploy/scripts/restore-alpine-arm64.sh --recover
+# 或使用通用脚本
+sh deploy/scripts/backup-restore.sh --data-dir /var/lib/new-agent/data recover
+```
+若检测到磁盘状态存在歧义（例如日志标记原有 DB 存在但正式库与 `orig/agent.db` 均缺失），脚本严格 **fail-closed**：绝不创建空库，保留 `.maintenance.lock`、`.restore-state/` 与安全快照目录，并输出人工排障与恢复指令。
 > 边界说明：`/proc` 与 `fuser` 检查为时点检查，并非内核级排他锁；运维恢复时应确保无未受管外部进程访问 `NEW_AGENT_DATA_DIR`。
+
+### 数据库升级说明（v9 → v10）
+
+升级启动时自动执行前向 SQLite 迁移 `v10`（`task_tree_budget_ledger_memory_migrations_and_message_index`）：
+- 新增 `task_budget_ledgers`、`task_budget_entries`（持久化父子任务树共享预算与预留账本）与 `memory_migrations`（历史隔离记忆迁移审计与撤销/改派记录）。
+- 新增 `messages(session_id, created_at DESC, id DESC)` 索引，将历史 `messages.created_at` 统一回填为 30 字符定宽 UTC `RFC3339Nano`（`...SS.nnnnnnnnnZ`），并附加 `AFTER INSERT` 归一化触发器以修复变宽时间字符串排序问题。
+- 所有变更均为纯前向增量迁移，兼容既有数据与会话，无需人工手工改表；仍建议升级前保留最新 WAL 在线快照。
 
 ## 7. 安全卸载（默认保留全部用户数据）
 

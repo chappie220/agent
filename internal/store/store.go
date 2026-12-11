@@ -120,8 +120,25 @@ func (s *Store) broadcast(ev domain.Event) {
 	}
 }
 
+const canonicalTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
 func nowStr(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format(canonicalTimeFormat)
+}
+
+func normalizeTimestampCursor(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, trimmed)
+		if err != nil {
+			return "", fmt.Errorf("%w: timestamp must be RFC3339Nano", ErrInvalidInput)
+		}
+	}
+	return t.UTC().Format(canonicalTimeFormat), nil
 }
 
 func parseTime(v string) time.Time {
@@ -317,6 +334,12 @@ func (s *Store) CreateTask(ctx context.Context, in CreateTaskInput) (domain.Task
 		_ = tx.Rollback()
 		return domain.Task{}, false, err
 	}
+	if task.ParentTaskID == "" {
+		if _, err := ensureBudgetLedgerTx(ctx, tx, task, now); err != nil {
+			_ = tx.Rollback()
+			return domain.Task{}, false, err
+		}
+	}
 	_, _ = tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, nowStr(now), task.SessionID)
 
 	ev, err := s.emitEventTx(tx, task.SessionID, task.ID, "", "task.created", map[string]any{
@@ -511,7 +534,11 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, limit in
 	if beforeCreatedAt == "" && beforeID == "" {
 		rows, err = s.db.QueryContext(ctx, `SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM (SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM messages WHERE session_id = ? ORDER BY created_at DESC, id DESC LIMIT ?) AS newest ORDER BY created_at ASC, id ASC`, sessionID, limit+1)
 	} else if beforeCreatedAt != "" && beforeID != "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM (SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM messages WHERE session_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?) AS older ORDER BY created_at ASC, id ASC`, sessionID, beforeCreatedAt, beforeCreatedAt, beforeID, limit+1)
+		normBefore, nerr := normalizeTimestampCursor(beforeCreatedAt)
+		if nerr != nil {
+			return nil, false, nerr
+		}
+		rows, err = s.db.QueryContext(ctx, `SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM (SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at FROM messages WHERE session_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?) AS older ORDER BY created_at ASC, id ASC`, sessionID, normBefore, normBefore, beforeID, limit+1)
 	} else {
 		return nil, false, fmt.Errorf("both history cursor fields are required")
 	}
@@ -536,6 +563,52 @@ func (s *Store) ListMessagesPage(ctx context.Context, sessionID string, limit in
 	if hasMore {
 		items = items[1:]
 	} // Drop the extra oldest row; its existence proves another page remains.
+	return items, hasMore, nil
+}
+
+// ListMessagesAfter returns up to limit messages strictly newer than the stable
+// (afterCreatedAt, afterID) cursor in chronological order, plus whether more newer rows remain.
+// Used for deterministic multi-page gap-filling on SSE reconnect.
+func (s *Store) ListMessagesAfter(ctx context.Context, sessionID string, limit int, afterCreatedAt, afterID string) ([]domain.Message, bool, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	if strings.TrimSpace(afterCreatedAt) == "" || strings.TrimSpace(afterID) == "" {
+		return nil, false, fmt.Errorf("%w: both after_created_at and after_id are required", ErrInvalidInput)
+	}
+	normAfter, err := normalizeTimestampCursor(afterCreatedAt)
+	if err != nil {
+		return nil, false, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, session_id, task_id, role, content, tool_calls_json, tool_call_id, tool_name, created_at
+		FROM messages
+		WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND id > ?))
+		ORDER BY created_at ASC, id ASC
+		LIMIT ?`,
+		sessionID, normAfter, normAfter, afterID, limit+1,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	items := make([]domain.Message, 0, limit+1)
+	for rows.Next() {
+		var m domain.Message
+		var cStr string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.TaskID, &m.Role, &m.Content, &m.ToolCallsJSON, &m.ToolCallID, &m.ToolName, &cStr); err != nil {
+			return nil, false, err
+		}
+		m.CreatedAt = parseTime(cStr)
+		items = append(items, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(items) > limit
+	if hasMore {
+		items = items[:limit]
+	}
 	return items, hasMore, nil
 }
 
@@ -735,10 +808,41 @@ func (s *Store) StartRun(ctx context.Context, taskID string, expectedRev int64) 
 		return domain.Run{}, task, fmt.Errorf("%w: task in non-runnable status %s", ErrInvalidTransition, task.Status)
 	}
 
+	now := time.Now().UTC()
+	// Validate full ancestor chain before dispatching any child task so orphaned,
+	// paused-parent, or failed-parent children can never start unauthorized runs.
+	if task.ParentTaskID != "" {
+		authorized, terminalAnc, ancReason, aerr := validateAncestorChainTx(ctx, tx, task)
+		if aerr != nil {
+			_ = tx.Rollback()
+			return domain.Run{}, domain.Task{}, aerr
+		}
+		if !authorized {
+			if terminalAnc {
+				ambiguous, _ := hasAmbiguousSideEffectTx(ctx, tx, task.ID)
+				nextStatus := domain.TaskCancelled
+				nextStep := "Cancelled because ancestor task is no longer active"
+				if ambiguous {
+					nextStatus = domain.TaskReconcilePending
+					nextStep = "Reconcile ambiguous side effect after ancestor stopped"
+				}
+				_, _ = tx.ExecContext(ctx, `
+					UPDATE tasks SET status = ?, revision = revision + 1, active_run_id = '', next_step = ?, error_reason = ?, wakeup_json = '', updated_at = ?
+					WHERE id = ?`, string(nextStatus), nextStep, ancReason, nowStr(now), task.ID)
+				_ = settleChildReservationTx(ctx, tx, task.ID, now)
+				if cerr := tx.Commit(); cerr != nil {
+					return domain.Run{}, domain.Task{}, cerr
+				}
+			} else {
+				_ = tx.Rollback()
+			}
+			return domain.Run{}, task, fmt.Errorf("%w: %s", ErrInvalidTransition, ancReason)
+		}
+	}
+
 	var maxAttempt int
 	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(attempt_no), 0) FROM runs WHERE task_id = ?`, taskID).Scan(&maxAttempt)
 
-	now := time.Now().UTC()
 	newRev := task.Revision + 1
 	run := domain.Run{
 		ID:        "run_" + uuid.NewString()[:12],
@@ -810,27 +914,40 @@ func (s *Store) UpdateTaskFromRunWithWakeup(
 	usage domain.TaskUsage,
 	wakeup *domain.WakeupCondition,
 ) (domain.Task, string, error) {
+	res, err := s.UpdateTaskFromRunDetailed(ctx, taskID, runID, expectedRev, status, nextStep, errorReason, usage, wakeup)
+	return res.Task, res.WokenParentID, err
+}
+
+func (s *Store) UpdateTaskFromRunDetailed(
+	ctx context.Context,
+	taskID, runID string,
+	expectedRev int64,
+	status domain.TaskStatus,
+	nextStep, errorReason string,
+	usage domain.TaskUsage,
+	wakeup *domain.WakeupCondition,
+) (RunUpdateResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return domain.Task{}, "", err
+		return RunUpdateResult{}, err
 	}
 	task, err := scanTask(tx.QueryRowContext(ctx, `SELECT `+taskCols+` FROM tasks WHERE id = ?`, taskID))
 	if err != nil {
 		_ = tx.Rollback()
-		return domain.Task{}, "", err
+		return RunUpdateResult{}, err
 	}
 	// Fencing: late run updates cannot overwrite newer revisions or user-halted tasks.
 	if task.Revision != expectedRev || (task.ActiveRunID != "" && task.ActiveRunID != runID) {
 		_ = tx.Rollback()
-		return domain.Task{}, "", ErrRevisionConflict
+		return RunUpdateResult{}, ErrRevisionConflict
 	}
 	if task.Status == domain.TaskCancelled || task.Status == domain.TaskCancelling || task.Status == domain.TaskPaused {
 		if status != domain.TaskCancelled && status != domain.TaskPaused {
 			_ = tx.Rollback()
-			return domain.Task{}, "", ErrRevisionConflict
+			return RunUpdateResult{}, ErrRevisionConflict
 		}
 	}
 
@@ -853,7 +970,7 @@ func (s *Store) UpdateTaskFromRunWithWakeup(
 	)
 	if err != nil {
 		_ = tx.Rollback()
-		return domain.Task{}, "", err
+		return RunUpdateResult{}, err
 	}
 	if activeRun == "" && runID != "" {
 		runStatus := domain.RunCompleted
@@ -886,28 +1003,54 @@ func (s *Store) UpdateTaskFromRunWithWakeup(
 	})
 	if err != nil {
 		_ = tx.Rollback()
-		return domain.Task{}, "", err
+		return RunUpdateResult{}, err
 	}
 	pendingEvents = append(pendingEvents, ev)
+
+	var stoppedChildIDs []string
+	if status == domain.TaskFailed || status == domain.TaskCancelled {
+		cascadeReason := "Cancelled because parent task stopped (" + string(status) + ")"
+		if strings.TrimSpace(errorReason) != "" {
+			cascadeReason = "Cancelled because parent task failed: " + strings.TrimSpace(errorReason)
+		}
+		cids, cascadeEvs, cerr := s.cascadeTerminateDescendantsTx(ctx, tx, task.ID, "ancestor_"+string(status), cascadeReason, now)
+		if cerr != nil {
+			_ = tx.Rollback()
+			return RunUpdateResult{}, cerr
+		}
+		stoppedChildIDs = cids
+		pendingEvents = append(pendingEvents, cascadeEvs...)
+	}
+
+	if task.ParentTaskID != "" && (isTerminalTaskStatus(status) || status == domain.TaskReconcilePending) {
+		if serr := settleChildReservationTx(ctx, tx, task.ID, now); serr != nil {
+			_ = tx.Rollback()
+			return RunUpdateResult{}, serr
+		}
+	}
 
 	var wokenParentID string
 	if task.ParentTaskID != "" && isTerminalTaskStatus(status) {
 		pid, wakeEvs, werr := s.onChildTerminalTx(ctx, tx, task, now)
 		if werr != nil {
 			_ = tx.Rollback()
-			return domain.Task{}, "", werr
+			return RunUpdateResult{}, werr
 		}
 		wokenParentID = pid
 		pendingEvents = append(pendingEvents, wakeEvs...)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return domain.Task{}, "", err
+		return RunUpdateResult{}, err
 	}
 	for _, pev := range pendingEvents {
 		s.broadcast(pev)
 	}
-	return task, wokenParentID, nil
+	return RunUpdateResult{
+		Task:            task,
+		WokenParentID:   wokenParentID,
+		StoppedChildIDs: stoppedChildIDs,
+	}, nil
 }
 
 // ParkTaskForSubtasks atomically inspects spawned subtasks. If any awaited child is non-terminal,
@@ -1105,6 +1248,17 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 			_ = tx.Rollback()
 			return ControlResult{Task: task}, fmt.Errorf("%w: cannot resume %s task", ErrInvalidTransition, task.Status)
 		}
+		if task.ParentTaskID != "" {
+			authorized, _, ancReason, aerr := validateAncestorChainTx(ctx, tx, task)
+			if aerr != nil {
+				_ = tx.Rollback()
+				return ControlResult{}, aerr
+			}
+			if !authorized {
+				_ = tx.Rollback()
+				return ControlResult{Task: task}, fmt.Errorf("%w: cannot resume subtask: %s", ErrInvalidTransition, ancReason)
+			}
+		}
 		task.Status = domain.TaskQueued
 		task.ActiveRunID = ""
 		task.ErrorReason = ""
@@ -1182,8 +1336,14 @@ func (s *Store) ApplyUserControlDetailed(ctx context.Context, taskID, action, in
 
 	res := ControlResult{Task: task}
 	if task.Status == domain.TaskCancelled {
-		// Cascade-cancel non-terminal descendants so a cancelled parent tree does not leak background work.
-		cancelledChildren, cascadeEvs, cerr := s.cascadeCancelChildrenTx(ctx, tx, task.ID, now)
+		if task.ParentTaskID != "" {
+			if serr := settleChildReservationTx(ctx, tx, task.ID, now); serr != nil {
+				_ = tx.Rollback()
+				return ControlResult{}, serr
+			}
+		}
+		// Cascade-terminate non-terminal descendants (distinguishing queued/running vs side-effect-ambiguous).
+		cancelledChildren, cascadeEvs, cerr := s.cascadeTerminateDescendantsTx(ctx, tx, task.ID, "cancel_cascade", "Cancelled because parent task was cancelled", now)
 		if cerr != nil {
 			_ = tx.Rollback()
 			return ControlResult{}, cerr
@@ -1725,6 +1885,18 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 		t.Status = domain.TaskCancelled
 		t.ActiveRunID = ""
 		t.Revision++
+		if t.ParentTaskID != "" {
+			if serr := settleChildReservationTx(ctx, tx, t.ID, now); serr != nil {
+				_ = tx.Rollback()
+				return nil, nil, serr
+			}
+		}
+		if _, cEvs, cerr := s.cascadeTerminateDescendantsTx(ctx, tx, t.ID, "cancel_cascade", "Cancelled because ancestor was cancelling before restart", now); cerr != nil {
+			_ = tx.Rollback()
+			return nil, nil, cerr
+		} else {
+			pendingEvents = append(pendingEvents, cEvs...)
+		}
 		ev, eerr := s.emitEventTx(tx, t.SessionID, t.ID, "", "task.recovered", map[string]any{
 			"task_id":    t.ID,
 			"new_status": domain.TaskCancelled,
@@ -1735,7 +1907,8 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 	}
 
 	// Recover active runnable / reconcile_pending tasks.
-	rows, err := tx.QueryContext(ctx, `SELECT `+taskCols+` FROM tasks WHERE status IN ('running', 'queued', 'reconcile_pending')`)
+	// Order root tasks before child tasks so parent status reconciliation happens deterministically.
+	rows, err := tx.QueryContext(ctx, `SELECT `+taskCols+` FROM tasks WHERE status IN ('running', 'queued', 'reconcile_pending') ORDER BY CASE WHEN parent_task_id = '' THEN 0 ELSE 1 END, created_at ASC`)
 	if err != nil {
 		_ = tx.Rollback()
 		return nil, nil, err
@@ -1756,12 +1929,73 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 		var pendingInvCount int
 		_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM tool_invocations WHERE task_id = ? AND status = 'reconcile_pending'`, t.ID).Scan(&pendingInvCount)
 
+		// Never auto-run unauthorized queued/running children after restart: validate every ancestor first.
+		if t.ParentTaskID != "" {
+			authorized, terminalAnc, ancReason, aerr := validateAncestorChainTx(ctx, tx, t)
+			if aerr != nil {
+				_ = tx.Rollback()
+				return nil, nil, aerr
+			}
+			if !authorized {
+				if pendingInvCount > 0 {
+					_, err = tx.ExecContext(ctx, `
+						UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = 'Reconcile ambiguous side effect after ancestor stopped', error_reason = ?, updated_at = ?
+						WHERE id = ?`, string(domain.TaskReconcilePending), ancReason, nowStr(now), t.ID)
+					if err != nil {
+						_ = tx.Rollback()
+						return nil, nil, err
+					}
+					_ = settleChildReservationTx(ctx, tx, t.ID, now)
+					reconcileIDs = append(reconcileIDs, t.ID)
+					if ev, eerr := s.emitEventTx(tx, t.SessionID, t.ID, "", "task.recovered", map[string]any{
+						"task_id":           t.ID,
+						"new_status":        domain.TaskReconcilePending,
+						"pending_reconcile": pendingInvCount,
+						"reason":            ancReason,
+					}); eerr == nil {
+						pendingEvents = append(pendingEvents, ev)
+					}
+					continue
+				}
+				if terminalAnc {
+					_, err = tx.ExecContext(ctx, `
+						UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = 'Cancelled on recovery: ancestor task is no longer active', error_reason = ?, wakeup_json = '', updated_at = ?
+						WHERE id = ?`, string(domain.TaskCancelled), ancReason, nowStr(now), t.ID)
+					if err != nil {
+						_ = tx.Rollback()
+						return nil, nil, err
+					}
+					_ = settleChildReservationTx(ctx, tx, t.ID, now)
+					if ev, eerr := s.emitEventTx(tx, t.SessionID, t.ID, "", "task.recovered", map[string]any{
+						"task_id":    t.ID,
+						"new_status": domain.TaskCancelled,
+						"reason":     ancReason,
+					}); eerr == nil {
+						pendingEvents = append(pendingEvents, ev)
+					}
+					continue
+				}
+				// Ancestor is paused/reconcile_pending/non-delegating: clear active_run_id but NEVER auto-enqueue child.
+				_, err = tx.ExecContext(ctx, `
+					UPDATE tasks SET status = ?, active_run_id = '', revision = revision + 1, next_step = 'Blocked on recovery until ancestor is active', updated_at = ?
+					WHERE id = ?`, string(domain.TaskQueued), nowStr(now), t.ID)
+				if err != nil {
+					_ = tx.Rollback()
+					return nil, nil, err
+				}
+				continue
+			}
+		}
+
 		newStatus := domain.TaskQueued
 		nextStep := t.NextStep
 		if pendingInvCount > 0 {
 			newStatus = domain.TaskReconcilePending
 			nextStep = "Reconcile interrupted tool invocation before continuing"
 			reconcileIDs = append(reconcileIDs, t.ID)
+			if t.ParentTaskID != "" {
+				_ = settleChildReservationTx(ctx, tx, t.ID, now)
+			}
 		} else {
 			resumedIDs = append(resumedIDs, t.ID)
 		}
@@ -1824,6 +2058,11 @@ func (s *Store) ReconcileOnStartup(ctx context.Context) (resumedIDs []string, re
 				pendingEvents = append(pendingEvents, recEv)
 			}
 		}
+	}
+
+	if err := reconcileLedgerReservationsTx(ctx, tx, now); err != nil {
+		_ = tx.Rollback()
+		return nil, nil, err
 	}
 
 	if err := tx.Commit(); err != nil {

@@ -299,7 +299,7 @@ SHIM
 	[ "$(sqlite3 "$alpine_db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")" = "1" ] || fail "restore-alpine-arm64.sh lost concurrent committed row"
 	[ "$(sqlite3 "$alpine_db" "SELECT COUNT(*) FROM notes WHERE body='alpine-pre-race-row';")" = "1" ] || fail "restore-alpine-arm64.sh altered the live DB before refusing a stale restore"
 
-	# 6b. Failure during formal replacement phase (corrupt artifacts.tar.gz after DB swap) rolls back to preserved original DB.
+	# 6b. Corrupt artifacts.tar.gz is rejected during PREPARE staging before any live replacement.
 	bad_art_snap="${TMP_ROOT}/snap-bad-artifacts"
 	mkdir -p "$bad_art_snap"
 	cp -p "${snap_dir}/agent.db" "${bad_art_snap}/agent.db"
@@ -308,9 +308,191 @@ SHIM
 	if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$data_dir" restore "$bad_art_snap" >/dev/null 2>&1; then
 		fail "backup-restore.sh restore succeeded with corrupt artifacts.tar.gz"
 	fi
-	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")" = "1" ] || fail "formal-phase rollback did not restore committed-after-safety-snapshot row"
-	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='pre-race-live-row';")" = "1" ] || fail "formal-phase rollback did not restore pre-race-live-row"
-	[ ! -e "${data_dir}/.maintenance.lock" ] || fail "maintenance lock left behind after formal-phase rollback"
+	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='committed-after-safety-snapshot';")" = "1" ] || fail "PREPARE failure lost committed-after-safety-snapshot row"
+	[ "$(sqlite3 "$db" "SELECT COUNT(*) FROM notes WHERE body='pre-race-live-row';")" = "1" ] || fail "PREPARE failure lost pre-race-live-row"
+	[ ! -e "${data_dir}/.maintenance.lock" ] || fail "maintenance lock left behind after PREPARE failure"
+
+	# 6c. Crash-safety & fault-injection suite for backup-restore.sh (DB + WAL/SHM + artifacts + skills + perms).
+	cs_data="${TMP_ROOT}/crash-data"
+	cs_backups="${TMP_ROOT}/crash-backups"
+	mkdir -p "${cs_data}/artifacts" "${cs_data}/skills" "$cs_backups"
+	chmod 0750 "$cs_data" "${cs_data}/artifacts" "${cs_data}/skills"
+	cs_db="${cs_data}/agent.db"
+	sqlite3 "$cs_db" "PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items(val) VALUES ('snap-row-1');"
+	chmod 0640 "$cs_db"
+	printf 'snap-artifact\n' > "${cs_data}/artifacts/a.txt"
+	printf 'snap-skill\n' > "${cs_data}/skills/s.md"
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" --backup-dir "$cs_backups" backup >/dev/null
+	cs_snap="$(find "$cs_backups" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+	[ -n "$cs_snap" ] || fail "expected crash-safety backup snapshot"
+
+	# Mutate live DB (keeping WAL active), artifacts, and skills so live != snapshot.
+	sqlite3 "$cs_db" "PRAGMA journal_mode=WAL; DELETE FROM items; INSERT INTO items(val) VALUES ('live-row-1'), ('live-row-2');"
+	chmod 0640 "$cs_db"
+	printf 'live-artifact\n' > "${cs_data}/artifacts/a.txt"
+	printf 'live-only-artifact\n' > "${cs_data}/artifacts/live.txt"
+	printf 'live-skill\n' > "${cs_data}/skills/s.md"
+
+	assert_cs_live_intact() {
+		label="$1"
+		[ -f "$cs_db" ] || fail "${label}: live agent.db missing"
+		[ "$(sqlite3 "$cs_db" "SELECT COUNT(*) FROM items WHERE val IN ('live-row-1','live-row-2');")" = "2" ] || fail "${label}: live DB rows not preserved"
+		[ "$(sqlite3 "$cs_db" "SELECT COUNT(*) FROM items WHERE val='snap-row-1';")" = "0" ] || fail "${label}: snapshot row leaked into live DB"
+		[ "$(cat "${cs_data}/artifacts/a.txt")" = "live-artifact" ] || fail "${label}: live artifacts/a.txt not preserved"
+		[ -f "${cs_data}/artifacts/live.txt" ] || fail "${label}: live artifacts/live.txt missing"
+		[ "$(cat "${cs_data}/skills/s.md")" = "live-skill" ] || fail "${label}: live skills/s.md not preserved"
+		[ "$(stat -c '%a' "$cs_db")" = "640" ] || fail "${label}: live agent.db mode changed from 640"
+		[ "$(stat -c '%a' "${cs_data}/artifacts")" = "750" ] || fail "${label}: live artifacts mode changed from 750"
+		[ "$(stat -c '%a' "${cs_data}/skills")" = "750" ] || fail "${label}: live skills mode changed from 750"
+		[ ! -e "${cs_data}/.maintenance.lock" ] || fail "${label}: .maintenance.lock still present"
+		[ ! -e "${cs_data}/.restore-state" ] || fail "${label}: .restore-state still present"
+	}
+
+	# 6c-1. Injected mid-swap disk/write failure after DB swap rolls back cleanly.
+	if NEW_AGENT_RESTORE_INJECT_FAIL=after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "restore succeeded despite injected after_swap_db failure"
+	fi
+	assert_cs_live_intact "after_swap_db failure"
+
+	# 6c-2. Injected SIGTERM before DB swap and after DB swap aborts without running later stages and rolls back.
+	if NEW_AGENT_RESTORE_INJECT_FAIL=term:before_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "restore succeeded despite injected SIGTERM before_swap_db"
+	fi
+	assert_cs_live_intact "term:before_swap_db"
+	if NEW_AGENT_RESTORE_INJECT_FAIL=term:after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "restore succeeded despite injected SIGTERM after_swap_db"
+	fi
+	assert_cs_live_intact "term:after_swap_db"
+
+	# 6c-3. Injected SIGKILL after DB swap + after artifacts swap -> verify lock+journal preserved -> recover restores everything & is idempotent!
+	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_db sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "restore succeeded despite injected SIGKILL after_swap_db"
+	fi
+	[ -f "${cs_data}/.maintenance.lock" ] || fail "SIGKILL after_swap_db should leave .maintenance.lock in place"
+	[ -f "${cs_data}/.restore-state/journal" ] || fail "SIGKILL after_swap_db should leave persistent restore journal"
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
+	assert_cs_live_intact "recover after kill:after_swap_db"
+	# Idempotent rerun of recover MUST succeed with zero side effects.
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" recover >/dev/null 2>&1
+	assert_cs_live_intact "idempotent second recover"
+
+	if NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_artifacts sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1; then
+		fail "restore succeeded despite injected SIGKILL after_swap_artifacts"
+	fi
+	[ -f "${cs_data}/.restore-state/journal" ] || fail "SIGKILL after_swap_artifacts should leave persistent restore journal"
+	# Re-running restore directly after SIGKILL MUST auto-recover first and then complete cleanly!
+	sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$cs_data" restore "$cs_snap" >/dev/null 2>&1
+	[ "$(sqlite3 "$cs_db" "SELECT COUNT(*) FROM items WHERE val='snap-row-1';")" = "1" ] || fail "restore after SIGKILL did not restore snapshot DB"
+	[ "$(cat "${cs_data}/artifacts/a.txt")" = "snap-artifact" ] || fail "restore after SIGKILL did not restore snapshot artifacts"
+	[ ! -e "${cs_data}/artifacts/live.txt" ] || fail "restore after SIGKILL left stale live-only artifact behind"
+	[ "$(cat "${cs_data}/skills/s.md")" = "snap-skill" ] || fail "restore after SIGKILL did not restore snapshot skills"
+	[ ! -e "${cs_data}/.maintenance.lock" ] || fail "restore after SIGKILL left .maintenance.lock behind"
+
+	# 6c-4. Fail-closed ambiguity test: journal claims HAD_DB=1 in SWAPPING, but both live & orig agent.db are missing.
+	# Must fail closed, MUST NOT create an empty agent.db, MUST preserve .maintenance.lock and .restore-state, and print instructions.
+	amb_dir="${TMP_ROOT}/ambiguous-data"
+	mkdir -p "${amb_dir}/.restore-state/orig"
+	printf 'pid=999999\n' > "${amb_dir}/.maintenance.lock"
+	cat > "${amb_dir}/.restore-state/journal" <<'EOF'
+PHASE=SWAPPING
+PID=999999
+HAD_DB=1
+HAD_WAL=0
+HAD_SHM=0
+HAD_ARTIFACTS=0
+HAD_SKILLS=0
+HAS_STAGE_ARTIFACTS=0
+HAS_STAGE_SKILLS=0
+DATA_DIR_MODE=750
+DB_MODE=640
+DB_OWNER=
+ART_MODE=750
+ART_OWNER=
+SKILLS_MODE=750
+SKILLS_OWNER=
+PRE_DIR=/tmp/nonexistent-pre
+EOF
+	amb_err="${TMP_ROOT}/ambiguous.err"
+	if sh "${REPO_ROOT}/deploy/scripts/backup-restore.sh" --data-dir "$amb_dir" recover 2>"$amb_err"; then
+		fail "backup-restore.sh recover succeeded on ambiguous missing DB state"
+	fi
+	[ ! -e "${amb_dir}/agent.db" ] || fail "recover created an empty agent.db on ambiguous state"
+	[ -f "${amb_dir}/.maintenance.lock" ] || fail "recover removed .maintenance.lock despite failed rollback"
+	[ -f "${amb_dir}/.restore-state/journal" ] || fail "recover deleted journal despite failed rollback"
+	grep -q "Operator recovery steps:" "$amb_err" || fail "ambiguous recovery failure did not print explicit operator instructions"
+
+	# 6d. Crash-safety & fault-injection suite for restore-alpine-arm64.sh (DB + artifacts + skills + --restore-env + separate safety root).
+	run_alpine_restore() {
+		if [ "$(id -u)" -eq 0 ]; then
+			env "$@" sh "${REPO_ROOT}/deploy/scripts/restore-alpine-arm64.sh" $ALPINE_ARGS
+		else
+			sudo -n env "$@" sh "${REPO_ROOT}/deploy/scripts/restore-alpine-arm64.sh" $ALPINE_ARGS
+		fi
+	}
+	alp_data="${TMP_ROOT}/alp-cs-data"
+	alp_safety="${TMP_ROOT}/alp-cs-safety"
+	alp_env_dir="${TMP_ROOT}/alp-cs-etc"
+	alp_env="${alp_env_dir}/new-agent.env"
+	alp_snap="${TMP_ROOT}/alp-cs-snap"
+	mkdir -p "${alp_data}/artifacts" "${alp_data}/skills" "$alp_safety" "$alp_env_dir" "$alp_snap"
+	chmod 0750 "$alp_data" "${alp_data}/artifacts" "${alp_data}/skills" "$alp_env_dir"
+	sqlite3 "${alp_data}/agent.db" "PRAGMA journal_mode=WAL; CREATE TABLE cfg(k TEXT PRIMARY KEY, v TEXT); INSERT INTO cfg VALUES ('state','live-v2');"
+	chmod 0640 "${alp_data}/agent.db"
+	printf 'live-art-v2\n' > "${alp_data}/artifacts/doc.txt"
+	printf 'live-skill-v2\n' > "${alp_data}/skills/sk.md"
+	printf 'NEW_AGENT_ADDR=127.0.0.1:8080\nENV_TAG=live-v2\n' > "$alp_env"
+	chmod 0600 "$alp_env"
+
+	# Build a snapshot with DB + artifacts.tar.gz + skills.tar.gz + new-agent.env.
+	sqlite3 "${alp_snap}/agent.db" "PRAGMA journal_mode=WAL; CREATE TABLE cfg(k TEXT PRIMARY KEY, v TEXT); INSERT INTO cfg VALUES ('state','snap-v1');"
+	mkdir -p "${TMP_ROOT}/alp-snap-src/artifacts" "${TMP_ROOT}/alp-snap-src/skills"
+	printf 'snap-art-v1\n' > "${TMP_ROOT}/alp-snap-src/artifacts/doc.txt"
+	printf 'snap-skill-v1\n' > "${TMP_ROOT}/alp-snap-src/skills/sk.md"
+	tar -C "${TMP_ROOT}/alp-snap-src" -czf "${alp_snap}/artifacts.tar.gz" artifacts
+	tar -C "${TMP_ROOT}/alp-snap-src" -czf "${alp_snap}/skills.tar.gz" skills
+	printf 'NEW_AGENT_ADDR=127.0.0.1:8080\nENV_TAG=snap-v1\n' > "${alp_snap}/new-agent.env"
+	(cd "$alp_snap" && sha256sum agent.db artifacts.tar.gz skills.tar.gz new-agent.env > SHA256SUMS)
+
+	# 6d-1. SIGTERM after DB swap rolls back DB, artifacts, skills, and env cleanly.
+	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
+	if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL=term:after_swap_db NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+		fail "restore-alpine-arm64.sh succeeded despite SIGTERM after_swap_db"
+	fi
+	if [ "$(id -u)" -ne 0 ]; then sudo -n chown -R "$(id -u):$(id -g)" "$alp_data" "$alp_safety" "$alp_env_dir" 2>/dev/null || true; fi
+	[ "$(sqlite3 "${alp_data}/agent.db" "SELECT v FROM cfg WHERE k='state';")" = "live-v2" ] || fail "Alpine SIGTERM rollback lost live DB"
+	[ "$(cat "${alp_data}/artifacts/doc.txt")" = "live-art-v2" ] || fail "Alpine SIGTERM rollback lost live artifacts"
+	[ "$(cat "${alp_data}/skills/sk.md")" = "live-skill-v2" ] || fail "Alpine SIGTERM rollback lost live skills"
+	grep -q 'ENV_TAG=live-v2' "$alp_env" || fail "Alpine SIGTERM rollback lost live env"
+
+	# 6d-2. SIGKILL after artifacts swap -> --recover restores DB + artifacts + skills + env, and rerun is idempotent!
+	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
+	if run_alpine_restore NEW_AGENT_RESTORE_INJECT_FAIL=kill:after_swap_artifacts NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1; then
+		fail "restore-alpine-arm64.sh succeeded despite SIGKILL after_swap_artifacts"
+	fi
+	[ -f "${alp_data}/.maintenance.lock" ] || fail "Alpine SIGKILL should keep .maintenance.lock"
+	[ -f "${alp_data}/.restore-state/journal" ] || fail "Alpine SIGKILL should keep restore journal"
+	ALPINE_ARGS="--allow-non-arm64 --recover"
+	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
+	# Idempotent second --recover
+	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
+	if [ "$(id -u)" -ne 0 ]; then sudo -n chown -R "$(id -u):$(id -g)" "$alp_data" "$alp_safety" "$alp_env_dir" 2>/dev/null || true; fi
+	[ "$(sqlite3 "${alp_data}/agent.db" "SELECT v FROM cfg WHERE k='state';")" = "live-v2" ] || fail "Alpine --recover did not restore live DB"
+	[ "$(cat "${alp_data}/artifacts/doc.txt")" = "live-art-v2" ] || fail "Alpine --recover did not restore live artifacts"
+	[ "$(cat "${alp_data}/skills/sk.md")" = "live-skill-v2" ] || fail "Alpine --recover did not restore live skills"
+	grep -q 'ENV_TAG=live-v2' "$alp_env" || fail "Alpine --recover did not restore live env"
+	[ "$(stat -c '%a' "$alp_env")" = "600" ] || fail "Alpine --recover did not preserve 0600 mode on env"
+	[ ! -e "${alp_data}/.maintenance.lock" ] || fail "Alpine --recover left .maintenance.lock behind"
+
+	# 6d-3. Clean Alpine restore with --restore-env replaces DB + artifacts + skills + env atomically.
+	ALPINE_ARGS="--allow-non-arm64 --backup-dir ${alp_snap} --restore-env"
+	run_alpine_restore NEW_AGENT_DATA_DIR="$alp_data" NEW_AGENT_SAFETY_ROOT="$alp_safety" NEW_AGENT_ENV_FILE="$alp_env" NEW_AGENT_SERVICE_USER="$(id -un)" NEW_AGENT_SERVICE_GROUP="$(id -gn)" >/dev/null 2>&1
+	if [ "$(id -u)" -ne 0 ]; then sudo -n chown -R "$(id -u):$(id -g)" "$alp_data" "$alp_safety" "$alp_env_dir" 2>/dev/null || true; fi
+	[ "$(sqlite3 "${alp_data}/agent.db" "SELECT v FROM cfg WHERE k='state';")" = "snap-v1" ] || fail "Alpine clean restore did not install snapshot DB"
+	[ "$(cat "${alp_data}/artifacts/doc.txt")" = "snap-art-v1" ] || fail "Alpine clean restore did not install snapshot artifacts"
+	[ "$(cat "${alp_data}/skills/sk.md")" = "snap-skill-v1" ] || fail "Alpine clean restore did not install snapshot skills"
+	grep -q 'ENV_TAG=snap-v1' "$alp_env" || fail "Alpine clean restore did not install snapshot env"
+	[ "$(stat -c '%a' "$alp_env")" = "600" ] || fail "Alpine clean restore did not enforce 0600 mode on env"
+	[ ! -e "${alp_data}/.maintenance.lock" ] || fail "Alpine clean restore left .maintenance.lock behind"
 
 	# 7. Complete bundle SHA256SUMS coverage + installer/upgrader dry-run verification.
 	bundle_dir="${TMP_ROOT}/bundle-check"

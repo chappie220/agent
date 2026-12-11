@@ -72,6 +72,32 @@ type TaskUsage struct {
 	DurationMs int64   `json:"duration_ms"`
 }
 
+// TaskBudgetLedger tracks persistent shared budget usage, active child reservations
+// (estimates/holds that prevent double-spending across parent and concurrent subtasks),
+// and remaining available capacity for a task tree rooted at RootTaskID.
+// Post-response token/cost accounting reflects actual provider usage rather than exact
+// pre-charge estimates; overruns beyond MaxTokens/MaxCostUSD stop all further turns/tools.
+type TaskBudgetLedger struct {
+	RootTaskID         string    `json:"root_task_id"`
+	MaxSteps           int       `json:"max_steps"`
+	MaxToolCalls       int       `json:"max_tool_calls"`
+	MaxTokens          int64     `json:"max_tokens"`
+	MaxCostUSD         float64   `json:"max_cost_usd"`
+	UsedSteps          int       `json:"used_steps"`
+	UsedToolCalls      int       `json:"used_tool_calls"`
+	UsedTokens         int64     `json:"used_tokens"`
+	UsedCostUSD        float64   `json:"used_cost_usd"`
+	ReservedSteps      int       `json:"reserved_steps"`
+	ReservedToolCalls  int       `json:"reserved_tool_calls"`
+	ReservedTokens     int64     `json:"reserved_tokens"`
+	ReservedCostUSD    float64   `json:"reserved_cost_usd"`
+	AvailableSteps     int       `json:"available_steps"`
+	AvailableToolCalls int       `json:"available_tool_calls"`
+	AvailableTokens    int64     `json:"available_tokens"`
+	AvailableCostUSD   float64   `json:"available_cost_usd"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
 type WakeupCondition struct {
 	Kind      string `json:"kind"` // "", "subtask", "timer", "external", "reconcile"
 	RefID     string `json:"ref_id,omitempty"`
@@ -263,6 +289,26 @@ type Memory struct {
 	Deleted      bool      `json:"deleted"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// MemoryMigrationRecord records an explicit owner-confirmed migration of a quarantined
+// legacy memory into a verified session, retaining original source/content for audit
+// and allowing correction/reassignment if migrated to the wrong session.
+type MemoryMigrationRecord struct {
+	ID                    string    `json:"id"`
+	SourceMemoryID        string    `json:"source_memory_id"`
+	SourceScope           string    `json:"source_scope"`
+	SourceKey             string    `json:"source_key"`
+	SourceCategory        string    `json:"source_category"`
+	SourceContent         string    `json:"source_content"`
+	OriginalSource        string    `json:"original_source,omitempty"`
+	TargetMemoryID        string    `json:"target_memory_id"`
+	TargetSessionID       string    `json:"target_session_id"`
+	TargetScope           string    `json:"target_scope"`
+	ConflictResolution    string    `json:"conflict_resolution"`
+	SupersededMemoryIDs   []string  `json:"superseded_memory_ids,omitempty"`
+	RevertedByMigrationID string    `json:"reverted_by_migration_id,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
 }
 
 type SkillSummary struct {

@@ -807,6 +807,16 @@ func (r *Runtime) executeTask(taskID string) {
 			r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, lastVerificationBlocker)
 			return
 		}
+		if treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, false); berr == nil && treeExhausted {
+			blocker := lastVerificationBlocker
+			if blocker == "" {
+				blocker = treeReason
+			} else {
+				blocker = treeReason + "; " + blocker
+			}
+			r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, blocker)
+			return
+		}
 
 		// Refresh task snapshot so constraints/usage are up to date.
 		latestTask, gerr := r.store.GetTask(runCtx, task.ID)
@@ -913,7 +923,7 @@ func (r *Runtime) executeTask(taskID string) {
 
 		if isResponsesProto {
 			if len(resp.RawOutputItems) > 0 {
-				provState.StateItems = append(provState.StateItems, resp.RawOutputItems...)
+				provState.StateItems = append(provState.StateItems, review.RedactResponsesItems(resp.RawOutputItems)...)
 			}
 			provState.TaskID = task.ID
 			provState.RunID = run.ID
@@ -937,10 +947,20 @@ func (r *Runtime) executeTask(taskID string) {
 		usage.CostUSD += resp.Usage.CostUSD
 		usage.DurationMs = baseDurationMs + time.Since(startedAt).Milliseconds()
 
+		// Durably deduct actual post-response model-turn usage in the shared task-tree ledger
+		// BEFORE any tool execution or spawn_subtask runs.
+		turnTokens := resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+		if turnTokens == 0 && resp.Usage.TotalTokens > 0 {
+			turnTokens = resp.Usage.TotalTokens
+		}
+		modelLedgerKey := fmt.Sprintf("model:%s:%s:s%d", task.ID, run.ID, usage.Steps)
+		_, _, _ = r.store.RecordBudgetUsage(runCtx, task.ID, modelLedgerKey, "model_usage", 1, 0, turnTokens, resp.Usage.CostUSD)
+
 		// Branch A: Model requested tool calls.
 		if len(resp.ToolCalls) > 0 {
-			tcJSON, _ := json.Marshal(resp.ToolCalls)
-			if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "assistant", resp.Content, string(tcJSON), "", ""); err != nil {
+			tcJSON, _ := json.Marshal(redactToolCallsForStorage(resp.ToolCalls))
+			safeAssistantContent := review.RedactSecrets(resp.Content)
+			if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "assistant", safeAssistantContent, string(tcJSON), "", ""); err != nil {
 				return
 			}
 			modelStep, err := r.store.AddStep(runCtx, task.ID, run.ID, "model", fmt.Sprintf("Model turn %d requested %d tool(s)", usage.Steps, len(resp.ToolCalls)), "completed", summarizeToolCalls(resp.ToolCalls), "Execute requested tools")
@@ -953,16 +973,28 @@ func (r *Runtime) executeTask(taskID string) {
 				if runCtx.Err() != nil {
 					return
 				}
-				// Re-check tool/token/cost budget before every side effect; one provider turn can contain a batch.
-				if isToolExecutionBudgetExhausted(usage, task.Budget) {
+				// Re-check tool/token/cost budget (both local and shared task-tree ledger) before
+				// every side effect; one provider turn can contain a batch.
+				treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, true)
+				if isToolExecutionBudgetExhausted(usage, task.Budget) || (berr == nil && treeExhausted) {
 					verificationBlocker := ""
 					if completionCheck, checkErr := r.evaluateExecutionCompletion(runCtx, task); checkErr == nil && !completionCheck.Satisfied {
 						verificationBlocker = completionCheck.Feedback
+					}
+					if treeReason != "" {
+						if verificationBlocker == "" {
+							verificationBlocker = treeReason
+						} else {
+							verificationBlocker = treeReason + "; " + verificationBlocker
+						}
 					}
 					r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, verificationBlocker)
 					return
 				}
 				actionID := stableActionID(task.ID, usage.Steps, i, tc.Name, tc.Arguments)
+				// Idempotently deduct this tool call in the shared task-tree ledger before execution
+				// so spawn_subtask immediately sees the accurate post-call remaining budget.
+				_, _, _ = r.store.RecordBudgetUsage(runCtx, task.ID, "tool:"+actionID, "tool_call", 0, 1, 0, 0)
 				inv, toolRes, toolErr := r.tools.Run(runCtx, tools.ToolContext{
 					SessionID:       task.SessionID,
 					TaskID:          task.ID,
@@ -1023,10 +1055,11 @@ func (r *Runtime) executeTask(taskID string) {
 					spawnedSubtaskIDs = append(spawnedSubtaskIDs, toolRes.SubtaskID)
 				}
 
-				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Executed "+tc.Name, "completed", toolRes.Output, "Continue with tool observation")
-				_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", toolRes.Output, "", tc.ID, tc.Name)
+				safeToolOutput := review.RedactSecrets(toolRes.Output)
+				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, stepKind, "Executed "+tc.Name, "completed", safeToolOutput, "Continue with tool observation")
+				_, _ = r.store.AppendMessage(runCtx, task.SessionID, task.ID, "tool", safeToolOutput, "", tc.ID, tc.Name)
 				if isResponsesProto {
-					fco := provider.ResponsesFunctionCallOutputItem(tc.ID, toolRes.Output)
+					fco := provider.ResponsesFunctionCallOutputItem(tc.ID, safeToolOutput)
 					provState.StateItems = append(provState.StateItems, fco)
 					pendingRespDelta = append(pendingRespDelta, fco)
 				}
@@ -1064,7 +1097,8 @@ func (r *Runtime) executeTask(taskID string) {
 		}
 
 		// Branch B: Model produced a final text response without tool calls.
-		if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "assistant", resp.Content, "", "", ""); err != nil {
+		safeFinalContent := review.RedactSecrets(resp.Content)
+		if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "assistant", safeFinalContent, "", "", ""); err != nil {
 			return
 		}
 
@@ -1077,8 +1111,13 @@ func (r *Runtime) executeTask(taskID string) {
 			if !evCheck.Satisfied {
 				lastVerificationBlocker = evCheck.Summary
 				_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "verify", "Verification evidence missing", "failed", evCheck.Summary, evCheck.NextStep)
-				if isBudgetExhausted(usage, task.Budget) {
-					r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, lastVerificationBlocker)
+				treeExhausted, treeReason, _, berr := r.store.CheckTaskTreeBudget(runCtx, task.ID, false)
+				if isBudgetExhausted(usage, task.Budget) || (berr == nil && treeExhausted) {
+					blocker := lastVerificationBlocker
+					if treeReason != "" {
+						blocker = treeReason + "; " + blocker
+					}
+					r.failBudgetExhausted(task.ID, run.ID, currentRev, usage, task.Budget, blocker)
 					return
 				}
 				if _, err := r.store.AppendMessage(runCtx, task.SessionID, task.ID, "user", evCheck.Feedback, "", "", ""); err != nil {
@@ -1102,7 +1141,7 @@ func (r *Runtime) executeTask(taskID string) {
 			}
 		}
 
-		_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "finalize", "Task completed", "completed", resp.Content, "")
+		_, _ = r.store.AddStep(runCtx, task.ID, run.ID, "finalize", "Task completed", "completed", safeFinalContent, "")
 		_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(runCtx, task.ID, run.ID, currentRev, domain.TaskCompleted, "Completed", "", usage, nil)
 		if wokenParentID != "" {
 			r.Enqueue(wokenParentID)
@@ -1134,18 +1173,24 @@ func (r *Runtime) failBudgetExhausted(taskID, runID string, expectedRev int64, u
 		reason += "; completion blocked by unsatisfied verification evidence: " + strings.TrimSpace(review.RedactSecrets(verificationBlocker))
 	}
 	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", "Budget exhausted", "failed", reason, "")
-	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
-	if wokenParentID != "" {
-		r.Enqueue(wokenParentID)
+	upd, _ := r.store.UpdateTaskFromRunDetailed(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Review budget or resume task", reason, usage, nil)
+	for _, cid := range upd.StoppedChildIDs {
+		r.cancelActiveTask(cid)
+	}
+	if upd.WokenParentID != "" {
+		r.Enqueue(upd.WokenParentID)
 	}
 }
 
 func (r *Runtime) failRun(taskID, runID string, expectedRev int64, title, reason string, usage domain.TaskUsage) {
 	safeReason := review.RedactSecrets(reason)
 	_, _ = r.store.AddStep(context.Background(), taskID, runID, "finalize", title, "failed", safeReason, "Inspect error and resume or steer task")
-	_, wokenParentID, _ := r.store.UpdateTaskFromRunWithWakeup(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", safeReason, usage, nil)
-	if wokenParentID != "" {
-		r.Enqueue(wokenParentID)
+	upd, _ := r.store.UpdateTaskFromRunDetailed(context.Background(), taskID, runID, expectedRev, domain.TaskFailed, "Inspect error and resume", safeReason, usage, nil)
+	for _, cid := range upd.StoppedChildIDs {
+		r.cancelActiveTask(cid)
+	}
+	if upd.WokenParentID != "" {
+		r.Enqueue(upd.WokenParentID)
 	}
 }
 
@@ -1564,6 +1609,21 @@ func summarizeToolCalls(calls []provider.ToolCall) string {
 	return strings.Join(names, ", ")
 }
 
+func redactToolCallsForStorage(calls []provider.ToolCall) []provider.ToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]provider.ToolCall, len(calls))
+	for i, c := range calls {
+		out[i] = provider.ToolCall{
+			ID:        c.ID,
+			Name:      c.Name,
+			Arguments: review.RedactJSON(c.Arguments),
+		}
+	}
+	return out
+}
+
 func seedResponsesStateItems(msgs []provider.ChatMessage) []json.RawMessage {
 	items := make([]json.RawMessage, 0, len(msgs))
 	for _, m := range msgs {
@@ -1571,20 +1631,20 @@ func seedResponsesStateItems(msgs []provider.ChatMessage) []json.RawMessage {
 		case "system":
 			continue
 		case "user":
-			items = append(items, provider.ResponsesUserMessageItem(m.Content))
+			items = append(items, provider.ResponsesUserMessageItem(review.RedactSecrets(m.Content)))
 		case "assistant":
 			if m.Content != "" {
 				raw, _ := json.Marshal(map[string]any{
 					"type": "message",
 					"role": "assistant",
 					"content": []map[string]any{
-						{"type": "output_text", "text": m.Content},
+						{"type": "output_text", "text": review.RedactSecrets(m.Content)},
 					},
 				})
 				items = append(items, raw)
 			}
 			for _, tc := range m.ToolCalls {
-				args := tc.Arguments
+				args := review.RedactJSON(tc.Arguments)
 				if strings.TrimSpace(args) == "" {
 					args = "{}"
 				}
@@ -1598,7 +1658,7 @@ func seedResponsesStateItems(msgs []provider.ChatMessage) []json.RawMessage {
 			}
 		case "tool":
 			if strings.TrimSpace(m.ToolCallID) != "" {
-				items = append(items, provider.ResponsesFunctionCallOutputItem(m.ToolCallID, m.Content))
+				items = append(items, provider.ResponsesFunctionCallOutputItem(m.ToolCallID, review.RedactSecrets(m.Content)))
 			}
 		}
 	}

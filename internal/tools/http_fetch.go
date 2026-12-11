@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/local/new-agent/internal/provider"
+	"github.com/local/new-agent/internal/review"
 )
 
 const (
@@ -92,6 +94,34 @@ func (t *httpFetchTool) lookupAddrs(ctx context.Context, host string) ([]netip.A
 	return net.DefaultResolver.LookupNetIP(resolveCtx, "ip", host)
 }
 
+func sanitizeHTTPFetchErr(prefix string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w", prefix, context.DeadlineExceeded)
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		inner := review.RedactSecrets(uerr.Err.Error())
+		if prefix != "" {
+			return fmt.Errorf("%s: %s", prefix, inner)
+		}
+		if uerr.Op != "" {
+			return fmt.Errorf("http %s failed: %s", uerr.Op, inner)
+		}
+		return errors.New(inner)
+	}
+	safe := review.RedactSecrets(err.Error())
+	if prefix != "" {
+		return fmt.Errorf("%s: %s", prefix, safe)
+	}
+	return errors.New(safe)
+}
+
 func (t *httpFetchTool) validateURLAndResolve(ctx context.Context, rawURL string) (*url.URL, netip.Addr, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -99,7 +129,7 @@ func (t *httpFetchTool) validateURLAndResolve(ctx context.Context, rawURL string
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, netip.Addr{}, fmt.Errorf("ssrf blocked: invalid url: %w", err)
+		return nil, netip.Addr{}, sanitizeHTTPFetchErr("ssrf blocked: invalid url", err)
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "http" && scheme != "https" {
@@ -264,17 +294,17 @@ func (t *httpFetchTool) Execute(ctx context.Context, _ ToolContext, argsJSON str
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
-		return ToolResult{}, err
+		return ToolResult{}, sanitizeHTTPFetchErr("http_fetch request error", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ToolResult{}, err
+		return ToolResult{}, sanitizeHTTPFetchErr("http_fetch failed", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return ToolResult{}, err
+		return ToolResult{}, sanitizeHTTPFetchErr("http_fetch read error", err)
 	}
 	truncatedNote := ""
 	if int64(len(body)) > maxBytes {

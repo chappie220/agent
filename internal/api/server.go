@@ -132,7 +132,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/personas/{id}", s.requireAuth(s.handleDeletePersona))
 	s.mux.HandleFunc("GET /api/memories", s.requireAuth(s.handleListOrSearchMemories))
 	s.mux.HandleFunc("POST /api/memories", s.requireAuth(s.handleCreateMemory))
+	s.mux.HandleFunc("GET /api/memories/migrations", s.requireAuth(s.handleListMemoryMigrations))
+	s.mux.HandleFunc("POST /api/memories/migrations/{id}/correct", s.requireAuth(s.handleCorrectMemoryMigration))
 	s.mux.HandleFunc("GET /api/memories/{id}", s.requireAuth(s.handleGetMemory))
+	s.mux.HandleFunc("GET /api/memories/{id}/migrate/preview", s.requireAuth(s.handlePreviewMigrateQuarantinedMemory))
 	s.mux.HandleFunc("POST /api/memories/{id}/correct", s.requireAuth(s.handleCorrectMemory))
 	s.mux.HandleFunc("POST /api/memories/{id}/migrate", s.requireAuth(s.handleMigrateQuarantinedMemory))
 	s.mux.HandleFunc("DELETE /api/memories/{id}", s.requireAuth(s.handleDeleteMemory))
@@ -307,6 +310,12 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if messages == nil {
 		messages = []domain.Message{}
 	}
+	for i := range tasks {
+		tasks[i] = sanitizeTaskForAPI(tasks[i])
+	}
+	for i := range messages {
+		messages[i] = sanitizeMessageForAPI(messages[i])
+	}
 	if schedules == nil {
 		schedules = []domain.Schedule{}
 	}
@@ -379,6 +388,9 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	if tasks == nil {
 		tasks = []domain.Task{}
+	}
+	for i := range tasks {
+		tasks[i] = sanitizeTaskForAPI(tasks[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
 }
@@ -504,15 +516,30 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	if approvals == nil {
 		approvals = []domain.ToolApproval{}
 	}
+	task = sanitizeTaskForAPI(task)
+	for i := range steps {
+		steps[i] = sanitizeStepForAPI(steps[i])
+	}
+	for i := range invocations {
+		invocations[i] = sanitizeInvocationForAPI(invocations[i])
+	}
+	for i := range subtasks {
+		subtasks[i] = sanitizeTaskForAPI(subtasks[i])
+	}
+	var ledger *domain.TaskBudgetLedger
+	if l, lerr := s.store.GetTaskBudgetLedger(ctx, id); lerr == nil {
+		ledger = &l
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"task":        task,
-		"runs":        runs,
-		"steps":       steps,
-		"invocations": invocations,
-		"artifacts":   artifacts,
-		"evidence":    evidence,
-		"subtasks":    subtasks,
-		"approvals":   approvals,
+		"task":          task,
+		"runs":          runs,
+		"steps":         steps,
+		"invocations":   invocations,
+		"artifacts":     artifacts,
+		"evidence":      evidence,
+		"subtasks":      subtasks,
+		"approvals":     approvals,
+		"budget_ledger": ledger,
 	})
 }
 
@@ -740,6 +767,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		if ev.Seq <= lastSent {
 			return true
 		}
+		ev = sanitizeEventForAPI(ev)
 		b, err := json.Marshal(ev)
 		if err != nil {
 			return true
@@ -1160,6 +1188,40 @@ func decodeJSON(r *http.Request, dst any) error {
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
 	return nil
+}
+
+func sanitizeTaskForAPI(t domain.Task) domain.Task {
+	t.LastError = review.RedactSecrets(t.LastError)
+	t.NextStep = review.RedactSecrets(t.NextStep)
+	return t
+}
+
+func sanitizeStepForAPI(st domain.Step) domain.Step {
+	st.Summary = review.RedactSecrets(st.Summary)
+	st.NextStep = review.RedactSecrets(st.NextStep)
+	return st
+}
+
+func sanitizeInvocationForAPI(inv domain.ToolInvocation) domain.ToolInvocation {
+	inv.ArgsJSON = review.RedactJSON(inv.ArgsJSON)
+	inv.ResultJSON = review.RedactJSON(inv.ResultJSON)
+	inv.Error = review.RedactSecrets(inv.Error)
+	return inv
+}
+
+func sanitizeMessageForAPI(m domain.Message) domain.Message {
+	m.Content = review.RedactSecrets(m.Content)
+	if strings.TrimSpace(m.ToolCallsJSON) != "" {
+		m.ToolCallsJSON = review.RedactJSON(m.ToolCallsJSON)
+	}
+	return m
+}
+
+func sanitizeEventForAPI(ev domain.Event) domain.Event {
+	if len(ev.Payload) > 0 {
+		ev.Payload = json.RawMessage(review.RedactJSON(string(ev.Payload)))
+	}
+	return ev
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

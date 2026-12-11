@@ -222,6 +222,7 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 				"redacted":    true,
 				"args_sha256": review.HashArgs(argsJSON),
 			})
+			safeBlockErr := review.RedactSecrets(blockErr.Error())
 			inv := domain.ToolInvocation{
 				ActionID: actionID,
 				TaskID:   tc.TaskID,
@@ -230,10 +231,10 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 				ToolName: toolName,
 				ArgsJSON: string(blockedArgs),
 				Status:   status,
-				Error:    blockErr.Error(),
+				Error:    safeBlockErr,
 			}
 			if r.store != nil {
-				if recorded, rerr := r.store.RecordBlockedInvocation(context.Background(), inv, status, blockErr.Error()); rerr == nil {
+				if recorded, rerr := r.store.RecordBlockedInvocation(context.Background(), inv, status, safeBlockErr); rerr == nil {
 					inv = recorded
 				}
 			}
@@ -241,13 +242,16 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 		}
 	}
 
+	// Persist redacted arguments while passing raw argsJSON to execution/hash checks so
+	// tool behavior and ActionID idempotency are never broken.
+	persistedArgsJSON := review.RedactJSON(argsJSON)
 	inv, existing, err := r.store.RecordInvocationIntent(ctx, domain.ToolInvocation{
 		ActionID: actionID,
 		TaskID:   tc.TaskID,
 		RunID:    tc.RunID,
 		StepID:   tc.StepID,
 		ToolName: toolName,
-		ArgsJSON: argsJSON,
+		ArgsJSON: persistedArgsJSON,
 	})
 	if err != nil {
 		return domain.ToolInvocation{}, ToolResult{}, err
@@ -275,6 +279,7 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 	defer cancel()
 
 	res, execErr := t.Execute(execCtx, tc, argsJSON)
+	res.Output = review.RedactSecrets(res.Output)
 	if len(res.Output) > MaxToolOutputBytes {
 		res.Output = res.Output[:MaxToolOutputBytes] + "\n...[truncated]"
 	}
@@ -288,11 +293,19 @@ func (r *Runner) Run(ctx context.Context, tc ToolContext, actionID, toolName, ar
 		if errors.Is(execErr, context.Canceled) {
 			status = domain.InvocationCancelled
 		}
-		errStr := truncateBytesWithMarker(execErr.Error(), maxToolErrorBytes, "...[truncated]")
+		safeErrText := review.RedactSecrets(execErr.Error())
+		errStr := truncateBytesWithMarker(safeErrText, maxToolErrorBytes, "...[truncated]")
 		_ = r.store.CompleteInvocation(context.Background(), inv.ID, status, string(rawRes), errStr, res.ArtifactIDs)
 		inv.Status = status
 		inv.Error = errStr
-		return inv, res, execErr
+		inv.ResultJSON = string(rawRes)
+		if errors.Is(execErr, context.Canceled) {
+			return inv, res, context.Canceled
+		}
+		if errors.Is(execErr, context.DeadlineExceeded) {
+			return inv, res, fmt.Errorf("%s: %w", errStr, context.DeadlineExceeded)
+		}
+		return inv, res, errors.New(errStr)
 	}
 
 	if err := r.store.CompleteInvocation(context.Background(), inv.ID, domain.InvocationSucceeded, string(rawRes), "", res.ArtifactIDs); err != nil {

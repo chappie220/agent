@@ -1,17 +1,19 @@
 #!/bin/sh
-# WAL-aware SQLite backup, verify, and restore helper for new-agent.
-# Requires sqlite3 online .backup + PRAGMA integrity_check + strict SHA256SUMS manifest
-# explicitly verifying agent.db (rejecting missing/duplicate/malformed/traversal entries).
+# Crash-safe, WAL-aware SQLite backup, verify, recover, and restore helper for new-agent.
 #
-# Restore locking & boundary:
-# - Acquires an exclusive maintenance lock (${DATA_DIR}/.maintenance.lock, checked by
-#   OpenRC start_pre()) so the managed new-agent service cannot restart during restore,
-#   and prevents concurrent restores.
-# - Scans OpenRC status, /proc/[0-9]*/fd/*, and fuser BOTH before staging AND immediately
-#   before replacing live agent.db (failing closed if process-check proof is unavailable).
-# - Limitation: /proc and fuser scans are point-in-time checks, NOT a kernel-enforced
-#   exclusive lock against arbitrary unmanaged external processes opening files in the
-#   narrow window immediately before mv; operators must keep unmanaged tools off DATA_DIR.
+# Crash-safety & transactional restore design:
+# - Uses sqlite3 online ".backup" API + PRAGMA integrity_check + strict SHA256SUMS manifest
+#   explicitly verifying agent.db (rejecting missing/duplicate/malformed/traversal entries).
+# - All candidate files (DB, artifacts, skills) are staged and validated inside
+#   ${DATA_DIR}/.restore-state/stage (same filesystem as DATA_DIR) BEFORE any live file is touched.
+# - Persists a phase journal (${DATA_DIR}/.restore-state/journal) across PREPARE -> SWAPPING ->
+#   VERIFYING -> COMMITTED so sudden crashes (SIGKILL) or signals (SIGINT/SIGTERM) recover
+#   deterministically from journal + actual files on disk, even when BACKUP_ROOT / PRE_DIR is on
+#   a different filesystem.
+# - Traps SIGINT/SIGTERM so no later replacement stage executes after a signal arrives.
+# - Fails closed on ambiguity (never invokes sqlite3 on a missing DB path to avoid creating an
+#   empty database); if rollback cannot complete safely, keeps .maintenance.lock, .restore-state,
+#   and the safety backup directory with explicit operator instructions.
 #
 # UNTESTED ON LIVE HARDWARE — validate in a staging directory before production use.
 
@@ -29,13 +31,14 @@ Usage:
   backup-restore.sh [--dry-run] [--data-dir DIR] [--backup-dir DIR] backup
   backup-restore.sh [--dry-run] [--data-dir DIR] verify <backup-snapshot-dir>
   backup-restore.sh [--dry-run] [--data-dir DIR] restore <backup-snapshot-dir>
+  backup-restore.sh [--dry-run] [--data-dir DIR] recover
 
 Notes:
   - Uses sqlite3 online ".backup" API + PRAGMA integrity_check (WAL-aware, safe while running).
   - Never copies an active SQLite WAL main DB file with plain cp.
   - verify and restore require both agent.db and a valid SHA256SUMS manifest explicitly containing agent.db.
-  - restore creates an exclusive ${DATA_DIR}/.maintenance.lock (honored by OpenRC start_pre()) and
-    verifies no active DB process before staging AND immediately before replacing live agent.db.
+  - restore uses a persistent phase journal (${DATA_DIR}/.restore-state/journal), same-FS atomic
+    staging/preservation, exclusive ${DATA_DIR}/.maintenance.lock, and idempotent crash recovery.
 EOF
 }
 
@@ -50,14 +53,58 @@ require_tools() {
 	fi
 }
 
+# check_integrity refuses to open a missing or empty file so sqlite3 never creates an empty DB.
 check_integrity() {
 	db_target="$1"
+	if [ ! -f "$db_target" ] || [ -L "$db_target" ] || [ ! -s "$db_target" ]; then
+		echo "error: SQLite database missing, symlinked, or empty at ${db_target}; refusing to create empty DB" >&2
+		return 1
+	fi
 	chk="$(sqlite3 "$db_target" "PRAGMA integrity_check;" | head -n 1)"
 	if [ "$chk" != "ok" ]; then
 		echo "error: SQLite integrity check failed for ${db_target} (${chk:-empty})" >&2
 		return 1
 	fi
 	return 0
+}
+
+get_file_mode() {
+	path="$1"
+	fallback="$2"
+	m="$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null || printf '%s' "$fallback")"
+	case "$m" in
+		[0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) printf '%s' "$m" ;;
+		*) printf '%s' "$fallback" ;;
+	esac
+}
+
+get_file_owner() {
+	path="$1"
+	stat -c '%u:%g' "$path" 2>/dev/null || stat -f '%u:%g' "$path" 2>/dev/null || printf ''
+}
+
+apply_mode_owner() {
+	target="$1"
+	mode="$2"
+	owner="$3"
+	[ -e "$target" ] || return 0
+	if [ -n "$mode" ]; then
+		chmod "$mode" "$target" 2>/dev/null || true
+	fi
+	if [ -n "$owner" ] && [ "$(id -u)" -eq 0 ]; then
+		chown "$owner" "$target" 2>/dev/null || true
+	fi
+}
+
+pid_is_alive() {
+	p="$1"
+	case "$p" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	if [ -d "/proc/${p}" ]; then
+		return 0
+	fi
+	kill -0 "$p" 2>/dev/null
 }
 
 check_no_active_db_process() {
@@ -101,12 +148,6 @@ check_no_active_db_process() {
 	return 0
 }
 
-# verify_snapshot enforces:
-# 1) agent.db and SHA256SUMS exist as regular non-symlink files,
-# 2) every manifest line is strictly "<64-hex>  <clean-basename>" with no duplicates/traversal/unexpected names,
-# 3) agent.db is explicitly present in SHA256SUMS and its computed SHA-256 matches,
-# 4) sha256sum -c passes for all manifest entries, and
-# 5) agent.db passes PRAGMA integrity_check.
 verify_snapshot() {
 	src_dir="$1"
 	if [ ! -f "${src_dir}/agent.db" ] || [ -L "${src_dir}/agent.db" ]; then
@@ -165,6 +206,251 @@ verify_snapshot() {
 	check_integrity "${src_dir}/agent.db"
 }
 
+inject_fault() {
+	point="$1"
+	inj="${NEW_AGENT_RESTORE_INJECT_FAIL:-}"
+	[ -n "$inj" ] || return 0
+	if [ "$inj" = "$point" ]; then
+		echo "injected fault at ${point}" >&2
+		return 1
+	fi
+	if [ "$inj" = "term:${point}" ]; then
+		echo "injected SIGTERM at ${point}" >&2
+		kill -TERM "$$"
+		return 143
+	fi
+	if [ "$inj" = "kill:${point}" ]; then
+		echo "injected SIGKILL at ${point}" >&2
+		kill -KILL "$$"
+	fi
+	return 0
+}
+
+write_journal() {
+	j_phase="$1"
+	mkdir -p "$STATE_DIR"
+	chmod 0700 "$STATE_DIR"
+	tmp_j="${JOURNAL_FILE}.tmp.$$"
+	cat > "$tmp_j" <<EOF
+PHASE=${j_phase}
+PID=$$
+HAD_DB=${HAD_DB}
+HAD_WAL=${HAD_WAL}
+HAD_SHM=${HAD_SHM}
+HAD_ARTIFACTS=${HAD_ARTIFACTS}
+HAD_SKILLS=${HAD_SKILLS}
+HAS_STAGE_ARTIFACTS=${HAS_STAGE_ARTIFACTS}
+HAS_STAGE_SKILLS=${HAS_STAGE_SKILLS}
+DATA_DIR_MODE=${DATA_DIR_MODE}
+DB_MODE=${DB_MODE}
+DB_OWNER=${DB_OWNER}
+ART_MODE=${ART_MODE}
+ART_OWNER=${ART_OWNER}
+SKILLS_MODE=${SKILLS_MODE}
+SKILLS_OWNER=${SKILLS_OWNER}
+PRE_DIR=${PRE_DIR}
+EOF
+	chmod 0600 "$tmp_j"
+	mv -f "$tmp_j" "$JOURNAL_FILE"
+}
+
+read_journal_val() {
+	key="$1"
+	awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$JOURNAL_FILE" 2>/dev/null || true
+}
+
+print_manual_recovery_instructions() {
+	reason="$1"
+	cat >&2 <<EOF
+error: restore rollback/recovery halted fail-closed: ${reason}
+Preserved state has NOT been deleted:
+  - Maintenance lock:  ${MAINT_LOCK} (keeps OpenRC from restarting new-agent)
+  - Restore state dir: ${STATE_DIR} (journal, orig/, stage/, failed/)
+  - Safety snapshot:   ${PRE_DIR:-<see journal PRE_DIR>}
+Operator recovery steps:
+  1. Stop all processes accessing ${DATA_DIR}/agent.db (check OpenRC and fuser/lsof).
+  2. Inspect ${STATE_DIR}/journal and ${STATE_DIR}/orig/.
+  3. Re-run: sh backup-restore.sh --data-dir "${DATA_DIR}" recover
+  4. Only after PRAGMA integrity_check returns 'ok', remove ${MAINT_LOCK} and start new-agent.
+EOF
+}
+
+# recover_from_journal inspects ${STATE_DIR}/journal + actual files on disk and idempotently
+# restores the pre-restore state (or finishes cleanup if PHASE=COMMITTED).
+# Fails closed on ambiguity without ever creating an empty database.
+recover_from_journal() {
+	if [ ! -e "$JOURNAL_FILE" ]; then
+		if [ -d "$STATE_DIR" ]; then
+			# State dir without journal is ambiguous if orig/ has files.
+			if [ -e "${STATE_DIR}/orig/agent.db" ] || [ -e "${STATE_DIR}/orig/artifacts" ] || [ -e "${STATE_DIR}/orig/skills" ]; then
+				print_manual_recovery_instructions "restore orig/ files exist without a phase journal"
+				return 1
+			fi
+			rm -rf "$STATE_DIR"
+		fi
+		return 0
+	fi
+	if [ -L "$JOURNAL_FILE" ] || [ ! -f "$JOURNAL_FILE" ]; then
+		print_manual_recovery_instructions "journal path is not a regular file"
+		return 1
+	fi
+
+	j_phase="$(read_journal_val PHASE)"
+	j_had_db="$(read_journal_val HAD_DB)"
+	j_had_wal="$(read_journal_val HAD_WAL)"
+	j_had_shm="$(read_journal_val HAD_SHM)"
+	j_had_art="$(read_journal_val HAD_ARTIFACTS)"
+	j_had_skills="$(read_journal_val HAD_SKILLS)"
+	j_stage_art="$(read_journal_val HAS_STAGE_ARTIFACTS)"
+	j_stage_skills="$(read_journal_val HAS_STAGE_SKILLS)"
+	j_data_mode="$(read_journal_val DATA_DIR_MODE)"
+	j_db_mode="$(read_journal_val DB_MODE)"
+	j_db_owner="$(read_journal_val DB_OWNER)"
+	j_art_mode="$(read_journal_val ART_MODE)"
+	j_art_owner="$(read_journal_val ART_OWNER)"
+	j_skills_mode="$(read_journal_val SKILLS_MODE)"
+	j_skills_owner="$(read_journal_val SKILLS_OWNER)"
+	j_pre_dir="$(read_journal_val PRE_DIR)"
+	[ -n "$j_pre_dir" ] && PRE_DIR="$j_pre_dir"
+
+	case "$j_phase" in
+		PREPARE)
+			if [ "$j_had_db" = "1" ] && [ ! -f "$DB_PATH" ]; then
+				print_manual_recovery_instructions "journal indicates PREPARE with live DB present, but ${DB_PATH} is missing"
+				return 1
+			fi
+			rm -rf "${STATE_DIR}/stage" "$JOURNAL_FILE"
+			rmdir "${STATE_DIR}/orig" 2>/dev/null || true
+			rmdir "$STATE_DIR" 2>/dev/null || true
+			rm -f "$MAINT_LOCK"
+			return 0
+			;;
+		COMMITTED)
+			if [ ! -f "$DB_PATH" ] || ! check_integrity "$DB_PATH"; then
+				print_manual_recovery_instructions "journal indicates COMMITTED, but ${DB_PATH} failed verification"
+				return 1
+			fi
+			rm -rf "$STATE_DIR"
+			rm -f "$MAINT_LOCK"
+			return 0
+			;;
+		SWAPPING|VERIFYING)
+			if ! check_no_active_db_process "$DB_PATH"; then
+				print_manual_recovery_instructions "active DB process prevents safe rollback"
+				return 1
+			fi
+			mkdir -p "${STATE_DIR}/failed"
+			chmod 0700 "${STATE_DIR}/failed"
+
+			# Roll back DB + WAL + SHM without ever creating an empty DB.
+			if [ "$j_had_db" = "1" ]; then
+				if [ ! -f "${STATE_DIR}/orig/agent.db" ] && [ ! -f "$DB_PATH" ]; then
+					print_manual_recovery_instructions "ambiguous DB state: neither live agent.db nor orig/agent.db exists"
+					return 1
+				fi
+				if [ -f "${STATE_DIR}/orig/agent.db" ]; then
+					[ ! -e "$DB_PATH" ] || mv "$DB_PATH" "${STATE_DIR}/failed/agent.db"
+					[ ! -e "${DB_PATH}-wal" ] || mv "${DB_PATH}-wal" "${STATE_DIR}/failed/agent.db-wal"
+					[ ! -e "${DB_PATH}-shm" ] || mv "${DB_PATH}-shm" "${STATE_DIR}/failed/agent.db-shm"
+					mv "${STATE_DIR}/orig/agent.db" "$DB_PATH"
+					apply_mode_owner "$DB_PATH" "$j_db_mode" "$j_db_owner"
+					if [ -e "${STATE_DIR}/orig/agent.db-wal" ]; then
+						mv "${STATE_DIR}/orig/agent.db-wal" "${DB_PATH}-wal"
+						apply_mode_owner "${DB_PATH}-wal" "$j_db_mode" "$j_db_owner"
+					fi
+					if [ -e "${STATE_DIR}/orig/agent.db-shm" ]; then
+						mv "${STATE_DIR}/orig/agent.db-shm" "${DB_PATH}-shm"
+						apply_mode_owner "${DB_PATH}-shm" "$j_db_mode" "$j_db_owner"
+					fi
+				else
+					# orig/agent.db was not moved yet; still restore any moved sidecars if present.
+					if [ "$j_had_wal" = "1" ] && [ ! -e "${DB_PATH}-wal" ] && [ -e "${STATE_DIR}/orig/agent.db-wal" ]; then
+						mv "${STATE_DIR}/orig/agent.db-wal" "${DB_PATH}-wal"
+					fi
+					if [ "$j_had_shm" = "1" ] && [ ! -e "${DB_PATH}-shm" ] && [ -e "${STATE_DIR}/orig/agent.db-shm" ]; then
+						mv "${STATE_DIR}/orig/agent.db-shm" "${DB_PATH}-shm"
+					fi
+				fi
+				if ! check_integrity "$DB_PATH"; then
+					print_manual_recovery_instructions "rolled-back ${DB_PATH} failed PRAGMA integrity_check"
+					return 1
+				fi
+			else
+				# Live DB did not exist originally; remove any newly placed DB files to failed/.
+				[ ! -e "$DB_PATH" ] || mv "$DB_PATH" "${STATE_DIR}/failed/agent.db"
+				[ ! -e "${DB_PATH}-wal" ] || mv "${DB_PATH}-wal" "${STATE_DIR}/failed/agent.db-wal"
+				[ ! -e "${DB_PATH}-shm" ] || mv "${DB_PATH}-shm" "${STATE_DIR}/failed/agent.db-shm"
+			fi
+
+			# Roll back artifacts directory atomically.
+			if [ "$j_stage_art" = "1" ]; then
+				if [ "$j_had_art" = "1" ]; then
+					if [ -d "${STATE_DIR}/orig/artifacts" ]; then
+						rm -rf "${STATE_DIR}/failed/artifacts"
+						[ ! -e "$ARTIFACTS_DIR" ] || mv "$ARTIFACTS_DIR" "${STATE_DIR}/failed/artifacts"
+						mv "${STATE_DIR}/orig/artifacts" "$ARTIFACTS_DIR"
+						apply_mode_owner "$ARTIFACTS_DIR" "$j_art_mode" "$j_art_owner"
+					elif [ ! -d "$ARTIFACTS_DIR" ]; then
+						print_manual_recovery_instructions "ambiguous artifacts state: neither live artifacts/ nor orig/artifacts/ exists"
+						return 1
+					fi
+				else
+					rm -rf "${STATE_DIR}/failed/artifacts"
+					[ ! -e "$ARTIFACTS_DIR" ] || mv "$ARTIFACTS_DIR" "${STATE_DIR}/failed/artifacts"
+				fi
+			fi
+
+			# Roll back skills directory atomically.
+			if [ "$j_stage_skills" = "1" ]; then
+				if [ "$j_had_skills" = "1" ]; then
+					if [ -d "${STATE_DIR}/orig/skills" ]; then
+						rm -rf "${STATE_DIR}/failed/skills"
+						[ ! -e "$SKILLS_DIR" ] || mv "$SKILLS_DIR" "${STATE_DIR}/failed/skills"
+						mv "${STATE_DIR}/orig/skills" "$SKILLS_DIR"
+						apply_mode_owner "$SKILLS_DIR" "$j_skills_mode" "$j_skills_owner"
+					elif [ ! -d "$SKILLS_DIR" ]; then
+						print_manual_recovery_instructions "ambiguous skills state: neither live skills/ nor orig/skills/ exists"
+						return 1
+					fi
+				else
+					rm -rf "${STATE_DIR}/failed/skills"
+					[ ! -e "$SKILLS_DIR" ] || mv "$SKILLS_DIR" "${STATE_DIR}/failed/skills"
+				fi
+			fi
+
+			[ -n "$j_data_mode" ] && chmod "$j_data_mode" "$DATA_DIR" 2>/dev/null || true
+			rm -rf "$STATE_DIR"
+			rm -f "$MAINT_LOCK"
+			echo "Recovered interrupted restore cleanly in ${DATA_DIR}" >&2
+			return 0
+			;;
+		*)
+			print_manual_recovery_instructions "unknown or corrupt journal phase '${j_phase}'"
+			return 1
+			;;
+	esac
+}
+
+check_stale_or_active_lock() {
+	if [ -e "$MAINT_LOCK" ]; then
+		lock_pid="$(awk -F= '$1 == "pid" { print $2; exit }' "$MAINT_LOCK" 2>/dev/null || true)"
+		if [ -n "$lock_pid" ] && pid_is_alive "$lock_pid"; then
+			echo "error: maintenance/restore lock is held by active process pid=${lock_pid} at ${MAINT_LOCK}" >&2
+			return 1
+		fi
+		if [ ! -e "$JOURNAL_FILE" ]; then
+			echo "error: maintenance lock exists at ${MAINT_LOCK} without restore journal; manual inspection required" >&2
+			return 1
+		fi
+		# Lock belongs to a dead crashed process with a valid journal -> recover first!
+		return 2
+	fi
+	if [ -e "$JOURNAL_FILE" ]; then
+		return 2
+	fi
+	return 0
+}
+
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--dry-run)
@@ -183,7 +469,7 @@ while [ $# -gt 0 ]; do
 			usage
 			exit 0
 			;;
-		backup|verify|restore)
+		backup|verify|restore|recover)
 			ACTION="$1"
 			shift
 			if [ "$ACTION" = "verify" ] || [ "$ACTION" = "restore" ]; then
@@ -213,6 +499,10 @@ require_tools
 DB_PATH="${DATA_DIR}/agent.db"
 ARTIFACTS_DIR="${DATA_DIR}/artifacts"
 SKILLS_DIR="${DATA_DIR}/skills"
+MAINT_LOCK="${DATA_DIR}/.maintenance.lock"
+STATE_DIR="${DATA_DIR}/.restore-state"
+JOURNAL_FILE="${STATE_DIR}/journal"
+PRE_DIR=""
 
 case "$ACTION" in
 	backup)
@@ -257,95 +547,210 @@ case "$ACTION" in
 		echo "Verification passed: ${RESTORE_SRC}"
 		;;
 
-	restore)
-		verify_snapshot "$RESTORE_SRC"
-		MAINT_LOCK="${DATA_DIR}/.maintenance.lock"
-		if [ -e "$MAINT_LOCK" ]; then
-			echo "error: maintenance/restore lock already exists at ${MAINT_LOCK}; another restore may be in progress" >&2
+	recover)
+		rc=0
+		check_stale_or_active_lock || rc=$?
+		if [ "$rc" -eq 1 ]; then
 			exit 1
 		fi
-		check_no_active_db_process "$DB_PATH"
 		if [ "$DRY_RUN" -eq 1 ]; then
+			if [ "$rc" -eq 2 ]; then
+				echo "[dry-run] backup-restore.sh recover plan: interrupted restore journal detected at ${JOURNAL_FILE}"
+			else
+				echo "[dry-run] backup-restore.sh recover plan: clean (no interrupted restore)"
+			fi
+			exit 0
+		fi
+		if [ "$rc" -eq 2 ]; then
+			recover_from_journal
+		else
+			echo "No interrupted restore to recover in ${DATA_DIR}"
+		fi
+		;;
+
+	restore)
+		verify_snapshot "$RESTORE_SRC"
+		rc=0
+		check_stale_or_active_lock || rc=$?
+		if [ "$rc" -eq 1 ]; then
+			exit 1
+		fi
+		if [ "$DRY_RUN" -eq 1 ]; then
+			if [ "$rc" -eq 2 ]; then
+				echo "error: interrupted restore journal present at ${JOURNAL_FILE}; run recover before restore" >&2
+				exit 1
+			fi
+			check_no_active_db_process "$DB_PATH"
 			echo "[dry-run] backup-restore.sh restore plan"
 			echo "  snapshot:  ${RESTORE_SRC} (strict SHA256SUMS + agent.db + PRAGMA integrity_check ok)"
 			echo "  target_db: ${DB_PATH} (no active DB process detected; maintenance lock checked)"
-			echo "  method:    exclusive .maintenance.lock + pre-restore sqlite3 .backup + recheck before atomic replace + rollback"
+			echo "  method:    phase journal + same-FS staging/validation + drift recheck + atomic swap + crash recovery"
 			exit 0
 		fi
 
+		if [ "$rc" -eq 2 ]; then
+			echo "Detected crashed previous restore; recovering before starting new restore..." >&2
+			recover_from_journal
+		fi
+
+		check_no_active_db_process "$DB_PATH"
 		mkdir -p "$DATA_DIR"
-		# Atomically acquire exclusive maintenance lock (OpenRC start_pre() refuses to start while present).
+		DATA_DIR_MODE="$(get_file_mode "$DATA_DIR" "750")"
 		if ! (set -C; printf 'pid=%s\nstarted=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MAINT_LOCK") 2>/dev/null; then
 			echo "error: failed to acquire exclusive maintenance lock at ${MAINT_LOCK}" >&2
 			exit 1
 		fi
 
 		PRE_DIR="${DATA_DIR}.pre-restore-$(date -u +%Y%m%dT%H%M%SZ)"
-		DB_MODIFIED=0
-		ORIG_DB_SAVED=0
-		ORIG_WAL_SAVED=0
-		ORIG_SHM_SAVED=0
-		cleanup_and_rollback() {
+		HAD_DB=0
+		HAD_WAL=0
+		HAD_SHM=0
+		HAD_ARTIFACTS=0
+		HAD_SKILLS=0
+		HAS_STAGE_ARTIFACTS=0
+		HAS_STAGE_SKILLS=0
+		DB_MODE="640"
+		DB_OWNER=""
+		ART_MODE="750"
+		ART_OWNER=""
+		SKILLS_MODE="750"
+		SKILLS_OWNER=""
+
+		if [ -f "$DB_PATH" ]; then
+			HAD_DB=1
+			DB_MODE="$(get_file_mode "$DB_PATH" "640")"
+			DB_OWNER="$(get_file_owner "$DB_PATH")"
+		fi
+		[ -e "${DB_PATH}-wal" ] && HAD_WAL=1
+		[ -e "${DB_PATH}-shm" ] && HAD_SHM=1
+		if [ -d "$ARTIFACTS_DIR" ]; then
+			HAD_ARTIFACTS=1
+			ART_MODE="$(get_file_mode "$ARTIFACTS_DIR" "750")"
+			ART_OWNER="$(get_file_owner "$ARTIFACTS_DIR")"
+		fi
+		if [ -d "$SKILLS_DIR" ]; then
+			HAD_SKILLS=1
+			SKILLS_MODE="$(get_file_mode "$SKILLS_DIR" "750")"
+			SKILLS_OWNER="$(get_file_owner "$SKILLS_DIR")"
+		fi
+		[ -f "${RESTORE_SRC}/artifacts.tar.gz" ] && HAS_STAGE_ARTIFACTS=1
+		[ -f "${RESTORE_SRC}/skills.tar.gz" ] && HAS_STAGE_SKILLS=1
+
+		RESTORE_COMPLETED=0
+		SIGNAL_ABORT=0
+		on_signal() {
+			SIGNAL_ABORT=1
+			exit 143
+		}
+		cleanup_on_exit() {
 			trap - EXIT INT TERM
-			rm -f "${DB_PATH}.restoring"
-			if [ "$DB_MODIFIED" -eq 1 ]; then
-				DB_MODIFIED=0
-				if check_no_active_db_process "$DB_PATH"; then
-					echo "warning: formal database changed; restoring preserved original files from ${PRE_DIR}" >&2
-					[ ! -e "$DB_PATH" ] || mv "$DB_PATH" "${PRE_DIR}/failed-agent.db" || true
-					[ ! -e "${DB_PATH}-wal" ] || mv "${DB_PATH}-wal" "${PRE_DIR}/failed-agent.db-wal" || true
-					[ ! -e "${DB_PATH}-shm" ] || mv "${DB_PATH}-shm" "${PRE_DIR}/failed-agent.db-shm" || true
-					[ "$ORIG_DB_SAVED" -ne 1 ] || mv "${PRE_DIR}/original-agent.db" "$DB_PATH" || true
-					[ "$ORIG_WAL_SAVED" -ne 1 ] || mv "${PRE_DIR}/original-agent.db-wal" "${DB_PATH}-wal" || true
-					[ "$ORIG_SHM_SAVED" -ne 1 ] || mv "${PRE_DIR}/original-agent.db-shm" "${DB_PATH}-shm" || true
+			if [ "$RESTORE_COMPLETED" -ne 1 ]; then
+				if [ -e "$JOURNAL_FILE" ]; then
+					recover_from_journal || true
 				else
-					echo "error: active DB process prevents rollback; preserved files remain in ${PRE_DIR}" >&2
+					rm -rf "$STATE_DIR"
+					rm -f "$MAINT_LOCK"
 				fi
 			fi
-			rm -f "$MAINT_LOCK"
 		}
-		trap cleanup_and_rollback EXIT INT TERM
+		trap on_signal INT TERM
+		trap cleanup_on_exit EXIT
 
-		# Preparation phase: snapshot the live DB, stage the restore, and verify the
-		# live DB has not changed since the snapshot. Failures here never roll back
-		# or touch the formal DB/WAL/SHM files.
-		mkdir -p "$PRE_DIR"
-		chmod 0700 "$PRE_DIR"
-		BASE_DB_PRESENT=0
-		if [ -f "$DB_PATH" ]; then
-			BASE_DB_PRESENT=1
+		# Phase 1: PREPARE — snapshot live DB, stage & validate EVERY candidate on the same FS,
+		# and verify live DB did not drift before touching any formal file.
+		mkdir -p "${STATE_DIR}/stage" "${STATE_DIR}/orig" "$PRE_DIR"
+		chmod 0700 "$STATE_DIR" "${STATE_DIR}/stage" "${STATE_DIR}/orig" "$PRE_DIR"
+		write_journal "PREPARE"
+
+		if [ "$HAD_DB" -eq 1 ]; then
 			sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${PRE_DIR}/agent.db'"
 			check_integrity "${PRE_DIR}/agent.db"
 		fi
-		sqlite3 "${RESTORE_SRC}/agent.db" ".timeout 10000" ".backup '${DB_PATH}.restoring'"
-		check_integrity "${DB_PATH}.restoring"
+		sqlite3 "${RESTORE_SRC}/agent.db" ".timeout 10000" ".backup '${STATE_DIR}/stage/agent.db'"
+		check_integrity "${STATE_DIR}/stage/agent.db"
+		apply_mode_owner "${STATE_DIR}/stage/agent.db" "$DB_MODE" "$DB_OWNER"
+
+		if [ "$HAS_STAGE_ARTIFACTS" -eq 1 ]; then
+			tar -C "${STATE_DIR}/stage" -xzf "${RESTORE_SRC}/artifacts.tar.gz"
+			if [ ! -d "${STATE_DIR}/stage/artifacts" ]; then
+				echo "error: staged artifacts.tar.gz did not extract an artifacts/ directory" >&2
+				exit 1
+			fi
+			apply_mode_owner "${STATE_DIR}/stage/artifacts" "$ART_MODE" "$ART_OWNER"
+		fi
+		if [ "$HAS_STAGE_SKILLS" -eq 1 ]; then
+			tar -C "${STATE_DIR}/stage" -xzf "${RESTORE_SRC}/skills.tar.gz"
+			if [ ! -d "${STATE_DIR}/stage/skills" ]; then
+				echo "error: staged skills.tar.gz did not extract a skills/ directory" >&2
+				exit 1
+			fi
+			apply_mode_owner "${STATE_DIR}/stage/skills" "$SKILLS_MODE" "$SKILLS_OWNER"
+		fi
+
+		inject_fault "after_prepare_stage"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
+
 		check_no_active_db_process "$DB_PATH"
-		if [ "$BASE_DB_PRESENT" -eq 1 ]; then
-			if [ ! -f "$DB_PATH" ]; then echo "error: live database disappeared after safety snapshot; refusing restore" >&2; exit 1; fi
+		if [ "$HAD_DB" -eq 1 ]; then
+			if [ ! -f "$DB_PATH" ]; then
+				echo "error: live database disappeared after safety snapshot; refusing restore" >&2
+				exit 1
+			fi
 			sqlite3 "$DB_PATH" ".timeout 10000" ".backup '${PRE_DIR}/agent.db.recheck'"
-			if ! cmp -s "${PRE_DIR}/agent.db" "${PRE_DIR}/agent.db.recheck"; then echo "error: live database changed after safety snapshot; refusing restore" >&2; exit 1; fi
+			if ! cmp -s "${PRE_DIR}/agent.db" "${PRE_DIR}/agent.db.recheck"; then
+				echo "error: live database changed after safety snapshot; refusing restore" >&2
+				exit 1
+			fi
 		else
-			if [ -e "$DB_PATH" ]; then echo "error: live database appeared after safety snapshot; refusing restore" >&2; exit 1; fi
+			if [ -e "$DB_PATH" ]; then
+				echo "error: live database appeared after safety snapshot; refusing restore" >&2
+				exit 1
+			fi
 		fi
 
-		# Formal replacement phase. Preserve the exact original DB and any existing
-		# SQLite sidecars by rename; never unlink WAL/SHM as part of replacement.
+		# Phase 2: SWAPPING — record journal BEFORE touching any formal path;
+		# every move is same-FS atomic rename(2) preserving originals & WAL/SHM.
 		check_no_active_db_process "$DB_PATH"
-		if [ -e "$DB_PATH" ]; then mv "$DB_PATH" "${PRE_DIR}/original-agent.db"; ORIG_DB_SAVED=1; DB_MODIFIED=1; fi
-		if [ -e "${DB_PATH}-wal" ]; then mv "${DB_PATH}-wal" "${PRE_DIR}/original-agent.db-wal"; ORIG_WAL_SAVED=1; DB_MODIFIED=1; fi
-		if [ -e "${DB_PATH}-shm" ]; then mv "${DB_PATH}-shm" "${PRE_DIR}/original-agent.db-shm"; ORIG_SHM_SAVED=1; DB_MODIFIED=1; fi
-		mv "${DB_PATH}.restoring" "$DB_PATH"
-		DB_MODIFIED=1
+		inject_fault "before_swap_db"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
+		write_journal "SWAPPING"
+
+		if [ -e "$DB_PATH" ]; then mv "$DB_PATH" "${STATE_DIR}/orig/agent.db"; fi
+		if [ -e "${DB_PATH}-wal" ]; then mv "${DB_PATH}-wal" "${STATE_DIR}/orig/agent.db-wal"; fi
+		if [ -e "${DB_PATH}-shm" ]; then mv "${DB_PATH}-shm" "${STATE_DIR}/orig/agent.db-shm"; fi
+		mv "${STATE_DIR}/stage/agent.db" "$DB_PATH"
+		apply_mode_owner "$DB_PATH" "$DB_MODE" "$DB_OWNER"
+
+		inject_fault "after_swap_db"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
+
+		if [ "$HAS_STAGE_ARTIFACTS" -eq 1 ]; then
+			if [ -e "$ARTIFACTS_DIR" ]; then mv "$ARTIFACTS_DIR" "${STATE_DIR}/orig/artifacts"; fi
+			mv "${STATE_DIR}/stage/artifacts" "$ARTIFACTS_DIR"
+			apply_mode_owner "$ARTIFACTS_DIR" "$ART_MODE" "$ART_OWNER"
+		fi
+
+		inject_fault "after_swap_artifacts"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
+
+		if [ "$HAS_STAGE_SKILLS" -eq 1 ]; then
+			if [ -e "$SKILLS_DIR" ]; then mv "$SKILLS_DIR" "${STATE_DIR}/orig/skills"; fi
+			mv "${STATE_DIR}/stage/skills" "$SKILLS_DIR"
+			apply_mode_owner "$SKILLS_DIR" "$SKILLS_MODE" "$SKILLS_OWNER"
+		fi
+
+		# Phase 3: VERIFYING
+		write_journal "VERIFYING"
+		inject_fault "before_verify"
+		[ "$SIGNAL_ABORT" -eq 0 ] || exit 143
 		check_integrity "$DB_PATH"
+		chmod "$DATA_DIR_MODE" "$DATA_DIR" 2>/dev/null || true
 
-		if [ -f "${RESTORE_SRC}/artifacts.tar.gz" ]; then
-			tar -C "$DATA_DIR" -xzf "${RESTORE_SRC}/artifacts.tar.gz"
-		fi
-		if [ -f "${RESTORE_SRC}/skills.tar.gz" ]; then
-			tar -C "$DATA_DIR" -xzf "${RESTORE_SRC}/skills.tar.gz"
-		fi
-
-		DB_MODIFIED=0
+		# Phase 4: COMMITTED
+		write_journal "COMMITTED"
+		rm -rf "$STATE_DIR"
+		rm -f "$MAINT_LOCK"
+		RESTORE_COMPLETED=1
 		echo "Restore completed into ${DATA_DIR} (pre-restore backup at ${PRE_DIR}). Start new-agent and check /api/health."
 		;;
 esac

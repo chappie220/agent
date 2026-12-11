@@ -129,14 +129,14 @@ func HashArgs(argsJSON string) string {
 var (
 	rePrivateKey       = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	reAuthHeader       = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
-	reURLUserInfo      = regexp.MustCompile(`(?i)(https?://)([^/\s:@]+):([^/\s@]+)@`)
+	reURLUserInfo      = regexp.MustCompile(`(?i)(https?://)([^/\s@]+)@`)
 	reOpenAIKey        = regexp.MustCompile(`\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}\b`)
 	reGitHubToken      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b`)
 	reSlackToken       = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)
 	reAWSAccessKey     = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
-	reSensitiveQuery   = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd|key|sig|signature)=)([^&\s"'<>]+)`)
-	reSensitiveKV      = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|secret|authorization)\b\s*[:=]\s*["']?)([^\s"',;}\]]+)`)
-	reSensitiveKeyName = regexp.MustCompile(`(?i)(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|secret|token|authorization|private[_-]?key)$`)
+	reSensitiveQuery   = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password|passwd|key|sig|signature|auth|jwt|credential)=)([^&#\s"'<>}\]]+)`)
+	reSensitiveKV      = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|token|secret|authorization|x[_-]?api[_-]?key|cookie|set[_-]?cookie)\b\s*[:=]\s*["']?)([^\s"',;}\]]+)`)
+	reSensitiveKeyName = regexp.MustCompile(`(?i)(?:^|[_-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|secret[_-]?key|client[_-]?secret|password|passwd|secret|token|authorization|private[_-]?key|x[_-]?api[_-]?key|cookie|set[_-]?cookie|credential)$`)
 )
 
 // RedactSecrets masks obvious credential patterns before sending data to OpenAI
@@ -154,6 +154,70 @@ func RedactSecrets(s string) string {
 	out = reAWSAccessKey.ReplaceAllString(out, "[REDACTED_AWS_KEY]")
 	out = reSensitiveQuery.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reSensitiveKV.ReplaceAllString(out, "${1}[REDACTED]")
+	return out
+}
+
+// RedactJSON redacts obvious secrets inside JSON while preserving valid compact JSON structure.
+// Non-JSON inputs fall back to RedactSecrets.
+func RedactJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err == nil {
+		var extra any
+		if dec.Decode(&extra) == io.EOF {
+			redacted := redactJSONValue(parsed)
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if encErr := enc.Encode(redacted); encErr == nil {
+				return strings.TrimRight(buf.String(), "\n")
+			}
+		}
+	}
+	return RedactSecrets(raw)
+}
+
+// RedactResponsesItems sanitizes persisted OpenAI Responses API continuation items
+// while preserving opaque reasoning items (e.g. encrypted_content) needed for stateless continuity.
+func RedactResponsesItems(items []json.RawMessage) []json.RawMessage {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]json.RawMessage, 0, len(items))
+	for _, raw := range items {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			out = append(out, json.RawMessage(RedactJSON(string(raw))))
+			continue
+		}
+		typ, _ := obj["type"].(string)
+		if typ == "reasoning" {
+			cp := make(json.RawMessage, len(raw))
+			copy(cp, raw)
+			out = append(out, cp)
+			continue
+		}
+		if typ == "function_call" {
+			if argsStr, ok := obj["arguments"].(string); ok {
+				obj["arguments"] = RedactJSON(argsStr)
+			}
+		} else {
+			if redacted, ok := redactJSONValue(obj).(map[string]any); ok {
+				obj = redacted
+			}
+		}
+		b, err := json.Marshal(obj)
+		if err != nil {
+			out = append(out, json.RawMessage(RedactJSON(string(raw))))
+			continue
+		}
+		out = append(out, b)
+	}
 	return out
 }
 

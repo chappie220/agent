@@ -3,14 +3,18 @@ package tools
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/local/new-agent/internal/store"
 )
 
 func TestHTTPFetchSSRFBoundaryRedirectsRebindingAndProxyIsolation(t *testing.T) {
@@ -171,4 +175,121 @@ func TestHTTPFetchSSRFBoundaryRedirectsRebindingAndProxyIsolation(t *testing.T) 
 			t.Fatalf("HTTP_PROXY must never be used by http_fetch, got %d hits", proxyHits.Load())
 		}
 	})
+}
+
+func TestSensitiveDataRedactionInToolPersistenceAndExecution(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "agent.db"), filepath.Join(dir, "artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	tr, err := NewRunner(st, filepath.Join(dir, "workspace"), 1)
+	if err != nil {
+		t.Fatalf("new runner: %v", err)
+	}
+	task, _, err := st.CreateTask(ctx, store.CreateTaskInput{
+		SessionID: "redact-session",
+		Goal:      "Verify sensitive data redaction across tool persistence",
+	})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	run, _, err := st.StartRun(ctx, task.ID, task.Revision)
+	if err != nil {
+		t.Fatalf("start run: %v", err)
+	}
+	tc := ToolContext{SessionID: task.SessionID, TaskID: task.ID, RunID: run.ID}
+
+	// 1. Known repro: invalid http_fetch URL containing a fake token must NEVER persist
+	// the token in tool_invocations.args_json, tool_invocations.error, or returned error.
+	const invalidToken = "SENTINEL_INVALID_URL_TOKEN_9911"
+	const invalidUserPass = "SENTINEL_USERINFO_PASS_8822"
+	badArgs := fmt.Sprintf(`{"url":"http://[::1:bad?token=%s&password=%s"}`, invalidToken, invalidUserPass)
+	inv, _, runErr := tr.Run(ctx, tc, "act-invalid-url-1", "http_fetch", badArgs)
+	if runErr == nil {
+		t.Fatalf("expected invalid URL error from http_fetch")
+	}
+	if strings.Contains(runErr.Error(), invalidToken) || strings.Contains(runErr.Error(), invalidUserPass) {
+		t.Fatalf("returned error leaked secret token: %q", runErr.Error())
+	}
+	if strings.Contains(inv.ArgsJSON, invalidToken) || strings.Contains(inv.ArgsJSON, invalidUserPass) {
+		t.Fatalf("returned invocation args_json leaked secret token: %q", inv.ArgsJSON)
+	}
+	if strings.Contains(inv.Error, invalidToken) || strings.Contains(inv.Error, invalidUserPass) {
+		t.Fatalf("returned invocation error leaked secret token: %q", inv.Error)
+	}
+	// Verify valid JSON preserved in persisted args_json and absent from SQLite row.
+	var parsedArgs map[string]any
+	if err := json.Unmarshal([]byte(inv.ArgsJSON), &parsedArgs); err != nil {
+		t.Fatalf("redacted args_json must remain valid JSON, got %q: %v", inv.ArgsJSON, err)
+	}
+	invs, err := st.ListInvocations(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("list invocations: %v", err)
+	}
+	if len(invs) != 1 {
+		t.Fatalf("expected 1 persisted invocation, got %d", len(invs))
+	}
+	if strings.Contains(invs[0].ArgsJSON, invalidToken) || strings.Contains(invs[0].ArgsJSON, invalidUserPass) {
+		t.Fatalf("SQLite tool_invocations.args_json leaked secret: %q", invs[0].ArgsJSON)
+	}
+	if strings.Contains(invs[0].Error, invalidToken) || strings.Contains(invs[0].Error, invalidUserPass) {
+		t.Fatalf("SQLite tool_invocations.error leaked secret: %q", invs[0].Error)
+	}
+	if strings.Contains(invs[0].ResultJSON, invalidToken) || strings.Contains(invs[0].ResultJSON, invalidUserPass) {
+		t.Fatalf("SQLite tool_invocations.result_json leaked secret: %q", invs[0].ResultJSON)
+	}
+
+	// 2. Valid tool execution receives raw unmutated args (preserving execution & ActionID idempotency),
+	// while persisted args_json and echoed response secrets are redacted everywhere.
+	const liveQueryToken = "SENTINEL_LIVE_QUERY_TOKEN_7733"
+	const echoedBearer = "SENTINEL_ECHO_BEARER_6644"
+	var sawQueryToken string
+	var serverHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serverHits.Add(1)
+		sawQueryToken = r.URL.Query().Get("token")
+		_, _ = fmt.Fprintf(w, "ok Authorization: Bearer %s", echoedBearer)
+	}))
+	defer srv.Close()
+
+	customFetch := newHTTPFetchTool()
+	customFetch.resolver = func(_ context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	customFetch.dialer = func(dctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(dctx, network, srv.Listener.Addr().String())
+	}
+	tr.Register(customFetch)
+
+	validArgs := fmt.Sprintf(`{"url":"http://public.example.com/v1?token=%s"}`, liveQueryToken)
+	inv2, res2, err := tr.Run(ctx, tc, "act-valid-url-1", "http_fetch", validArgs)
+	if err != nil {
+		t.Fatalf("valid http_fetch failed: %v", err)
+	}
+	if sawQueryToken != liveQueryToken {
+		t.Fatalf("execution must receive raw unmutated token %q, got %q", liveQueryToken, sawQueryToken)
+	}
+	if strings.Contains(res2.Output, echoedBearer) || strings.Contains(res2.Output, liveQueryToken) {
+		t.Fatalf("tool output leaked secret: %q", res2.Output)
+	}
+	if strings.Contains(inv2.ArgsJSON, liveQueryToken) || strings.Contains(inv2.ResultJSON, echoedBearer) {
+		t.Fatalf("persisted invocation leaked secret: args=%q res=%q", inv2.ArgsJSON, inv2.ResultJSON)
+	}
+
+	// Replaying the exact same ActionID returns cached redacted result without re-executing upstream.
+	_, resReplay, err := tr.Run(ctx, tc, "act-valid-url-1", "http_fetch", validArgs)
+	if err != nil {
+		t.Fatalf("idempotent replay failed: %v", err)
+	}
+	if serverHits.Load() != 1 {
+		t.Fatalf("idempotent replay must not re-execute upstream, got %d hits", serverHits.Load())
+	}
+	if strings.Contains(resReplay.Output, echoedBearer) || !strings.Contains(resReplay.Output, "[REDACTED]") {
+		t.Fatalf("idempotent replay output should remain redacted, got %q", resReplay.Output)
+	}
 }

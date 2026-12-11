@@ -48,7 +48,7 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run typecheck
-          node --experimental-strip-types --test tests/taskMode.test.mjs
+          node --experimental-strip-types --test tests/*.test.mjs
           npm run build
 
       - name: Setup Go

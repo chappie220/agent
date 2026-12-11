@@ -680,12 +680,18 @@ func TestAPI401EchoRedactionQuarantineMigrationAndMessagePagination(t *testing.T
 	if qResp.StatusCode != http.StatusOK || !strings.Contains(qBody, "AMBIGUOUS_LEGACY_OWNER_FACT") {
 		t.Fatalf("expected quarantined memory in owner review list, got %d %s", qResp.StatusCode, qBody)
 	}
-	// Migration without confirm=true or without explicit target_session_id MUST fail closed.
+	// Migration without confirm=true, without explicit target_session_id, or to a non-existent session MUST fail closed.
 	if resp, _ := doReq(http.MethodPost, "/api/memories/"+quar.ID+"/migrate", `{"target_session_id":"alpha","confirm":false}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when confirm=false, got %d", resp.StatusCode)
 	}
 	if resp, _ := doReq(http.MethodPost, "/api/memories/"+quar.ID+"/migrate", `{"target_session_id":"","confirm":true}`); resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when target_session_id empty, got %d", resp.StatusCode)
+	}
+	if resp, body := doReq(http.MethodPost, "/api/memories/"+quar.ID+"/migrate", `{"target_session_id":"session-does-not-exist","confirm":true}`); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when target session does not exist, got %d %s", resp.StatusCode, body)
+	}
+	if _, err := st.EnsureSession(context.Background(), "alpha", "Alpha Session"); err != nil {
+		t.Fatalf("ensure alpha session: %v", err)
 	}
 	migResp, migBody := doReq(http.MethodPost, "/api/memories/"+quar.ID+"/migrate", `{"target_session_id":"alpha","confirm":true}`)
 	if migResp.StatusCode != http.StatusOK {
@@ -799,5 +805,287 @@ func TestAPI401EchoRedactionQuarantineMigrationAndMessagePagination(t *testing.T
 	}
 	if len(seenIDs) != totalMsgs {
 		t.Fatalf("expected %d unique paged messages via API, got %d", totalMsgs, len(seenIDs))
+	}
+}
+
+func TestLegacyMemoryMigrationConflictsPaginationHistoryAndCorrection(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "agent.db"), filepath.Join(dir, "artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Config{
+		AppName:            "new-agent-test",
+		DataDir:            dir,
+		WorkspaceDir:       filepath.Join(dir, "workspace"),
+		PairingCode:        "MIGRATE-TEST-CODE",
+		SessionSecret:      "MIGRATE-TEST-SECRET-32BYTES-LONG!",
+		MaxConcurrentTasks: 1,
+		MaxHeavyTools:      1,
+		ToolReviewMode:     review.ModeFullAccess,
+	}
+	rt, err := runtime.New(st, cfg)
+	if err != nil {
+		t.Fatalf("new runtime: %v", err)
+	}
+	defer rt.Close()
+	srv := NewServer(st, rt, cfg, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar}
+	pairResp, err := client.Post(ts.URL+"/api/auth/pair", "application/json", strings.NewReader(`{"code":"MIGRATE-TEST-CODE"}`))
+	if err != nil || pairResp.StatusCode != http.StatusOK {
+		t.Fatalf("pair failed: err=%v resp=%v", err, pairResp)
+	}
+	_ = pairResp.Body.Close()
+
+	doReq := func(method, targetPath, body string) (*http.Response, string) {
+		t.Helper()
+		var rdr io.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, ts.URL+targetPath, rdr)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, targetPath, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, string(raw)
+	}
+
+	ctx := context.Background()
+	for _, sid := range []string{"sess-a", "sess-b"} {
+		if _, err := st.EnsureSession(ctx, sid, sid); err != nil {
+			t.Fatalf("ensure session %s: %v", sid, err)
+		}
+	}
+
+	// Seed 5 quarantined legacy rows (for pagination + keep/replace/merge/undo/reassign).
+	qKeep, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "preference",
+		Scope:    "quarantine:legacy:old-a",
+		Key:      "theme",
+		Content:  "LEGACY_THEME_LIGHT",
+		Source:   "legacy_import_keep",
+	})
+	if err != nil {
+		t.Fatalf("seed qKeep: %v", err)
+	}
+	qReplace, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "preference",
+		Scope:    "quarantine:legacy:old-a",
+		Key:      "editor",
+		Content:  "LEGACY_EDITOR_NEOVIM",
+		Source:   "legacy_import_replace",
+	})
+	if err != nil {
+		t.Fatalf("seed qReplace: %v", err)
+	}
+	qMerge, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "preference",
+		Scope:    "quarantine:legacy:old-a",
+		Key:      "notes_style",
+		Content:  "LEGACY_BULLETS",
+		Source:   "legacy_import_merge",
+	})
+	if err != nil {
+		t.Fatalf("seed qMerge: %v", err)
+	}
+	qMistake, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "fact",
+		Scope:    "quarantine:legacy:old-mistake",
+		Key:      "owner_host",
+		Content:  "BELONGS_TO_SESS_B",
+		Source:   "legacy_import_mistake",
+	})
+	if err != nil {
+		t.Fatalf("seed qMistake: %v", err)
+	}
+	if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+		Category: "fact",
+		Scope:    "quarantine:legacy:old-extra",
+		Key:      "extra_5",
+		Content:  "EXTRA_PAGE_ROW",
+		Source:   "legacy_import_extra",
+	}); err != nil {
+		t.Fatalf("seed extra: %v", err)
+	}
+
+	// Seed existing active conflicting memories in sess-a for keys: theme, editor, notes_style.
+	scopeA := store.CanonicalSessionMemoryScope("sess-a")
+	for _, kv := range [][2]string{
+		{"theme", "ACTIVE_THEME_DARK"},
+		{"editor", "ACTIVE_EDITOR_VSCODE"},
+		{"notes_style", "ACTIVE_CONCISE"},
+	} {
+		if _, err := st.CreateMemory(ctx, store.CreateMemoryInput{
+			Category: "preference",
+			Scope:    scopeA,
+			Key:      kv[0],
+			Content:  kv[1],
+			Source:   "current_user",
+		}); err != nil {
+			t.Fatalf("seed active %s: %v", kv[0], err)
+		}
+	}
+
+	// 1. Paginated quarantine API returns total=5, limit=2 pages with zero overlap.
+	resp1, body1 := doReq(http.MethodGet, "/api/memories?include_quarantined=true&limit=2&offset=0", "")
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("quarantine page 0 failed: %d %s", resp1.StatusCode, body1)
+	}
+	var p1 struct {
+		Memories []domain.Memory `json:"memories"`
+		Total    int             `json:"total"`
+		HasMore  bool            `json:"has_more"`
+	}
+	_ = json.Unmarshal([]byte(body1), &p1)
+	if p1.Total != 5 || len(p1.Memories) != 2 || !p1.HasMore {
+		t.Fatalf("unexpected quarantine page 0: total=%d len=%d has_more=%v", p1.Total, len(p1.Memories), p1.HasMore)
+	}
+	resp2, body2 := doReq(http.MethodGet, "/api/memories?include_quarantined=true&limit=2&offset=2", "")
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("quarantine page 1 failed: %d %s", resp2.StatusCode, body2)
+	}
+	var p2 struct {
+		Memories []domain.Memory `json:"memories"`
+		HasMore  bool            `json:"has_more"`
+	}
+	_ = json.Unmarshal([]byte(body2), &p2)
+	if len(p2.Memories) != 2 || !p2.HasMore || p2.Memories[0].ID == p1.Memories[0].ID || p2.Memories[0].ID == p1.Memories[1].ID {
+		t.Fatalf("unexpected quarantine page 1 overlap/shape: p1=%+v p2=%+v", p1.Memories, p2.Memories)
+	}
+
+	// 2. Preview rejects non-existent session and detects active conflict on existing session.
+	if resp, _ := doReq(http.MethodGet, "/api/memories/"+qKeep.ID+"/migrate/preview?target_session_id=missing-sess", ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 preview for missing session, got %d", resp.StatusCode)
+	}
+	prevResp, prevBody := doReq(http.MethodGet, "/api/memories/"+qKeep.ID+"/migrate/preview?target_session_id=sess-a", "")
+	if prevResp.StatusCode != http.StatusOK || !strings.Contains(prevBody, `"has_conflict":true`) || !strings.Contains(prevBody, "ACTIVE_THEME_DARK") {
+		t.Fatalf("expected active conflict preview, got %d %s", prevResp.StatusCode, prevBody)
+	}
+
+	// 3. Migrating with conflict and no resolution MUST fail closed with 409 Conflict.
+	confResp, confBody := doReq(http.MethodPost, "/api/memories/"+qKeep.ID+"/migrate", `{"target_session_id":"sess-a","confirm":true}`)
+	if confResp.StatusCode != http.StatusConflict || !strings.Contains(confBody, "ACTIVE_THEME_DARK") {
+		t.Fatalf("expected 409 memory_conflict without conflict_resolution, got %d %s", confResp.StatusCode, confBody)
+	}
+
+	// 4. Resolution = keep: keeps ACTIVE_THEME_DARK unchanged, supersedes quarantined row, no duplicate active row.
+	keepResp, keepBody := doReq(http.MethodPost, "/api/memories/"+qKeep.ID+"/migrate", `{"target_session_id":"sess-a","confirm":true,"conflict_resolution":"keep"}`)
+	if keepResp.StatusCode != http.StatusOK || !strings.Contains(keepBody, "ACTIVE_THEME_DARK") {
+		t.Fatalf("expected 200 keep resolution, got %d %s", keepResp.StatusCode, keepBody)
+	}
+	activeThemes, err := st.ListMemories(ctx, store.MemoryFilter{Scope: scopeA, Category: "preference"})
+	if err != nil {
+		t.Fatalf("list active sess-a prefs: %v", err)
+	}
+	themeCount := 0
+	for _, m := range activeThemes {
+		if m.Key == "theme" {
+			themeCount++
+			if m.Content != "ACTIVE_THEME_DARK" {
+				t.Fatalf("keep resolution unexpectedly changed active theme to %q", m.Content)
+			}
+		}
+	}
+	if themeCount != 1 {
+		t.Fatalf("expected exactly 1 active theme preference after keep, got %d", themeCount)
+	}
+
+	// 5. Resolution = replace: supersedes ACTIVE_EDITOR_VSCODE, activates LEGACY_EDITOR_NEOVIM preserving original source.
+	repResp, repBody := doReq(http.MethodPost, "/api/memories/"+qReplace.ID+"/migrate", `{"target_session_id":"sess-a","confirm":true,"conflict_resolution":"replace"}`)
+	if repResp.StatusCode != http.StatusOK || !strings.Contains(repBody, "LEGACY_EDITOR_NEOVIM") || !strings.Contains(repBody, "legacy_import_replace") {
+		t.Fatalf("expected 200 replace resolution preserving source, got %d %s", repResp.StatusCode, repBody)
+	}
+
+	// 6. Resolution = merge: requires merged_content, supersedes ACTIVE_CONCISE, activates merged value preserving original source.
+	if resp, _ := doReq(http.MethodPost, "/api/memories/"+qMerge.ID+"/migrate", `{"target_session_id":"sess-a","confirm":true,"conflict_resolution":"merge"}`); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when merge omits merged_content, got %d", resp.StatusCode)
+	}
+	mergeResp, mergeBody := doReq(http.MethodPost, "/api/memories/"+qMerge.ID+"/migrate", `{"target_session_id":"sess-a","confirm":true,"conflict_resolution":"merge","merged_content":"MERGED_CONCISE_BULLETS"}`)
+	if mergeResp.StatusCode != http.StatusOK || !strings.Contains(mergeBody, "MERGED_CONCISE_BULLETS") || !strings.Contains(mergeBody, "legacy_import_merge") {
+		t.Fatalf("expected 200 merge resolution, got %d %s", mergeResp.StatusCode, mergeBody)
+	}
+
+	// 7. Mistaken migration into sess-a -> inspect history -> undo -> verify back in quarantine -> reassign to sess-b!
+	mistResp, mistBody := doReq(http.MethodPost, "/api/memories/"+qMistake.ID+"/migrate", `{"target_session_id":"sess-a","confirm":true}`)
+	if mistResp.StatusCode != http.StatusOK {
+		t.Fatalf("mistaken migration failed: %d %s", mistResp.StatusCode, mistBody)
+	}
+	var mistOut struct {
+		Migration domain.MemoryMigrationRecord `json:"migration"`
+	}
+	_ = json.Unmarshal([]byte(mistBody), &mistOut)
+	if mistOut.Migration.ID == "" || mistOut.Migration.OriginalSource != "legacy_import_mistake" {
+		t.Fatalf("expected migration record retaining original_source, got %+v", mistOut.Migration)
+	}
+
+	// History API returns all 4 migrations with original_source preserved.
+	histResp, histBody := doReq(http.MethodGet, "/api/memories/migrations?limit=10&offset=0", "")
+	if histResp.StatusCode != http.StatusOK || !strings.Contains(histBody, "legacy_import_mistake") || !strings.Contains(histBody, "legacy_import_replace") {
+		t.Fatalf("expected migration history with original sources, got %d %s", histResp.StatusCode, histBody)
+	}
+
+	// Undo mistaken migration: removes from sess-a and restores qMistake to quarantine!
+	undoResp, undoBody := doReq(http.MethodPost, "/api/memories/migrations/"+mistOut.Migration.ID+"/correct", `{"action":"undo","confirm":true}`)
+	if undoResp.StatusCode != http.StatusOK {
+		t.Fatalf("undo migration failed: %d %s", undoResp.StatusCode, undoBody)
+	}
+	_, sessAList := doReq(http.MethodGet, "/api/memories?session_id=sess-a", "")
+	if strings.Contains(sessAList, "BELONGS_TO_SESS_B") {
+		t.Fatalf("undone mistaken memory still active in sess-a: %s", sessAList)
+	}
+	_, quarAfterUndo := doReq(http.MethodGet, "/api/memories?include_quarantined=true&limit=20", "")
+	if !strings.Contains(quarAfterUndo, "BELONGS_TO_SESS_B") {
+		t.Fatalf("undone memory was not restored to quarantine: %s", quarAfterUndo)
+	}
+
+	// Re-migrate qMistake into sess-a, then use action=reassign directly to sess-b!
+	mist2Resp, mist2Body := doReq(http.MethodPost, "/api/memories/"+qMistake.ID+"/migrate", `{"target_session_id":"sess-a","confirm":true}`)
+	if mist2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("second mistaken migration failed: %d %s", mist2Resp.StatusCode, mist2Body)
+	}
+	var mist2Out struct {
+		Migration domain.MemoryMigrationRecord `json:"migration"`
+	}
+	_ = json.Unmarshal([]byte(mist2Body), &mist2Out)
+	reassignResp, reassignBody := doReq(http.MethodPost, "/api/memories/migrations/"+mist2Out.Migration.ID+"/correct", `{"action":"reassign","target_session_id":"sess-b","confirm":true}`)
+	if reassignResp.StatusCode != http.StatusOK || !strings.Contains(reassignBody, store.CanonicalSessionMemoryScope("sess-b")) {
+		t.Fatalf("reassign migration failed: %d %s", reassignResp.StatusCode, reassignBody)
+	}
+	_, sessAAfterReassign := doReq(http.MethodGet, "/api/memories?session_id=sess-a", "")
+	if strings.Contains(sessAAfterReassign, "BELONGS_TO_SESS_B") {
+		t.Fatalf("reassigned memory still active in sess-a: %s", sessAAfterReassign)
+	}
+	_, sessBAfterReassign := doReq(http.MethodGet, "/api/memories?session_id=sess-b", "")
+	if !strings.Contains(sessBAfterReassign, "BELONGS_TO_SESS_B") {
+		t.Fatalf("reassigned memory missing from sess-b: %s", sessBAfterReassign)
+	}
+
+	// Undo the "replace" migration on editor -> verify ACTIVE_EDITOR_VSCODE is restored!
+	var repOut struct {
+		Migration domain.MemoryMigrationRecord `json:"migration"`
+	}
+	_ = json.Unmarshal([]byte(repBody), &repOut)
+	undoRepResp, undoRepBody := doReq(http.MethodPost, "/api/memories/migrations/"+repOut.Migration.ID+"/correct", `{"action":"undo","confirm":true}`)
+	if undoRepResp.StatusCode != http.StatusOK {
+		t.Fatalf("undo replace migration failed: %d %s", undoRepResp.StatusCode, undoRepBody)
+	}
+	_, sessAAfterUndoRep := doReq(http.MethodGet, "/api/memories?session_id=sess-a", "")
+	if !strings.Contains(sessAAfterUndoRep, "ACTIVE_EDITOR_VSCODE") || strings.Contains(sessAAfterUndoRep, "LEGACY_EDITOR_NEOVIM") {
+		t.Fatalf("undoing replace migration did not restore superseded active target memory: %s", sessAAfterUndoRep)
 	}
 }

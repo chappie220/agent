@@ -233,11 +233,37 @@ func (s *Server) handleListOrSearchMemories(w http.ResponseWriter, r *http.Reque
 			limit = n
 		}
 	}
+	offset := 0
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+		if n, err := strconv.Atoi(rawOffset); err != nil || n < 0 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_input", "offset must be a non-negative integer")
+			return
+		} else {
+			offset = n
+		}
+	}
 
 	var mems []domain.Memory
 	var err error
 	if includeQuarantined {
-		mems, err = s.store.ListQuarantinedMemories(r.Context(), limit)
+		var total int
+		var hasMore bool
+		mems, total, hasMore, err = s.store.ListQuarantinedMemoriesPage(r.Context(), limit, offset)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if mems == nil {
+			mems = []domain.Memory{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"memories": mems,
+			"total":    total,
+			"has_more": hasMore,
+			"limit":    limit,
+			"offset":   offset,
+		})
+		return
 	} else if len(allowedScopes) > 0 {
 		if q != "" {
 			mems, err = s.store.SearchMemories(r.Context(), store.MemorySearchInput{
@@ -338,8 +364,21 @@ func (s *Server) handleListMessageHistory(w http.ResponseWriter, r *http.Request
 	}
 	beforeCreatedAt := strings.TrimSpace(r.URL.Query().Get("before_created_at"))
 	beforeID := strings.TrimSpace(r.URL.Query().Get("before_id"))
+	afterCreatedAt := strings.TrimSpace(r.URL.Query().Get("after_created_at"))
+	afterID := strings.TrimSpace(r.URL.Query().Get("after_id"))
+
+	hasBefore := beforeCreatedAt != "" || beforeID != ""
+	hasAfter := afterCreatedAt != "" || afterID != ""
+	if hasBefore && hasAfter {
+		writeAPIError(w, http.StatusBadRequest, "invalid_input", "cannot combine before_* and after_* cursors")
+		return
+	}
 	if (beforeCreatedAt == "") != (beforeID == "") {
 		writeAPIError(w, http.StatusBadRequest, "invalid_input", "both before_created_at and before_id are required for pagination")
+		return
+	}
+	if (afterCreatedAt == "") != (afterID == "") {
+		writeAPIError(w, http.StatusBadRequest, "invalid_input", "both after_created_at and after_id are required for forward pagination")
 		return
 	}
 	if beforeCreatedAt != "" {
@@ -348,25 +387,81 @@ func (s *Server) handleListMessageHistory(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	messages, hasMore, err := s.store.ListMessagesPage(r.Context(), sessionID, limit, beforeCreatedAt, beforeID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	var nextBefore any
-	if len(messages) > 0 {
-		nextBefore = map[string]string{
-			"created_at": messages[0].CreatedAt.UTC().Format(time.RFC3339Nano),
-			"id":         messages[0].ID,
+	if afterCreatedAt != "" {
+		if _, err := time.Parse(time.RFC3339Nano, afterCreatedAt); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_input", "after_created_at must be RFC3339Nano")
+			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session_id": sessionID, "messages": messages, "has_more": hasMore, "next_before": nextBefore})
+
+	var (
+		messages []domain.Message
+		hasMore  bool
+		err      error
+	)
+	if hasAfter {
+		messages, hasMore, err = s.store.ListMessagesAfter(r.Context(), sessionID, limit, afterCreatedAt, afterID)
+	} else {
+		messages, hasMore, err = s.store.ListMessagesPage(r.Context(), sessionID, limit, beforeCreatedAt, beforeID)
+	}
+	if err != nil {
+		writeMappedError(w, err, http.StatusInternalServerError)
+		return
+	}
+	for i := range messages {
+		messages[i] = sanitizeMessageForAPI(messages[i])
+	}
+	var nextBefore any
+	var nextAfter any
+	if len(messages) > 0 {
+		nextBefore = map[string]string{
+			"created_at": messages[0].CreatedAt.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			"id":         messages[0].ID,
+		}
+		last := messages[len(messages)-1]
+		nextAfter = map[string]string{
+			"created_at": last.CreatedAt.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+			"id":         last.ID,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":  sessionID,
+		"messages":    messages,
+		"has_more":    hasMore,
+		"next_before": nextBefore,
+		"next_after":  nextAfter,
+	})
+}
+
+func (s *Server) handlePreviewMigrateQuarantinedMemory(w http.ResponseWriter, r *http.Request) {
+	targetSessionID := strings.TrimSpace(r.URL.Query().Get("target_session_id"))
+	if targetSessionID == "" {
+		writeAPIError(w, http.StatusBadRequest, "invalid_input", "target_session_id query parameter is required")
+		return
+	}
+	src, conflicts, err := s.store.PreviewQuarantinedMemoryMigration(r.Context(), r.PathValue("id"), targetSessionID)
+	if err != nil {
+		writeMappedError(w, err, http.StatusBadRequest)
+		return
+	}
+	if conflicts == nil {
+		conflicts = []domain.Memory{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory":            src,
+		"target_session_id": targetSessionID,
+		"target_scope":      store.CanonicalSessionMemoryScope(targetSessionID),
+		"has_conflict":      len(conflicts) > 0,
+		"conflicts":         conflicts,
+	})
 }
 
 func (s *Server) handleMigrateQuarantinedMemory(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TargetSessionID string `json:"target_session_id"`
-		Confirm         bool   `json:"confirm"`
+		TargetSessionID    string `json:"target_session_id"`
+		Confirm            bool   `json:"confirm"`
+		ConflictResolution string `json:"conflict_resolution"`
+		MergedContent      string `json:"merged_content"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -376,12 +471,103 @@ func (s *Server) handleMigrateQuarantinedMemory(w http.ResponseWriter, r *http.R
 		writeAPIError(w, http.StatusBadRequest, "confirmation_required", "explicit target_session_id and confirm=true are required; legacy ownership is never inferred")
 		return
 	}
-	m, err := s.store.MigrateQuarantinedMemory(r.Context(), r.PathValue("id"), req.TargetSessionID)
+	res, err := s.store.MigrateQuarantinedMemoryDetailed(r.Context(), store.MigrateMemoryInput{
+		MemoryID:           r.PathValue("id"),
+		TargetSessionID:    req.TargetSessionID,
+		ConflictResolution: req.ConflictResolution,
+		MergedContent:      req.MergedContent,
+	})
 	if err != nil {
+		var cerr *store.MemoryConflictError
+		if errors.As(err, &cerr) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":        cerr.Error(),
+				"code":         "memory_conflict",
+				"target_scope": cerr.TargetScope,
+				"conflicts":    cerr.Conflicts,
+			})
+			return
+		}
 		writeMappedError(w, err, http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"memory": m})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory":    res.Memory,
+		"migration": res.Migration,
+	})
+}
+
+func (s *Server) handleListMemoryMigrations(w http.ResponseWriter, r *http.Request) {
+	limit := 25
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err != nil || n < 1 || n > 100 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_input", "limit must be between 1 and 100")
+			return
+		} else {
+			limit = n
+		}
+	}
+	offset := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("offset")); raw != "" {
+		if n, err := strconv.Atoi(raw); err != nil || n < 0 {
+			writeAPIError(w, http.StatusBadRequest, "invalid_input", "offset must be a non-negative integer")
+			return
+		} else {
+			offset = n
+		}
+	}
+	records, total, hasMore, err := s.store.ListMemoryMigrations(r.Context(), limit, offset)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if records == nil {
+		records = []domain.MemoryMigrationRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"migrations": records,
+		"total":      total,
+		"has_more":   hasMore,
+		"limit":      limit,
+		"offset":     offset,
+	})
+}
+
+func (s *Server) handleCorrectMemoryMigration(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Action             string `json:"action"`
+		TargetSessionID    string `json:"target_session_id"`
+		Confirm            bool   `json:"confirm"`
+		ConflictResolution string `json:"conflict_resolution"`
+		MergedContent      string `json:"merged_content"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if !req.Confirm {
+		writeAPIError(w, http.StatusBadRequest, "confirmation_required", "confirm=true is required to undo or reassign a legacy memory migration")
+		return
+	}
+	rec, mem, err := s.store.CorrectMemoryMigration(r.Context(), r.PathValue("id"), req.Action, req.TargetSessionID, req.ConflictResolution, req.MergedContent)
+	if err != nil {
+		var cerr *store.MemoryConflictError
+		if errors.As(err, &cerr) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":        cerr.Error(),
+				"code":         "memory_conflict",
+				"target_scope": cerr.TargetScope,
+				"conflicts":    cerr.Conflicts,
+			})
+			return
+		}
+		writeMappedError(w, err, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"migration": rec,
+		"memory":    mem,
+	})
 }
 
 func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request) {

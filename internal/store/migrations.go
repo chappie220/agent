@@ -348,6 +348,90 @@ WHERE TRIM(scope) != ''
   AND TRIM(scope) NOT LIKE 'quarantine:legacy:%';
 `,
 	},
+	{
+		version: 10,
+		name:    "task_tree_budget_ledger_memory_migrations_and_message_index",
+		sql: `
+CREATE TABLE IF NOT EXISTS task_budget_ledgers (
+	root_task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+	max_steps INTEGER NOT NULL,
+	max_tool_calls INTEGER NOT NULL,
+	max_tokens INTEGER NOT NULL,
+	max_cost_usd REAL NOT NULL,
+	used_steps INTEGER NOT NULL DEFAULT 0,
+	used_tool_calls INTEGER NOT NULL DEFAULT 0,
+	used_tokens INTEGER NOT NULL DEFAULT 0,
+	used_cost_usd REAL NOT NULL DEFAULT 0,
+	reserved_steps INTEGER NOT NULL DEFAULT 0,
+	reserved_tool_calls INTEGER NOT NULL DEFAULT 0,
+	reserved_tokens INTEGER NOT NULL DEFAULT 0,
+	reserved_cost_usd REAL NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_budget_entries (
+	idempotency_key TEXT PRIMARY KEY,
+	root_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	parent_task_id TEXT NOT NULL DEFAULT '',
+	entry_kind TEXT NOT NULL,
+	steps INTEGER NOT NULL DEFAULT 0,
+	tool_calls INTEGER NOT NULL DEFAULT 0,
+	tokens INTEGER NOT NULL DEFAULT 0,
+	cost_usd REAL NOT NULL DEFAULT 0,
+	rem_steps INTEGER NOT NULL DEFAULT 0,
+	rem_tool_calls INTEGER NOT NULL DEFAULT 0,
+	rem_tokens INTEGER NOT NULL DEFAULT 0,
+	rem_cost_usd REAL NOT NULL DEFAULT 0,
+	settled INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_budget_entries_root_kind ON task_budget_entries(root_task_id, entry_kind, settled);
+CREATE INDEX IF NOT EXISTS idx_budget_entries_task_kind ON task_budget_entries(task_id, entry_kind, settled);
+
+CREATE TABLE IF NOT EXISTS memory_migrations (
+	id TEXT PRIMARY KEY,
+	source_memory_id TEXT NOT NULL,
+	source_scope TEXT NOT NULL,
+	source_key TEXT NOT NULL DEFAULT '',
+	source_category TEXT NOT NULL DEFAULT 'fact',
+	source_content TEXT NOT NULL,
+	original_source TEXT NOT NULL DEFAULT '',
+	target_memory_id TEXT NOT NULL,
+	target_session_id TEXT NOT NULL,
+	target_scope TEXT NOT NULL,
+	conflict_resolution TEXT NOT NULL DEFAULT 'none',
+	superseded_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+	reverted_by_migration_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_migrations_created ON memory_migrations(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_migrations_source ON memory_migrations(source_memory_id);
+
+CREATE INDEX IF NOT EXISTS idx_messages_session_created_id ON messages(session_id, created_at DESC, id DESC);
+
+UPDATE messages
+SET created_at = CASE
+	WHEN instr(created_at, '.') = 0 THEN substr(created_at, 1, 19) || '.000000000Z'
+	ELSE substr(substr(created_at, 1, length(created_at) - 1) || '000000000', 1, 29) || 'Z'
+END
+WHERE length(created_at) != 30
+  AND created_at LIKE '____-__-__T__:__:__%Z';
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_normalize_created_at
+AFTER INSERT ON messages
+WHEN length(NEW.created_at) != 30 AND NEW.created_at LIKE '____-__-__T__:__:__%Z'
+BEGIN
+	UPDATE messages
+	SET created_at = CASE
+		WHEN instr(NEW.created_at, '.') = 0 THEN substr(NEW.created_at, 1, 19) || '.000000000Z'
+		ELSE substr(substr(NEW.created_at, 1, length(NEW.created_at) - 1) || '000000000', 1, 29) || 'Z'
+	END
+	WHERE id = NEW.id;
+END;
+`,
+	},
 }
 
 func applyMigrations(db *sql.DB) error {
